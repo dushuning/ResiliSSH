@@ -666,7 +666,7 @@ fn put_file(
         .map(|cp| cp.remote_path.clone())
         .unwrap_or_default();
     match result {
-        Ok(()) => {
+        Ok(_verification) => {
             clear_checkpoint()?;
             let _ = std::fs::remove_dir(&checkpoint_dir);
             Ok(final_remote)
@@ -763,7 +763,7 @@ fn get_file(
         .map(|cp| cp.local_path.clone())
         .unwrap_or_default();
     match result {
-        Ok(()) => {
+        Ok(_verification) => {
             clear_download_checkpoint()?;
             let _ = std::fs::remove_dir(&checkpoint_dir);
             Ok(final_local)

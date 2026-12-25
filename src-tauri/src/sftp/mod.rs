@@ -2,6 +2,7 @@ mod browse;
 mod client;
 mod download;
 mod errors;
+mod exec;
 mod failure;
 pub use failure::TransferFailure;
 pub(crate) use failure::{connection_failure, protocol_failure};
@@ -16,6 +17,9 @@ mod remote_hash;
 mod transfer_common;
 mod tunnel;
 mod upload;
+
+pub use exec::{probe as probe_exec, ExecSupport};
+pub use transfer_common::FinalVerification;
 
 pub use browse::{
     create_remote_directory, expand_remote_paths, list_remote_directory, remote_paths_exist,

@@ -128,7 +128,9 @@ export interface RemoteUploadProbe {
     | "full_reupload"
     | "verify_retry"
     | "identical"
-    | "insufficient_space";
+    | "insufficient_space"
+    /** 目标已存在，而服务器只开放 SFTP、无法安全替换它；与空间不足一样在开始前拦下。 */
+    | "replace_unavailable";
   message: string;
 }
 

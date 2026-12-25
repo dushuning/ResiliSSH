@@ -13,6 +13,9 @@
 - Persist complete batch recovery snapshots atomically, migrate legacy records only after success, and display recovery save failures.
 - Serialize shared store updates across GUI and CLI processes, sync atomic writes, and distinguish Keychain access errors from missing credentials.
 
+- Reliable mode no longer skips the final whole-file SHA-256 when the server can compute it itself (no extra traffic). Previously a file whose blocks had each been verified was reported as verified even if data was lost or changed on the server afterwards (for example a server crash followed by a resumed transfer). The whole-file hash is only skipped when the server cannot hash at all *and* the transfer ran start to finish without a reconnect or resume; the result then says "per-chunk check" instead of claiming a SHA-256 match.
+- SFTP-only servers (no command execution): the app now finds this out once, in about two round trips, instead of every helper command waiting for a timeout (for large files the hash step alone could wait tens of minutes). Uploading over an existing file on such a server is refused during the preflight and before any data is sent, rather than after the whole file has been transferred and verified.
+- Helper commands on the server (hashing, atomic replace, free-space check, the post-transfer command) are run through `sh` consistently, so they also work for accounts whose login shell is csh/tcsh.
 - After a failed close (tasks still stopping), Start works again for single-file transfers instead of silently doing nothing until the app is restarted. Cancelling a batch at the moment a file finishes no longer lets the batch continue with the next file.
 - A post-transfer command stopped while the connection was still being set up is no longer sent to the server.
 - A network hiccup while creating remote folders is retried instead of being reported as a permanent path error; existing parent folders are confirmed in one round trip.

@@ -379,8 +379,8 @@ export async function startOneUpload(): Promise<UploadStart> {
   clearStartPhase();
   // 批量中用户在预检期间点了取消：这个文件不再启动，交回队列收尾。
   if (state.appClosing || state.queueCancelRequested) return "declined";
-  // 空间不足时直接拦下：传到 90% 才因磁盘满失败，比现在就报错糟糕得多。
-  if (probe.action === "insufficient_space") {
+  // 空间不足、或目标已存在却无法安全替换时直接拦下：传到最后才失败，比现在就报错糟糕得多。
+  if (probe.action === "insufficient_space" || probe.action === "replace_unavailable") {
     showProbeResult(probe);
     throw new Error(probe.message);
   }

@@ -5,6 +5,7 @@ use super::client::{
 };
 #[cfg(test)]
 use super::errors::is_permanent_sftp_error;
+use super::exec::{run_script, ExecGate};
 use super::plan::{
     effective_connections, watch_for_stalls, Claim, PlanStatus, RangeSet, TransferPlan,
     DELTA_MIN_BYTES, PIECE_BYTES,
@@ -15,8 +16,9 @@ use super::remote_hash::{remote_block_hashes, remote_copy, remote_file_sha256, B
 use super::transfer_common::{
     align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
     ensure_not_cancelled, hex_encode, increment_retry_count, sha256_bytes, sha256_local_file,
-    sha256_remote_file, should_skip_full_file_hash, sleep_backoff, ProgressCallback, RetryCallback,
-    TransferCheckpoint, TransferError, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
+    sha256_remote_file, should_skip_full_file_hash, sleep_backoff, CleanRun, FinalVerification,
+    ProgressCallback, RetryCallback, TransferCheckpoint, TransferError, VerificationRecord,
+    CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
 };
 pub use super::transfer_common::{is_staging_file, staging_path};
 use crate::checkpoint::{save_checkpoint, CheckpointStatus, UploadCheckpoint};
@@ -514,10 +516,16 @@ pub(crate) fn promote_staged_file(
     log::error!(
         "safe_replace_unavailable target={final_path} staging={part}; preserving both files"
     );
-    Err(UploadError::InvalidRemotePath(crate::tr!(
+    Err(safe_replace_unavailable())
+}
+
+/// 目标已存在、而服务器不允许执行原子替换命令时的错误。准备阶段和最终替换共用同一句话，
+/// 用户无论在哪一步遇到，看到的原因和处理办法都一致。
+fn safe_replace_unavailable() -> UploadError {
+    UploadError::InvalidRemotePath(crate::tr!(
         "无法安全替换已有文件：服务器不允许原子替换命令。旧文件和已校验的临时文件均已保留，请使用新的目标文件名，或联系管理员启用安全替换。",
         "Cannot safely replace the existing file: the server does not allow atomic replacement. The original and verified staging file are preserved. Use a new destination name or ask the administrator to enable safe replacement."
-    ).into()))
+    ).into())
 }
 
 fn replace_with_mv(session: &Session, part: &str, final_path: &str) -> bool {
@@ -527,12 +535,9 @@ fn replace_with_mv(session: &Session, part: &str, final_path: &str) -> bool {
         shell_quote(part),
         shell_quote(final_path)
     );
-    let Ok(mut channel) = session.channel_session() else {
+    let Some(mut channel) = run_script(session, &command) else {
         return false;
     };
-    if channel.exec(&command).is_err() {
-        return false;
-    }
     let mut output = String::new();
     // 没收到退出码时 libssh2 的 exit_status 默认是 0：连接在结果返回前断开会被误当成成功。
     // 所以必须读完输出并等到通道正常关闭，退出码才可信；否则交给调用方重新 stat 判断。
@@ -563,6 +568,12 @@ struct UploadShared<'a> {
     round_millis: std::sync::atomic::AtomicU64,
     /// 准备阶段确定的（最终目标, 实际写入的文件）；主连接重连后不必重新确定。
     target: Mutex<Option<(String, String)>>,
+    /// 服务器是否允许执行命令，各连接共用一次探测的结论。
+    exec: ExecGate,
+    /// 最终是否做过整文件哈希，传输结束时作为结果返回。
+    verification: VerificationRecord,
+    /// 是否一口气传完；决定服务器算不了哈希时能否免去把整个文件读回来。
+    clean_run: CleanRun,
 }
 
 impl UploadShared<'_> {
@@ -635,7 +646,7 @@ pub fn upload_with_resume(
     checkpoint: Arc<Mutex<UploadCheckpoint>>,
     callbacks: UploadCallbacks,
     connections: usize,
-) -> Result<(), UploadError> {
+) -> Result<FinalVerification, UploadError> {
     let resolved_remote_path = resolve_remote_path(remote_path, local_path)?;
     let started_fingerprint = local_fingerprint(local_path)?;
     let local_size = started_fingerprint.0;
@@ -662,6 +673,9 @@ pub fn upload_with_resume(
         plan: TransferPlan::new(),
         round_millis: std::sync::atomic::AtomicU64::new((TARGET_SLICE_SECS * 1000.0) as u64),
         target: Mutex::new(None),
+        exec: ExecGate::default(),
+        clean_run: CleanRun::default(),
+        verification: VerificationRecord::default(),
     };
     let helpers = effective_connections(connections, local_size) - 1;
 
@@ -695,7 +709,7 @@ pub fn upload_with_resume(
         // 无论成败都打断还登记着的连接（成功时主连接已交还连接池、不在其中，剩下的只有辅助连接）：
         // 辅助连接若正卡在一条已经死掉的连接上做收尾，会让一个早已传完并校验通过的任务迟迟不结束。
         aborts.abort_all();
-        result
+        result.map(|()| shared.verification.outcome())
     })
 }
 
@@ -799,12 +813,19 @@ fn lead_loop(
                         checkpoint,
                     )?;
                     let sftp = active_session.sftp().map_err(UploadError::SftpProtocol)?;
-                    let remote_hash = match remote_file_sha256(
-                        active_session,
-                        final_path,
-                        local_size,
-                        shared.cancel,
-                    ) {
+                    let server_hash = shared
+                        .exec
+                        .allowed(active_session)
+                        .then(|| {
+                            remote_file_sha256(
+                                active_session,
+                                final_path,
+                                local_size,
+                                shared.cancel,
+                            )
+                        })
+                        .flatten();
+                    let remote_hash = match server_hash {
                         Some(hash) => hash,
                         None => sha256_remote_file(
                             &sftp,
@@ -851,25 +872,23 @@ fn lead_loop(
                     );
                     return Err(UploadError::LocalFileChanged);
                 }
-                if should_skip_full_file_hash(shared.strict, checkpoint, local_size)? {
-                    log::info!("all {local_size} bytes chunk-verified, skip full-file SHA-256");
-                } else {
-                    (callbacks.on_progress)(
-                        local_size,
-                        local_size,
-                        "verifying",
-                        current_retry_count(checkpoint),
-                    );
-                    verify_upload_integrity(
-                        active_session,
-                        shared.local_path,
-                        &write_path_for(&final_path),
-                        local_size,
-                        started_fingerprint,
-                        shared.cancel,
-                        checkpoint,
-                    )?;
-                }
+                // 服务器算不了哈希时，只有「每块都读回校验过，且一口气传完」才免去整文件读回。
+                let may_skip_read_back =
+                    should_skip_full_file_hash(shared.strict, checkpoint, local_size)?
+                        && shared.clean_run.is_clean();
+                (callbacks.on_progress)(
+                    local_size,
+                    local_size,
+                    "verifying",
+                    current_retry_count(checkpoint),
+                );
+                verify_upload_integrity(
+                    active_session,
+                    shared,
+                    &write_path_for(&final_path),
+                    started_fingerprint,
+                    may_skip_read_back,
+                )?;
                 Ok(final_path)
             })
         };
@@ -915,6 +934,7 @@ fn lead_loop(
                 }
 
                 let retry_count = increment_retry_count(checkpoint)?;
+                shared.clean_run.interrupt();
                 if let Some((failed_session, abort_id)) = session.take() {
                     // 先打断再丢弃：会话析构时还要向服务器道别，在一条死连接上会空等一次超时。
                     shared.aborts.abort(abort_id);
@@ -1019,6 +1039,20 @@ fn prepare_upload(
         log::info!("resolved upload target: {final_path}");
     }
     ensure_remote_parent_directories(sftp, &final_path)?;
+    // 目标已存在时，最后一步要靠服务器上的 mv 原子替换它。服务器明确不允许执行命令的话，这一步
+    // 注定失败——现在就停下，而不是把整个文件传完、校验完才发现。图形界面的预检会先拦一次，
+    // 这里兜住命令行和批量传输；探测没问出结果时照常继续，由最后一步自己判断。
+    if staged {
+        match sftp.stat(Path::new(&final_path)) {
+            Ok(_) if !shared.exec.allowed(session) => {
+                log::error!("safe_replace_unavailable target={final_path} stage=prepare");
+                return Err(safe_replace_unavailable());
+            }
+            Ok(_) => {}
+            Err(e) if is_sftp_not_found(&e) => {}
+            Err(e) => return Err(UploadError::SftpProtocol(e)),
+        }
+    }
     let write_path = if staged {
         staging_path(&final_path)
     } else {
@@ -1060,7 +1094,9 @@ fn prepare_upload(
     done.truncate(remote_size.unwrap_or(0));
 
     let fresh = done.is_empty();
-    if fresh && staged && !force && local_size >= DELTA_MIN_BYTES {
+    shared.clean_run.begin(fresh);
+    // 比对旧版本要在服务器上复制文件、算哈希，只开放 SFTP 的服务器做不了，不必去试。
+    if fresh && staged && !force && local_size >= DELTA_MIN_BYTES && shared.exec.allowed(session) {
         done = seed_from_existing_target(session, sftp, shared, &final_path, &write_path);
     }
 
@@ -1209,7 +1245,7 @@ fn verify_resume_boundaries(
     let mut remote_file = sftp
         .open_mode(Path::new(write_path), OpenFlags::READ, 0, OpenType::File)
         .map_err(UploadError::SftpProtocol)?;
-    let mut hasher = BlockHasher::start(session, write_path);
+    let mut hasher = start_block_hasher(session, shared, write_path);
     let mut buffer = vec![0_u8; CHUNK_SIZE as usize];
     for &(_, end) in done.ranges() {
         let start = align_down(end - 1);
@@ -1414,7 +1450,7 @@ fn pump_pieces(
             let read_back = shared.strict.load(Ordering::Relaxed);
             if read_back {
                 if !std::mem::replace(&mut hasher_started, true) {
-                    hasher = BlockHasher::start(session, write_path);
+                    hasher = start_block_hasher(session, shared, write_path);
                 }
                 shared.report("chunk_verifying");
                 // 读回校验不产生字节进度：除了给界面的无响应检测报平安，也要让调度知道这条连接还活着。
@@ -1504,6 +1540,7 @@ fn helper_loop(config: &ConnectionConfig, shared: &UploadShared<'_>, index: usiz
                 return;
             }
             Err(err) => {
+                shared.clean_run.interrupt();
                 let delay = backoff.next_delay_ms(shared.transferred());
                 write_slice = (write_slice / SLICE_SHRINK_ON_ERROR).max(MIN_WRITE_SLICE);
                 log::warn!(
@@ -1535,21 +1572,60 @@ fn finish_upload(
     Ok(())
 }
 
+/// 常驻的逐块哈希进程只在服务器允许执行命令时启动；否则调用方逐块读回比对。
+fn start_block_hasher(
+    session: &Session,
+    shared: &UploadShared<'_>,
+    path: &str,
+) -> Option<BlockHasher> {
+    shared
+        .exec
+        .allowed(session)
+        .then(|| BlockHasher::start(session, path))
+        .flatten()
+}
+
+/// 最终的整文件校验。服务器能自己算哈希时一定做（不占带宽）；算不了时，
+/// `may_skip_read_back` 为真（每块都读回校验过，且一口气传完）才免去把整个文件读回来。
 fn verify_upload_integrity(
     session: &Session,
-    local_path: &Path,
+    shared: &UploadShared<'_>,
     remote_path: &str,
-    local_size: u64,
     started_fingerprint: LocalFingerprint,
-    cancel_flag: &AtomicBool,
-    checkpoint: &Mutex<UploadCheckpoint>,
+    may_skip_read_back: bool,
 ) -> Result<u32, UploadError> {
+    let (local_path, local_size, cancel_flag, checkpoint) = (
+        shared.local_path,
+        shared.local_size,
+        shared.cancel,
+        shared.checkpoint,
+    );
     ensure_not_cancelled(cancel_flag, checkpoint)?;
+
+    // 先问服务器：它算不了、又允许跳过读回时，本地这一遍哈希也就不必算了。
+    let server_hash = shared
+        .exec
+        .allowed(session)
+        .then(|| remote_file_sha256(session, remote_path, local_size, cancel_flag))
+        .flatten();
+    if server_hash.is_none() && may_skip_read_back {
+        log::info!(
+            "final_hash_skipped reason=chunk_verified_clean_run bytes={local_size} server_hash=unavailable"
+        );
+        return Ok(current_retry_count(checkpoint));
+    }
+    log::info!(
+        "final_hash_start bytes={local_size} method={}",
+        if server_hash.is_some() {
+            "server"
+        } else {
+            "read_back"
+        }
+    );
 
     let local_hash = sha256_local_file(session, local_path, cancel_flag, checkpoint)?;
     let sftp = session.sftp().map_err(UploadError::SftpProtocol)?;
-    // 优先让服务器自己算：整个文件读回来再算等于把流量翻倍。走不通（不能执行命令等）才读回。
-    let remote_result = match remote_file_sha256(session, remote_path, local_size, cancel_flag) {
+    let remote_result = match server_hash {
         Some(hash) => Ok(hash),
         None => sha256_remote_file(&sftp, remote_path, local_size, cancel_flag, checkpoint),
     };
@@ -1601,6 +1677,7 @@ fn verify_upload_integrity(
     }
 
     log::info!("sha256 verified: {}", hex_encode(&local_hash));
+    shared.verification.whole_file_hash_matched();
     Ok(current_retry_count(checkpoint))
 }
 

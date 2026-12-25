@@ -89,8 +89,10 @@ pub fn expand_template(template: &str, ctx: &CommandContext) -> String {
 
 /// 用 `sh -c` 包一层并合并 stderr：只读一个流，避免 stdout/stderr 分别阻塞造成死锁，
 /// 也让错误输出和正常输出按真实顺序交错显示。
+/// 合并写在脚本内部（`exec 2>&1`）而不是 `sh -c … 2>&1`：后者的重定向由用户的登录 shell 解释，
+/// csh / tcsh 会把它读成「参数 2，输出重定向到文件 1」，命令必然失败。
 fn wrap_for_exec(command: &str) -> String {
-    format!("sh -c {} 2>&1", shell_quote(command))
+    super::exec::sh(&format!("exec 2>&1\n{command}"))
 }
 
 /// 命令在发给服务器之前就被停止时的说明：明确告诉用户服务器上什么都没有发生。
@@ -366,7 +368,8 @@ mod tests {
     }
 
     #[test]
-    fn exec_wrapper_merges_stderr() {
-        assert_eq!(wrap_for_exec("echo hi"), "sh -c 'echo hi' 2>&1");
+    fn exec_wrapper_merges_stderr_inside_the_script() {
+        // 重定向必须在单引号里面，由 sh 解释；留在外面会交给登录 shell（csh 不认这个写法）。
+        assert_eq!(wrap_for_exec("echo hi"), "sh -c 'exec 2>&1\necho hi'");
     }
 }

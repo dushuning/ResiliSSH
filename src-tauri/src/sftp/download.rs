@@ -2,6 +2,7 @@ use super::client::{
     connect_session, hurry_failed_session, is_responsive, is_sftp_not_found, keepalive_while_idle,
     AbortHandles, AbortUnlessDone, ConnectError, ConnectionConfig,
 };
+use super::exec::ExecGate;
 use super::plan::{
     effective_connections, watch_for_stalls, Claim, PlanStatus, RangeSet, TransferPlan,
     DELTA_MIN_BYTES, MAX_CONNECTIONS,
@@ -11,8 +12,9 @@ use super::remote_hash::{remote_block_hashes, remote_file_sha256, BlockHasher};
 use super::transfer_common::{
     align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
     ensure_not_cancelled, increment_retry_count, sha256_bytes, sha256_local_file,
-    sha256_remote_file, should_skip_full_file_hash, sleep_backoff, staging_path, ProgressCallback,
-    RetryCallback, TransferCheckpoint, TransferError, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
+    sha256_remote_file, should_skip_full_file_hash, sleep_backoff, staging_path, CleanRun,
+    FinalVerification, ProgressCallback, RetryCallback, TransferCheckpoint, TransferError,
+    VerificationRecord, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
 };
 use crate::checkpoint::CheckpointStatus;
 use crate::download_checkpoint::{save_download_checkpoint, DownloadCheckpoint};
@@ -235,6 +237,12 @@ struct DownloadShared<'a> {
     aborts: &'a AbortHandles,
     plan: TransferPlan<DownloadError>,
     target: Mutex<Option<DownloadTarget>>,
+    /// 服务器是否允许执行命令，各连接共用一次探测的结论。
+    exec: ExecGate,
+    /// 最终是否做过整文件哈希，传输结束时作为结果返回。
+    verification: VerificationRecord,
+    /// 是否一口气传完；决定服务器算不了哈希时能否免去把整个文件再读一遍。
+    clean_run: CleanRun,
 }
 
 impl DownloadShared<'_> {
@@ -306,7 +314,7 @@ pub fn download_with_resume(
     checkpoint: Arc<Mutex<DownloadCheckpoint>>,
     callbacks: DownloadCallbacks,
     connections: usize,
-) -> Result<(), DownloadError> {
+) -> Result<FinalVerification, DownloadError> {
     let shared = DownloadShared {
         cancel: &cancel_flag,
         strict: &strict_chunk_verify,
@@ -315,6 +323,9 @@ pub fn download_with_resume(
         aborts: &aborts,
         plan: TransferPlan::new(),
         target: Mutex::new(None),
+        exec: ExecGate::default(),
+        clean_run: CleanRun::default(),
+        verification: VerificationRecord::default(),
     };
     // 文件大小要连上之后才知道，所以辅助线程先按请求的数量起好；
     // 它们只在有任务可领时才真正建立连接，小文件不会多出任何连接。
@@ -343,7 +354,7 @@ pub fn download_with_resume(
         // 无论成败都打断还登记着的连接（成功时主连接已交还连接池、不在其中，剩下的只有辅助连接），
         // 理由同上传侧：别让卡在死连接上的收尾拖住一个已经完成的任务。
         aborts.abort_all();
-        result
+        result.map(|()| shared.verification.outcome())
     })
 }
 
@@ -407,22 +418,24 @@ fn lead_loop(
             *connection,
         )
         .and_then(|target| {
-            if !should_skip_full_file_hash(shared.strict, checkpoint, target.size)? {
-                (callbacks.on_progress)(
-                    target.size,
-                    target.size,
-                    "verifying",
-                    current_retry_count(checkpoint),
-                );
-                verify_download_integrity(
-                    active_session,
-                    Path::new(&target.write_path),
-                    &target.remote_path,
-                    target.size,
-                    shared.cancel,
-                    checkpoint,
-                )?;
-            }
+            // 服务器算不了哈希时，只有「每块都校验过，且一口气传完」才免去把整个文件再读一遍。
+            let may_skip_read_back =
+                should_skip_full_file_hash(shared.strict, checkpoint, target.size)?
+                    && shared.clean_run.is_clean();
+            (callbacks.on_progress)(
+                target.size,
+                target.size,
+                "verifying",
+                current_retry_count(checkpoint),
+            );
+            verify_download_integrity(
+                active_session,
+                shared,
+                Path::new(&target.write_path),
+                &target.remote_path,
+                target.size,
+                may_skip_read_back,
+            )?;
             if target.write_path != target.final_local {
                 (callbacks.on_progress)(
                     target.size,
@@ -473,6 +486,7 @@ fn lead_loop(
                     return Err(err);
                 }
                 let retry_count = increment_retry_count(checkpoint)?;
+                shared.clean_run.interrupt();
                 if let Some((failed_session, abort_id)) = session.take() {
                     // 先打断再丢弃：会话析构时还要向服务器道别，在一条死连接上会空等一次超时。
                     shared.aborts.abort(abort_id);
@@ -674,7 +688,9 @@ fn prepare_download(
     done.truncate(local_size.unwrap_or(0));
 
     let fresh = done.is_empty();
-    if fresh && staged && !force && remote_size >= DELTA_MIN_BYTES {
+    shared.clean_run.begin(fresh);
+    // 比对旧版本要让服务器算每一块的哈希，只开放 SFTP 的服务器做不了，不必去试。
+    if fresh && staged && !force && remote_size >= DELTA_MIN_BYTES && shared.exec.allowed(session) {
         done = seed_from_existing_local(
             session,
             shared,
@@ -832,7 +848,11 @@ fn verify_resume_boundaries(
     let on_activity = &shared.callbacks.on_activity;
     let mut remote_file = open_remote_for_download(sftp, remote_path)?;
     // 优先让服务器自己算这一块的哈希；走不通再把这一块读回来。
-    let mut hasher = BlockHasher::start(session, remote_path);
+    let mut hasher = shared
+        .exec
+        .allowed(session)
+        .then(|| BlockHasher::start(session, remote_path))
+        .flatten();
     let mut buffer = vec![0_u8; CHUNK_SIZE as usize];
     for &(_, end) in done.ranges() {
         let start = align_down(end - 1);
@@ -1008,6 +1028,7 @@ fn helper_loop(config: &ConnectionConfig, shared: &DownloadShared<'_>, index: us
             }
             Err(err) => {
                 let delay = backoff.next_delay_ms(shared.transferred());
+                shared.clean_run.interrupt();
                 log::warn!("parallel download connection {index} interrupted ({err}), retrying in {delay}ms");
                 if sleep_backoff::<DownloadError>(shared.cancel, delay).is_err() {
                     return;
@@ -1117,19 +1138,41 @@ fn write_local_chunk(file: &mut File, offset: u64, data: &[u8]) -> Result<(), Do
         .map_err(|e| DownloadError::LocalIo(e.to_string()))
 }
 
+/// 最终的整文件校验，规则与上传侧相同：服务器能自己算哈希时一定做；算不了时，
+/// `may_skip_read_back` 为真才免去把整个文件再从服务器读一遍。
 fn verify_download_integrity(
     session: &Session,
+    shared: &DownloadShared<'_>,
     local_path: &Path,
     remote_path: &str,
     remote_size: u64,
-    cancel_flag: &AtomicBool,
-    checkpoint: &Mutex<DownloadCheckpoint>,
+    may_skip_read_back: bool,
 ) -> Result<u32, DownloadError> {
+    let (cancel_flag, checkpoint) = (shared.cancel, shared.checkpoint);
     ensure_not_cancelled(cancel_flag, checkpoint)?;
+    // 先问服务器：它算不了、又允许跳过时，本地这一遍哈希也就不必算了。
+    let server_hash = shared
+        .exec
+        .allowed(session)
+        .then(|| remote_file_sha256(session, remote_path, remote_size, cancel_flag))
+        .flatten();
+    if server_hash.is_none() && may_skip_read_back {
+        log::info!(
+            "final_hash_skipped reason=chunk_verified_clean_run bytes={remote_size} server_hash=unavailable"
+        );
+        return Ok(current_retry_count(checkpoint));
+    }
+    log::info!(
+        "final_hash_start bytes={remote_size} method={}",
+        if server_hash.is_some() {
+            "server"
+        } else {
+            "read_back"
+        }
+    );
     let local_hash = sha256_local_file(session, local_path, cancel_flag, checkpoint)?;
     let sftp = session.sftp().map_err(DownloadError::SftpProtocol)?;
-    // 优先让服务器自己算：把整个文件再读一遍等于流量翻倍。走不通（不能执行命令等）才读。
-    let remote_result = match remote_file_sha256(session, remote_path, remote_size, cancel_flag) {
+    let remote_result = match server_hash {
         Some(hash) => Ok(hash),
         None => sha256_remote_file(&sftp, remote_path, remote_size, cancel_flag, checkpoint),
     };
@@ -1171,6 +1214,7 @@ fn verify_download_integrity(
         return Err(DownloadError::HashMismatch);
     }
     log::info!("download sha256 verified for {remote_path}");
+    shared.verification.whole_file_hash_matched();
     Ok(current_retry_count(checkpoint))
 }
 

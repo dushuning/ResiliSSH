@@ -136,6 +136,8 @@ export const en: Record<string, string> = {
   "检测到未完成上传": "Unfinished upload found",
   "点击「{action}」继续": "Click “{action}” to resume",
   "将强制覆盖本地文件": "Will overwrite the local file",
+  "无法安全替换远端已有的文件": "The existing remote file cannot be replaced safely",
+  "请换一个目标文件名，或请管理员允许该账号执行命令后再试": "Use a different destination name, or ask the administrator to allow command execution for this account",
   "将强制覆盖远端文件": "Will overwrite the remote file",
   "直接开始下载即可重试校验": "Start the download to retry verification",
   "直接开始上传即可重试校验": "Start the upload to retry verification",

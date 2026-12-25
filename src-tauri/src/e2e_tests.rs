@@ -10,8 +10,8 @@ use crate::checkpoint::{AuthKind, CheckpointStatus, UploadCheckpoint};
 use crate::download_checkpoint::DownloadCheckpoint;
 use crate::sftp::{
     download_with_resume, local_sha256, remote_free_bytes, remote_sha256, upload_with_resume,
-    AbortHandles, AuthMethod, ConnectionConfig, DownloadCallbacks, DownloadError, UploadCallbacks,
-    UploadError,
+    AbortHandles, AuthMethod, ConnectionConfig, DownloadCallbacks, DownloadError,
+    FinalVerification, UploadCallbacks, UploadError,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -147,7 +147,7 @@ fn upload(
     strict: bool,
     checkpoint: &Arc<Mutex<UploadCheckpoint>>,
     cancel_at: Option<u64>,
-) -> (Result<(), UploadError>, u64) {
+) -> (Result<FinalVerification, UploadError>, u64) {
     let cancel = Arc::new(AtomicBool::new(false));
     let (callbacks, run) = upload_callbacks(cancel_at.map(|at| (at, cancel.clone())));
     let result = upload_with_resume(
@@ -312,7 +312,7 @@ fn download(
     local: &str,
     checkpoint: &Arc<Mutex<DownloadCheckpoint>>,
     cancel_at: Option<u64>,
-) -> (Result<(), DownloadError>, u64) {
+) -> (Result<FinalVerification, DownloadError>, u64) {
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let first_offset = Arc::new(AtomicU64::new(u64::MAX));
@@ -675,9 +675,6 @@ fn e2e_sftp_only_replace_preserves_original() {
     std::fs::write(&remote, &old).unwrap();
     std::fs::write(&part, &new).unwrap();
     let (session, _) = crate::sftp::connect_session(&env.config).expect("connect");
-    // 强制 SFTP 服务不会回答 shell 命令；缩短测试等待，不改变生产超时。
-    const TEST_COMMAND_TIMEOUT_MS: u32 = 500;
-    session.set_timeout(TEST_COMMAND_TIMEOUT_MS);
     let result = crate::sftp::promote_staged_file(
         &session,
         &part,
@@ -1016,7 +1013,7 @@ fn observing_upload(
     strict: bool,
     checkpoint: &Arc<Mutex<UploadCheckpoint>>,
     at: Option<(u64, Box<dyn Fn() + Send + Sync>)>,
-) -> (Result<(), UploadError>, Vec<String>) {
+) -> (Result<FinalVerification, UploadError>, Vec<String>) {
     let statuses = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = statuses.clone();
     let fired = AtomicBool::new(false);
@@ -1078,18 +1075,20 @@ fn e2e_fully_staged_upload_only_needs_verify_and_replace() {
     assert!(!part.exists());
 }
 
-/// 「可靠模式跳过整文件哈希」只在每一块都读回过时成立：先用快速模式传一部分再切到可靠模式续传，
-/// 前半段从未校验，结束时必须做整文件哈希；全程可靠模式则可以跳过。
+/// 逐块校验只证明每一块「写完那一刻」是对的。之后远端数据若被破坏（服务器崩溃丢了未落盘的数据、
+/// 别的程序改写了临时文件），每一块都早已通过校验，文件大小也对，只有最终的整文件哈希能发现。
+/// 以前可靠模式在这种情况下会跳过整文件哈希并报告「校验通过」。
 #[test]
-fn e2e_full_hash_is_skipped_only_when_every_chunk_was_read_back() {
+fn e2e_final_hash_catches_damage_after_chunks_were_verified() {
     let _guard = serial();
-    let Some(env) = env("mixed-modes") else {
+    let Some(env) = env("late-damage") else {
         return;
     };
-    let local = env.work.join("local/mixed.bin");
+    let local = env.work.join("local/late.bin");
     std::fs::write(&local, sample_bytes(FILE_SIZE, 111)).unwrap();
-    let remote = env.work.join("remote/mixed.bin");
+    let remote = env.work.join("remote/late.bin");
     let remote_str = remote.to_string_lossy().to_string();
+    let part = PathBuf::from(crate::sftp::staging_path(&remote_str));
     let cp = Arc::new(Mutex::new(upload_checkpoint(
         &local,
         &remote_str,
@@ -1097,19 +1096,44 @@ fn e2e_full_hash_is_skipped_only_when_every_chunk_was_read_back() {
         FILE_SIZE as u64,
     )));
 
-    let (first, _) = upload(&env, &local, &remote_str, false, &cp, Some(CANCEL_AT));
-    assert!(
-        matches!(first, Err(UploadError::Cancelled)),
-        "fast-mode run should be cancelled"
+    // 传到 CANCEL_AT 时第一块早已写完并校验过：此时把它改坏，大小不变。
+    let damaged = part.clone();
+    let damage = Box::new(move || {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&damaged)
+            .expect("staging file exists while uploading");
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&[0_u8; 4096]).unwrap();
+    });
+    let (result, _) = observing_upload(
+        &env,
+        &local,
+        &remote_str,
+        true,
+        &cp,
+        Some((CANCEL_AT, damage)),
     );
-    let (second, statuses) = observing_upload(&env, &local, &remote_str, true, &cp, None);
-    second.expect("resumed upload should succeed");
     assert!(
-        statuses.iter().any(|s| s == "verifying"),
-        "mixed-mode upload must hash the whole file: {statuses:?}"
+        matches!(result, Err(UploadError::HashMismatch)),
+        "a strict upload must not report success for a damaged file: {result:?}"
     );
-    assert_same_file(&local, &remote);
+    assert!(
+        !remote.exists(),
+        "a file that failed verification must never be promoted"
+    );
+}
 
+/// 服务器能自己算哈希时，可靠模式也一定做整文件哈希（不占带宽），并如实上报校验方式。
+#[test]
+fn e2e_strict_upload_and_download_end_with_whole_file_hash() {
+    let _guard = serial();
+    let Some(env) = env("strict-final-hash") else {
+        return;
+    };
+    let local = env.work.join("local/strict.bin");
+    std::fs::write(&local, sample_bytes(FILE_SIZE, 116)).unwrap();
     let remote = env.work.join("remote/strict.bin");
     let remote_str = remote.to_string_lossy().to_string();
     let cp = Arc::new(Mutex::new(upload_checkpoint(
@@ -1118,13 +1142,146 @@ fn e2e_full_hash_is_skipped_only_when_every_chunk_was_read_back() {
         &env,
         FILE_SIZE as u64,
     )));
-    let (strict, statuses) = observing_upload(&env, &local, &remote_str, true, &cp, None);
-    strict.expect("strict upload should succeed");
+    let (uploaded, _) = observing_upload(&env, &local, &remote_str, true, &cp, None);
+    assert_eq!(
+        uploaded.expect("strict upload should succeed"),
+        FinalVerification::WholeFileHash
+    );
+
+    let back = env.work.join("local/strict-back.bin");
+    let back_str = back.to_string_lossy().to_string();
+    let cp = Arc::new(Mutex::new(download_checkpoint(
+        &env,
+        &remote_str,
+        &back_str,
+        FILE_SIZE as u64,
+    )));
+    // download() 这个辅助函数固定使用可靠模式。
+    let (downloaded, _) = download(&env, &remote_str, &back_str, &cp, None);
+    assert_eq!(
+        downloaded.expect("strict download should succeed"),
+        FinalVerification::WholeFileHash
+    );
+    assert_same_file(&local, &back);
+}
+
+/// 只开放 SFTP 的服务器必须立刻给出确定结论，而不是让每个辅助命令各自等到超时。
+#[test]
+#[ignore = "requires the SFTP-only test sshd; run with --ignored"]
+fn e2e_sftp_only_exec_probe_is_fast_and_definite() {
+    assert_eq!(std::env::var("RESILISS_E2E_SFTP_ONLY").as_deref(), Ok("1"));
+    let _guard = serial();
+    let env = env("sftp-only-probe").expect("SFTP-only test environment required");
+    let (session, _) = crate::sftp::connect_session(&env.config).expect("connect");
+    let asked = std::time::Instant::now();
+    assert_eq!(
+        crate::sftp::probe_exec(&session),
+        crate::sftp::ExecSupport::Unavailable
+    );
+    // 没有改会话超时：结论必须来自服务器的答复，而不是等出来的。
     assert!(
-        !statuses.iter().any(|s| s == "verifying"),
-        "all-strict upload can skip the full hash: {statuses:?}"
+        asked.elapsed() < SFTP_ONLY_ANSWER_LIMIT,
+        "probe took {:?}",
+        asked.elapsed()
     );
 }
+
+/// 只开放 SFTP 的服务器上，一次完整的可靠模式上传（新文件）应当正常完成，
+/// 且不会在「服务器端哈希」「原子替换」这些做不了的步骤上空等。
+#[test]
+#[ignore = "requires the SFTP-only test sshd; run with --ignored"]
+fn e2e_sftp_only_strict_upload_completes_without_waiting_on_commands() {
+    assert_eq!(std::env::var("RESILISS_E2E_SFTP_ONLY").as_deref(), Ok("1"));
+    let _guard = serial();
+    let env = env("sftp-only-upload").expect("SFTP-only test environment required");
+    let local = env.work.join("local/plain.bin");
+    std::fs::write(&local, sample_bytes(FILE_SIZE, 113)).unwrap();
+    let remote = env.work.join("remote/plain.bin");
+    let remote_str = remote.to_string_lossy().to_string();
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        FILE_SIZE as u64,
+    )));
+    let started = std::time::Instant::now();
+    let (result, _) = observing_upload(&env, &local, &remote_str, true, &cp, None);
+    // 服务器算不了哈希、这次又是一口气传完的：允许只凭逐块校验完成，并且如实上报。
+    assert_eq!(
+        result.expect("upload to an SFTP-only server should succeed"),
+        FinalVerification::ChunksOnly
+    );
+    assert_same_file(&local, &remote);
+    assert!(
+        started.elapsed() < SFTP_ONLY_UPLOAD_LIMIT,
+        "upload took {:?}",
+        started.elapsed()
+    );
+}
+
+/// 目标已存在、服务器又只开放 SFTP：必须在发送任何数据之前就停下，预检也要给出同样的结论。
+/// 以前要等整个文件传完并校验完，才在最后的替换步骤报错。
+#[test]
+#[ignore = "requires the SFTP-only test sshd; run with --ignored"]
+fn e2e_sftp_only_existing_target_is_refused_before_any_data_is_sent() {
+    assert_eq!(std::env::var("RESILISS_E2E_SFTP_ONLY").as_deref(), Ok("1"));
+    let _guard = serial();
+    let env = env("sftp-only-existing").expect("SFTP-only test environment required");
+    let AuthMethod::PrivateKey { key_path, .. } = &env.config.auth else {
+        unreachable!()
+    };
+    let local = env.work.join("local/new.bin");
+    std::fs::write(&local, sample_bytes(FILE_SIZE, 114)).unwrap();
+    let remote = env.work.join("remote/existing.bin");
+    let remote_str = remote.to_string_lossy().to_string();
+    let old = sample_bytes(4096, 115);
+    std::fs::write(&remote, &old).unwrap();
+
+    let probe = crate::probe_remote_upload(crate::ProbeUploadRequest {
+        host: env.config.host.clone(),
+        port: env.config.port,
+        username: env.config.username.clone(),
+        auth_type: "key".into(),
+        password: None,
+        key_path: Some(key_path.clone()),
+        key_passphrase: None,
+        jump: None,
+        local_path: local.to_string_lossy().into_owned(),
+        remote_path: remote_str.clone(),
+    })
+    .expect("preflight itself should succeed");
+    assert_eq!(probe.action, "replace_unavailable");
+
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        FILE_SIZE as u64,
+    )));
+    let (result, statuses) = observing_upload(&env, &local, &remote_str, true, &cp, None);
+    assert!(
+        matches!(result, Err(UploadError::InvalidRemotePath(_))),
+        "{result:?}"
+    );
+    assert!(
+        !statuses.iter().any(|s| s == "uploading"),
+        "no data may be sent: {statuses:?}"
+    );
+    assert_eq!(
+        std::fs::read(&remote).unwrap(),
+        old,
+        "original must survive"
+    );
+    assert!(
+        !Path::new(&crate::sftp::staging_path(&remote_str)).exists(),
+        "no staging file may be left behind"
+    );
+}
+
+/// 本机回环上一次探测只要几毫秒；留足余量，但远小于会话的单次操作超时（约 30 秒）。
+const SFTP_ONLY_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// 几 MB 的文件在本机回环上一两秒传完；任何一步落到「等超时」都会超过这个上限。
+const SFTP_ONLY_UPLOAD_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// 上传途中本地文件被改写（如构建脚本重新生成了产物）：各块来自不同版本、逐块校验却都能通过，
 /// 必须以明确的错误结束，目标路径上不能出现这个拼出来的文件。
@@ -1311,7 +1468,7 @@ fn parallel_upload(
     strict: bool,
     checkpoint: &Arc<Mutex<UploadCheckpoint>>,
     cancel_at: Option<u64>,
-) -> (Result<(), UploadError>, usize) {
+) -> (Result<FinalVerification, UploadError>, usize) {
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let aborts = Arc::new(AbortHandles::default());

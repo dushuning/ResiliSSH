@@ -6,6 +6,7 @@
 //! 调用方退回读回比对，绝不能因为这条捷径走不通而让传输失败。
 
 use super::client::{disable_keepalive, enable_keepalive};
+use super::exec::{run_script, sh};
 use super::preflight::shell_quote;
 use super::transfer_common::CHUNK_SIZE;
 use ssh2::{Channel, Session};
@@ -30,11 +31,6 @@ const PICK_HASH_TOOL: &str = "if command -v sha256sum >/dev/null 2>&1; then H='s
 elif command -v shasum >/dev/null 2>&1; then H='shasum -a 256'; \
 elif command -v openssl >/dev/null 2>&1; then H='openssl dgst -sha256 -r'; \
 else exit 3; fi";
-
-/// 用户的登录 shell 可能是 fish / csh，脚本语法不通用，统一交给 sh 执行。
-fn sh(script: &str) -> String {
-    format!("sh -c {}", shell_quote(script))
-}
 
 fn parse_hash(reply: &str) -> Option<[u8; 32]> {
     let hex = reply.split_whitespace().next()?;
@@ -103,8 +99,7 @@ pub fn remote_file_sha256(
     // 服务器读文件期间连接上没有任何流量，需要 keepalive 保住 NAT / 防火墙上的连接。
     let _keepalive = KeepaliveScope::new(session);
     let script = format!("{PICK_HASH_TOOL}; $H < {}", shell_quote(path));
-    let mut channel = session.channel_session().ok()?;
-    channel.exec(&sh(&script)).ok()?;
+    let mut channel = run_script(session, &script)?;
     let deadline = deadline_for(size);
     let hash = read_line(&mut channel, deadline, cancel, &|| {})
         .as_deref()
@@ -137,8 +132,7 @@ pub fn remote_block_hashes(
          dd if={} bs={CHUNK_SIZE} skip=\"$i\" count=1 2>/dev/null | $H; i=$((i+1)); done",
         shell_quote(path)
     );
-    let mut channel = session.channel_session().ok()?;
-    channel.exec(&sh(&script)).ok()?;
+    let mut channel = run_script(session, &script)?;
     let deadline = deadline_for(blocks * CHUNK_SIZE);
     let mut hashes = Vec::with_capacity(blocks as usize);
     for _ in 0..blocks {
@@ -168,12 +162,9 @@ pub fn remote_copy(
         shell_quote(from),
         shell_quote(to)
     );
-    let Ok(mut channel) = session.channel_session() else {
+    let Some(mut channel) = run_script(session, &script) else {
         return false;
     };
-    if channel.exec(&sh(&script)).is_err() {
-        return false;
-    }
     read_line(&mut channel, deadline_for(size), cancel, on_wait).as_deref() == Some(COPY_OK_MARK)
 }
 

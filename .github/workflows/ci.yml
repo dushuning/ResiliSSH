@@ -83,7 +83,7 @@ jobs:
           RESILISS_E2E_REQUIRED: "1"
         run: cargo test e2e -- --test-threads=1
 
-      - name: SFTP-only replacement safety test
+      - name: SFTP-only server tests
         working-directory: src-tauri
         env:
           RESILISS_E2E_PORT: "2300"
@@ -96,7 +96,7 @@ jobs:
           ../scripts/e2e-sshd.sh > "$RUNNER_TEMP/sshd-sftp-only.log" 2>&1 &
           for _ in $(seq 1 30); do
             if nc -z 127.0.0.1 "$RESILISS_E2E_PORT"; then
-              cargo test e2e_sftp_only_replace_preserves_original -- --ignored --test-threads=1
+              cargo test e2e_sftp_only -- --ignored --test-threads=1
               exit $?
             fi
             sleep 1

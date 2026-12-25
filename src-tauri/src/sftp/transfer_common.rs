@@ -169,7 +169,61 @@ pub type ProgressCallback = Box<dyn Fn(u64, u64, &str, u32) + Send + Sync>;
 /// 重试回调：第几次重试、多少毫秒后重连、失败原因。
 pub type RetryCallback = Box<dyn Fn(u32, u64, &str) + Send + Sync>;
 
+/// 一次成功的传输最终是靠什么确认内容一致的。界面和回执据此如实描述，不把「逐块校验」说成「整文件哈希一致」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalVerification {
+    /// 整个文件的 SHA-256 在两端比对一致。
+    WholeFileHash,
+    /// 每一块写入后都校验过，但没有做整文件哈希（服务器算不了哈希，且这次是一口气传完的）。
+    ChunksOnly,
+}
+
+/// 记录本次传输是否做过整文件哈希；由最终校验置位，传输结束时读出。
+#[derive(Default)]
+pub struct VerificationRecord(AtomicBool);
+
+impl VerificationRecord {
+    pub fn whole_file_hash_matched(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn outcome(&self) -> FinalVerification {
+        if self.0.load(Ordering::Relaxed) {
+            FinalVerification::WholeFileHash
+        } else {
+            FinalVerification::ChunksOnly
+        }
+    }
+}
+
+/// 这次传输是否「一口气传完」：本次进程从零开始，且途中没有任何一条连接断过。
+///
+/// 逐块校验只能证明每一块「写完那一刻」是对的。之后服务器若崩溃重启、丢掉了还没落盘的数据，
+/// 客户端看到的只是断线，重连续传后文件大小照样达标，中间却可能留下空洞；跨进程续传时，
+/// 断点里「全部块已校验」的记录也是原样继承来的。这两种情况下，只有整文件哈希能发现问题，
+/// 所以跳过整文件哈希的前提除了「每块都校验过」，还必须是这个标记为真。
+#[derive(Default)]
+pub struct CleanRun(AtomicBool);
+
+impl CleanRun {
+    /// 准备阶段调用：从零开始（没有沿用任何断点进度）才算干净的开始。
+    pub fn begin(&self, from_scratch: bool) {
+        self.0.store(from_scratch, Ordering::Relaxed);
+    }
+
+    /// 任何一条连接在传输途中失败时调用。
+    pub fn interrupt(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// 弱网可靠模式下每块都已读回比对过，全部块校验通过时整文件哈希只是重复劳动，可以跳过。
+/// 这只是必要条件之一：调用方还要结合 `CleanRun`，并且只在服务器算不了哈希时才真正跳过
+/// （服务器端哈希不占带宽，能做就一定做）。
 /// 前提是「每一块」都读回过：先用快速模式传了一部分、再切到可靠模式续传时，前面那部分
 /// 从未校验，必须照常做整文件哈希——所以看的是断点里的记录，而不只是当前的模式。
 pub fn should_skip_full_file_hash<C: TransferCheckpoint>(
@@ -264,6 +318,25 @@ pub fn sha256_remote_file<C: TransferCheckpoint>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_run_requires_a_fresh_start_and_no_interruption() {
+        let run = CleanRun::default();
+        assert!(
+            !run.is_clean(),
+            "unknown until the transfer has been prepared"
+        );
+        run.begin(true);
+        assert!(run.is_clean());
+        run.interrupt();
+        assert!(
+            !run.is_clean(),
+            "a dropped connection ends the clean run for good"
+        );
+        // 续传（沿用了断点进度）从一开始就不算干净。
+        run.begin(false);
+        assert!(!run.is_clean());
+    }
 
     #[test]
     fn align_down_snaps_to_chunk_start() {

@@ -46,8 +46,8 @@ use sftp::{
     run_remote_command as run_sftp_remote_command, staging_path,
     test_connection as test_sftp_connection, upload_with_resume, AbortHandles, AuthMethod,
     CommandContext, CommandOutcome, ConnectionConfig, DownloadCallbacks, DownloadError,
-    HostKeyInfo, RemoteDirListing, UploadCallbacks, UploadError, DEFAULT_CONNECTIONS,
-    MAX_JUMP_HOPS,
+    FinalVerification, HostKeyInfo, RemoteDirListing, UploadCallbacks, UploadError,
+    DEFAULT_CONNECTIONS, MAX_JUMP_HOPS,
 };
 
 use serde::{Deserialize, Serialize};
@@ -550,16 +550,23 @@ fn format_download_failure(err: &DownloadError, remote_path: &str, retry_count: 
     )
 }
 
-fn completed_verify_summary(strict_chunk_verify: bool) -> String {
-    if strict_chunk_verify {
-        crate::tr!(
+/// 结果页和回执上的校验说明。必须如实反映实际做过的校验：没有做整文件哈希时不能写「SHA-256 一致」。
+fn completed_verify_summary(strict_chunk_verify: bool, verification: FinalVerification) -> String {
+    match (verification, strict_chunk_verify) {
+        (FinalVerification::WholeFileHash, true) => crate::tr!(
             "校验通过 · 逐块校验 + SHA-256 一致",
             "Verified · per-chunk check + SHA-256 match"
-        )
-        .to_string()
-    } else {
-        crate::tr!("校验通过 · SHA-256 一致", "Verified · SHA-256 match").to_string()
+        ),
+        (FinalVerification::WholeFileHash, false) => {
+            crate::tr!("校验通过 · SHA-256 一致", "Verified · SHA-256 match")
+        }
+        // 只在服务器算不了哈希、且一口气传完时出现（见 sftp::transfer_common::CleanRun）。
+        (FinalVerification::ChunksOnly, _) => crate::tr!(
+            "校验通过 · 逐块校验（服务器不支持整文件哈希）",
+            "Verified · per-chunk check (server cannot hash the whole file)"
+        ),
     }
+    .to_string()
 }
 
 /// 在访达中显示应用的数据位置（设置页里那几行路径），方便反馈问题时找到日志。
@@ -956,6 +963,9 @@ fn list_upload_history() -> Result<Vec<history::UploadHistoryEntry>, String> {
     list_history()
 }
 
+/// 预检结论：目标已存在且服务器无法安全替换它。前端据此在开始前拦下（见 src/app/transfer.ts）。
+const PROBE_ACTION_REPLACE_UNAVAILABLE: &str = "replace_unavailable";
+
 /// 上传预检中优先于续传/覆盖判断的两种结论：远端已是同一个文件（无需上传），
 /// 或远端空间不足（传到一半才失败不如现在就告诉用户）。都不成立时返回 None 走原流程。
 #[expect(
@@ -1199,6 +1209,25 @@ fn probe_remote_upload(request: ProbeUploadRequest) -> Result<RemoteUploadProbe,
 
         let (action, message) = if let Some(preflight) = preflight {
             preflight
+        // 目标已存在时，新文件要靠服务器上的 mv 原子替换旧文件。只开放 SFTP 的服务器做不到，
+        // 而「先删旧文件再改名」中途断线会让两份都丢，所以引擎宁可不替换。这一点必须现在就说：
+        // 以前要等整个文件传完、校验完，才在最后一步报错。只在服务器明确答复「不能执行命令」时拦，
+        // 没问出结果（如超时）不拦，避免弱网下误报。
+        } else if remote_exists
+            && staged
+            && sftp::probe_exec(&session) == sftp::ExecSupport::Unavailable
+        {
+            log::warn!(
+                "upload_preflight_replace_unavailable target={actual_remote_path} remote_size={remote_size}"
+            );
+            (
+                PROBE_ACTION_REPLACE_UNAVAILABLE,
+                crate::tr!(
+                    "远端已有同名文件，而这台服务器只开放 SFTP、不允许执行命令，无法在不冒丢失旧文件风险的前提下替换它。旧文件未被改动",
+                    "A file with this name already exists, and this server only allows SFTP (no command execution), so it cannot be replaced without risking the existing file. The existing file has not been touched"
+                )
+                .into(),
+            )
         // 以下两个分支只看「属于这次传输」的断点：用全局断点的话，另一个文件留下的失败状态
         // 会让这次传输被报成「仅需重试校验」并跳过覆盖确认，实际却是整份重传、替换远端文件。
         } else if matching_checkpoint.is_some_and(|cp| {
@@ -1972,7 +2001,7 @@ fn start_upload(
         heartbeat.set_active(false);
 
         match result {
-            Ok(()) => {
+            Ok(verification) => {
                 if let Ok(cp) = checkpoint_for_thread.lock() {
                     let _ = save_checkpoint(&cp);
                     let _ = clear_checkpoint();
@@ -1992,6 +2021,7 @@ fn start_upload(
                         activity::Category::Verify,
                         completed_verify_summary(
                             strict_chunk_verify_summary.load(Ordering::Relaxed),
+                            verification,
                         ),
                     );
                     activity::success(
@@ -2026,6 +2056,7 @@ fn start_upload(
                             retry_count: cp.retry_count,
                             verify_summary: Some(completed_verify_summary(
                                 strict_chunk_verify_summary.load(Ordering::Relaxed),
+                                verification,
                             )),
                             done_ranges: None,
                         },
@@ -2558,7 +2589,7 @@ fn start_download(
         heartbeat.set_active(false);
 
         match result {
-            Ok(()) => {
+            Ok(verification) => {
                 if let Ok(cp) = checkpoint_for_thread.lock() {
                     let _ = save_download_checkpoint(&cp);
                     let _ = clear_download_checkpoint();
@@ -2578,6 +2609,7 @@ fn start_download(
                         activity::Category::Verify,
                         completed_verify_summary(
                             strict_chunk_verify_summary.load(Ordering::Relaxed),
+                            verification,
                         ),
                     );
                     activity::success(
@@ -2612,6 +2644,7 @@ fn start_download(
                             retry_count: cp.retry_count,
                             verify_summary: Some(completed_verify_summary(
                                 strict_chunk_verify_summary.load(Ordering::Relaxed),
+                                verification,
                             )),
                             done_ranges: None,
                         },

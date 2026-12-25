@@ -112,6 +112,15 @@ export function analyzeProbeState(
       showClear: false,
     };
   }
+  if (action === "replace_unavailable") {
+    return {
+      kind: "error",
+      title: t("无法安全替换远端已有的文件"),
+      detail: probe.message,
+      hint: t("请换一个目标文件名，或请管理员允许该账号执行命令后再试"),
+      showClear: false,
+    };
+  }
   if (action === "verify_retry") {
     return {
       kind: "info",

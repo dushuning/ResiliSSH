@@ -3,6 +3,7 @@
 //! 两项检查都是「尽力而为」：服务器不支持（如不提供 statvfs 扩展、只允许 SFTP 不允许执行命令）
 //! 时返回 None，调用方按原有流程继续，绝不能因为预检本身失败而阻止传输。
 
+use super::exec::run_script;
 use sha2::{Digest, Sha256};
 use ssh2::{Session, Sftp};
 use std::collections::HashMap;
@@ -59,10 +60,10 @@ fn nearest_existing_dir(sftp: &Sftp, remote_file: &str) -> Option<String> {
 }
 
 fn df_available(session: &Session, dir: &str) -> Option<u64> {
-    let mut channel = session.channel_session().ok()?;
-    channel
-        .exec(&format!("df -Pk -- {} 2>/dev/null", shell_quote(dir)))
-        .ok()?;
+    let mut channel = run_script(
+        session,
+        &format!("df -Pk -- {} 2>/dev/null", shell_quote(dir)),
+    )?;
     let mut output = String::new();
     channel.read_to_string(&mut output).ok()?;
     let _ = channel.wait_close();
@@ -111,8 +112,7 @@ pub fn remote_sha256(session: &Session, remote_path: &str) -> Option<String> {
     let quoted = shell_quote(remote_path);
     let command =
         format!("sha256sum -- {quoted} 2>/dev/null || shasum -a 256 -- {quoted} 2>/dev/null");
-    let mut channel = session.channel_session().ok()?;
-    channel.exec(&command).ok()?;
+    let mut channel = run_script(session, &command)?;
     let mut output = String::new();
     channel.read_to_string(&mut output).ok()?;
     let _ = channel.wait_close();
