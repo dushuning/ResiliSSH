@@ -84,6 +84,7 @@ fn expand_paths(sftp: &Sftp, paths: &[String]) -> ExpandedPaths {
         entries: Vec::new(),
         truncated: false,
         unreadable_dirs: Vec::new(),
+        skipped: Vec::new(),
     };
     for raw in paths {
         // 在处理下一个之前判断：恰好装满、后面也没有更多内容时不算被截断。
@@ -185,7 +186,15 @@ fn walk_remote(sftp: &Sftp, dir: &str, rel_dir: &str, out: &mut ExpandedPaths) {
             return;
         }
         let name = entry_name(&child);
-        if name.is_empty() || name == "." || name == ".." {
+        if name == "." || name == ".." {
+            continue;
+        }
+        if name.is_empty() {
+            // 名字不是合法 UTF-8（如 GBK 编码的中文名）：路径要以字符串形式发回服务器，转换后已不是原名。
+            out.skip(
+                child.to_string_lossy().to_string(),
+                "file name is not valid UTF-8",
+            );
             continue;
         }
         let child_path = join_remote_path(dir, &name);
@@ -198,6 +207,12 @@ fn walk_remote(sftp: &Sftp, dir: &str, rel_dir: &str, out: &mut ExpandedPaths) {
             );
         } else if stat.is_dir() {
             walk_remote(sftp, &child_path, &format!("{rel_dir}/{name}"), out);
+        } else {
+            // READDIR 给的是链接自身的属性：文件夹里的符号链接不跟随，设备等特殊文件也不下载。
+            out.skip(
+                child_path,
+                "symbolic link or special file is not downloaded",
+            );
         }
     }
 }

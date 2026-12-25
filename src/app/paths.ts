@@ -43,6 +43,13 @@ export function reportExpansionWarnings(expanded: ExpandedPaths) {
       }),
     );
   }
+  if (expanded.skipped.length > 0) {
+    notes.push(
+      t("{count} 个条目不会传输：符号链接、特殊文件或无法识别的文件名（详见日志）", {
+        count: expanded.skipped.length,
+      }),
+    );
+  }
   if (notes.length > 0) setStatus(notes.join(CLAUSE_SEPARATOR), "retry");
 }
 

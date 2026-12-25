@@ -32,47 +32,58 @@ pub struct ExpandedPaths {
     pub truncated: bool,
     /// 无权限等原因读不了的子目录。不能静默跳过：用户会以为整个文件夹都传完了。
     pub unreadable_dirs: Vec<String>,
+    /// 存在但不会传输的条目：文件夹里的符号链接（不跟随，避免成环或把树外的内容带进来）、
+    /// 设备和套接字之类的特殊文件、名字不是合法 UTF-8 的文件，以及选中后已经不存在的路径。
+    /// 同样要告诉用户：否则结果页显示「全部成功」，实际却少了东西。
+    pub skipped: Vec<String>,
+}
+
+impl ExpandedPaths {
+    /// 记下一个不会传输的条目，并在日志里留下原因。
+    pub fn skip(&mut self, path: String, reason: &str) {
+        log::warn!("transfer_entry_skipped path={path} reason={reason}");
+        self.skipped.push(path);
+    }
 }
 
 pub fn expand_local_paths(paths: &[String]) -> ExpandedPaths {
-    let mut entries = Vec::new();
-    let mut truncated = false;
-    let mut unreadable_dirs = Vec::new();
+    let mut out = ExpandedPaths {
+        entries: Vec::new(),
+        truncated: false,
+        unreadable_dirs: Vec::new(),
+        skipped: Vec::new(),
+    };
     for raw in paths {
         // 在处理下一个之前判断：恰好装满、后面也没有更多内容时不算被截断。
-        if entries.len() >= MAX_EXPANDED_FILES {
-            truncated = true;
+        if out.entries.len() >= MAX_EXPANDED_FILES {
+            out.truncated = true;
             break;
         }
         let path = PathBuf::from(raw);
         // 用户亲手选中的条目跟随符号链接：拖进来一个指向文件或目录的链接，意图就是传它指向的内容，
         // 不跟随的话它既不是文件也不是目录，会被一声不响地丢掉。递归进入目录后不再跟随（见 walk），
         // 避免链接成环或把树外的内容带进来。
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                out.skip(raw.clone(), &format!("cannot stat: {e}"));
+                continue;
+            }
         };
         if meta.is_file() {
-            push_file(&mut entries, &path, String::new(), meta.len());
+            push_file(&mut out.entries, &path, String::new(), meta.len());
         } else if meta.is_dir() {
             let root_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            walk(
-                &path,
-                &root_name,
-                &mut entries,
-                &mut truncated,
-                &mut unreadable_dirs,
-            );
+            walk(&path, &root_name, &mut out);
+        } else {
+            out.skip(raw.clone(), "not a regular file or directory");
         }
     }
-    entries.truncate(MAX_EXPANDED_FILES);
-    ExpandedPaths {
-        entries,
-        truncated,
-        unreadable_dirs,
-    }
+    out.entries.truncate(MAX_EXPANDED_FILES);
+    out
 }
 
 fn push_file(entries: &mut Vec<LocalEntry>, path: &Path, rel_dir: String, size: u64) {
@@ -88,18 +99,12 @@ fn push_file(entries: &mut Vec<LocalEntry>, path: &Path, rel_dir: String, size: 
     }
 }
 
-fn walk(
-    dir: &Path,
-    rel_dir: &str,
-    entries: &mut Vec<LocalEntry>,
-    truncated: &mut bool,
-    unreadable_dirs: &mut Vec<String>,
-) {
+fn walk(dir: &Path, rel_dir: &str, out: &mut ExpandedPaths) {
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
         Err(e) => {
             log::warn!("cannot read local dir {}: {e}", dir.display());
-            unreadable_dirs.push(dir.to_string_lossy().to_string());
+            out.unreadable_dirs.push(dir.to_string_lossy().to_string());
             return;
         }
     };
@@ -107,24 +112,33 @@ fn walk(
     let mut children: Vec<_> = read.flatten().collect();
     children.sort_by_key(|e| e.file_name());
     for child in children {
-        if entries.len() >= MAX_EXPANDED_FILES {
-            *truncated = true;
+        if out.entries.len() >= MAX_EXPANDED_FILES {
+            out.truncated = true;
             return;
         }
-        let Ok(meta) = child.path().symlink_metadata() else {
+        let path = child.path();
+        let shown = path.to_string_lossy().to_string();
+        // 路径之后要以字符串形式交给传输引擎：名字不是合法 UTF-8 的文件转成字符串后已经不是原来的路径，
+        // 打不开。与其让它在传输时以「文件不存在」失败，不如现在就列为跳过。
+        let Some(name) = child.file_name().to_str().map(str::to_string) else {
+            out.skip(shown, "file name is not valid UTF-8");
             continue;
         };
-        let name = child.file_name().to_string_lossy().to_string();
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                out.skip(shown, &format!("cannot stat: {e}"));
+                continue;
+            }
+        };
         if meta.is_file() {
-            push_file(entries, &child.path(), rel_dir.to_string(), meta.len());
+            push_file(&mut out.entries, &path, rel_dir.to_string(), meta.len());
         } else if meta.is_dir() {
-            walk(
-                &child.path(),
-                &format!("{rel_dir}/{name}"),
-                entries,
-                truncated,
-                unreadable_dirs,
-            );
+            walk(&path, &format!("{rel_dir}/{name}"), out);
+        } else if meta.file_type().is_symlink() {
+            out.skip(shown, "symbolic link inside a folder is not followed");
+        } else {
+            out.skip(shown, "special file");
         }
     }
 }
@@ -132,6 +146,32 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entries_that_will_not_be_transferred_are_reported() {
+        let root =
+            std::env::temp_dir().join(format!("resiliss-expand-skip-{}", std::process::id()));
+        let dist = root.join("dist");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(dist.join("app.js"), b"x").unwrap();
+        // 文件夹里的符号链接不跟随：以前它既不是文件也不是目录，被一声不响地丢掉。
+        std::os::unix::fs::symlink(dist.join("app.js"), dist.join("current.js")).unwrap();
+        let gone = root.join("deleted-after-selection.txt");
+
+        let result = expand_local_paths(&[
+            dist.to_string_lossy().to_string(),
+            gone.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(result.entries.len(), 1, "only the real file is transferred");
+        assert_eq!(
+            result.skipped,
+            vec![
+                dist.join("current.js").to_string_lossy().to_string(),
+                gone.to_string_lossy().to_string(),
+            ]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn expands_folder_keeping_structure_and_skips_junk() {

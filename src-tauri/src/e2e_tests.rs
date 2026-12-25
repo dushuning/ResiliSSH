@@ -430,6 +430,11 @@ fn e2e_expand_remote_folder_keeps_structure() {
     assert_eq!(expanded.entries[0].size, 6);
     assert!(!expanded.truncated);
     assert!(expanded.unreadable_dirs.is_empty());
+    // 没有被跟随的符号链接要报告出来，而不是一声不响地少了一项。
+    assert_eq!(
+        expanded.skipped,
+        vec![dist.join("outside").to_string_lossy().to_string()]
+    );
 }
 
 /// 让测试 sshd 自己充当跳板机：先连上它，再经它的 direct-tcpip 转发连回它自己。

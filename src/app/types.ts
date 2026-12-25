@@ -286,6 +286,8 @@ export interface ExpandedPaths {
   truncated: boolean;
   /** 读不了的子目录：其中的文件不在 entries 里，必须提醒用户。 */
   unreadable_dirs: string[];
+  /** 存在但不会传输的条目（文件夹里的符号链接、特殊文件、名字无法识别的文件）。 */
+  skipped: string[];
 }
 
 

@@ -943,7 +943,46 @@ fn set_language(language: String) {
 /// 把拖入/选择的文件和文件夹展开成待上传列表；遍历大目录可能较慢，所以放到后台线程。
 #[tauri::command(async)]
 fn expand_local_paths(paths: Vec<String>) -> local_files::ExpandedPaths {
-    local_files::expand_local_paths(&paths)
+    let expanded = local_files::expand_local_paths(&paths);
+    report_skipped_entries(&expanded.skipped);
+    expanded
+}
+
+/// 日志页里最多列出几个被跳过的条目；再多只报数量，完整清单在日志文件里（每个一行）。
+const SKIPPED_ENTRIES_SHOWN: usize = 5;
+
+/// 把「存在但不会传输」的条目写进活动日志：界面只提示数量，这里给出具体是哪些。
+fn report_skipped_entries(skipped: &[String]) {
+    if skipped.is_empty() {
+        return;
+    }
+    let shown = skipped
+        .iter()
+        .take(SKIPPED_ENTRIES_SHOWN)
+        .cloned()
+        .collect::<Vec<_>>();
+    let more = skipped.len() - shown.len();
+    let suffix = if more > 0 {
+        crate::tr!(
+            format!(" 等 {} 项", skipped.len()),
+            format!(" and {more} more")
+        )
+    } else {
+        String::new()
+    };
+    activity::warn(
+        activity::Category::Transfer,
+        crate::tr!(
+            format!(
+                "以下条目不会传输（符号链接、特殊文件或无法识别的文件名）：{}{suffix}",
+                shown.join("、")
+            ),
+            format!(
+                "These entries will not be transferred (symbolic links, special files or undecodable names): {}{suffix}",
+                shown.join(", ")
+            )
+        ),
+    );
 }
 
 #[derive(Serialize)]

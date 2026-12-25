@@ -126,6 +126,7 @@ pub(super) fn expand_remote_paths(
             ),
         );
     }
+    report_skipped_entries(&expanded.skipped);
     Ok(expanded)
 }
 

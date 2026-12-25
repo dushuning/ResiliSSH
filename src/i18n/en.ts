@@ -407,6 +407,7 @@ export const en: Record<string, string> = {
   "{folder}/ · {count} 个文件": "{folder}/ · {count} files",
   "将依次下载 {count} 个文件到：{dir}": "Will download {count} files, one by one, to: {dir}",
   "{count} 个文件夹无法读取，其中的文件不会传输（详见日志）": "{count} folder(s) could not be read; their files will not be transferred (see Activity)",
+  "{count} 个条目不会传输：符号链接、特殊文件或无法识别的文件名（详见日志）": "{count} entries will not be transferred: symbolic links, special files or undecodable names (see Activity)",
   "本地已是最新": "Already up to date locally",
   "开始后将直接完成，不会重新下载；如需重下请勾选「忽略断点，重新传输」": "Starting will finish immediately without downloading again. Select “Restart without resuming” to download anyway",
   "本地磁盘空间不足": "Not enough local disk space",

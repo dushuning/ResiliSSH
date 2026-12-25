@@ -476,6 +476,20 @@ fn locate_unknown_host(
     }
 }
 
+/// 文件夹里存在但不会传输的条目（符号链接、特殊文件、名字无法识别的文件）逐个列出来：
+/// 命令行常用在脚本里，结果少了文件却没有任何提示的话很难事后发现。不算错误，传输照常进行。
+fn warn_skipped(skipped: &[String]) {
+    for path in skipped {
+        eprintln!(
+            "{}",
+            tr!(
+                format!("跳过（符号链接、特殊文件或无法识别的文件名）：{path}"),
+                format!("Skipped (symbolic link, special file or undecodable name): {path}")
+            )
+        );
+    }
+}
+
 fn confirm_fingerprint(endpoint: &str, fingerprint: &str) -> Result<bool, String> {
     if !std::io::stdin().is_terminal() {
         // 没有人可以回答（脚本、CI）：宁可失败也不能替用户默认信任一台没见过的服务器。
@@ -906,6 +920,7 @@ fn plan_uploads(locals: &[String], remote: &str) -> Result<Vec<UploadJob>, Strin
                 format!("Cannot read directory {dir}")
             ));
         }
+        warn_skipped(&expanded.skipped);
         for entry in expanded.entries {
             jobs.push(UploadJob {
                 local: entry.path,
@@ -1065,6 +1080,7 @@ fn get_all(target: &str, local: &str, options: &Options) -> Result<(), String> {
             format!("Cannot read remote path {dir}")
         ));
     }
+    warn_skipped(&expanded.skipped);
     if expanded.entries.is_empty() {
         return Err(tr!("没有可下载的文件", "Nothing to download").into());
     }
