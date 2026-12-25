@@ -342,6 +342,21 @@ export type UploadStart = "started" | "declined" | "identical";
 export type ResultKind = "ok" | "warn" | "error" | "paused";
 
 
+/**
+ * 启动一个文件要用到的表单内容。点「开始」时（批量则在整批开始时）从表单读一次，
+ * 之后预检、确认、发给后端的启动请求都用这一份：隔着几次网络等待再回头读输入框的话，
+ * 「检查过的」和「实际传的」可能不是同一组值。
+ */
+export interface RunSpec {
+  localPath: string;
+  remotePath: string;
+  forceOverwrite: boolean;
+  reliable: boolean;
+  /** 传完后命令；下载时恒为空（该字段在下载模式下隐藏，不能悄悄执行）。 */
+  postCommand: string;
+}
+
+
 export interface ActiveQueue {
   items: QueueItem[];
   index: number;

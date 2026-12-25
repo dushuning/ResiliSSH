@@ -22,7 +22,7 @@ import { updateRemoteBrowseModeUi } from "./remoteBrowse";
 import { clearSavedBatch } from "./savedBatch";
 import { readParallelConnections } from "./settings";
 import { isBusy, state, transitionTask } from "./state";
-import { ByteRange, DownloadCheckpoint, DownloadRetryEvent, TransferDirection, TransferFailure, TransferView, UploadCheckpoint, UploadRetryEvent, UploadStart } from "./types";
+import { ByteRange, DownloadCheckpoint, DownloadRetryEvent, RunSpec, TransferDirection, TransferFailure, TransferView, UploadCheckpoint, UploadRetryEvent, UploadStart } from "./types";
 
 export function isDownloadMode(): boolean {
   return state.transferDirection === "download";
@@ -267,13 +267,25 @@ export function updateModeHint() {
 }
 
 
+/** 表单里与「传哪个文件、怎么传」有关的内容，读一次后整个启动流程都用这一份（见 RunSpec）。 */
+export function readRunSpec(): RunSpec {
+  return {
+    localPath: localPathInput.value.trim(),
+    remotePath: remotePathInput.value.trim(),
+    forceOverwrite: forceOverwriteInput.checked,
+    reliable: isReliableMode(),
+    postCommand: isDownloadMode() ? "" : postCommandInput.value.trim(),
+  };
+}
+
+
 /** 上传与下载的启动参数结构相同，方向由调用的后端命令决定。 */
-export function transferPayload(forceOverwrite: boolean) {
+export function transferPayload(spec: RunSpec, forceOverwrite: boolean) {
   return {
     ...connectionPayload(),
-    local_path: localPathInput.value.trim(),
-    remote_path: remotePathInput.value.trim(),
-    strict_chunk_verify: isReliableMode(),
+    local_path: spec.localPath,
+    remote_path: spec.remotePath,
+    strict_chunk_verify: spec.reliable,
     force_overwrite: forceOverwrite,
     // 弱网下多开几条连接各传文件的不同部分；小文件后端无论如何只用一条。批量中的每个文件用同一个值。
     connections: readParallelConnections(),
@@ -293,8 +305,8 @@ export async function startDownloadFlow() {
 
 
 /** 预检、确认、启动一个下载；与 startOneUpload 对称，批量下载逐个调用它。 */
-export async function startOneDownload(): Promise<UploadStart> {
-  const probe = await probeRemoteDownload();
+export async function startOneDownload(spec: RunSpec = readRunSpec()): Promise<UploadStart> {
+  const probe = await probeRemoteDownload(spec.localPath, spec.remotePath);
   clearStartPhase();
   // 批量中用户在预检期间点了取消：这个文件不再启动，交回队列收尾。
   if (state.appClosing || state.queueCancelRequested) return "declined";
@@ -303,7 +315,7 @@ export async function startOneDownload(): Promise<UploadStart> {
     showDownloadProbeResult(probe);
     throw new Error(probe.message);
   }
-  if (probe.action === "identical" && !forceOverwriteInput.checked) {
+  if (probe.action === "identical" && !spec.forceOverwrite) {
     showDownloadProbeResult(probe);
     state.runRemotePath = probe.resolved_remote_path;
     state.runLocalPath = probe.resolved_local_path;
@@ -311,11 +323,11 @@ export async function startOneDownload(): Promise<UploadStart> {
     state.runPostCommandTemplate = "";
     return "identical";
   }
-  const confirmed = await confirmDownloadAction(probe);
+  const confirmed = await confirmDownloadAction(probe, spec.forceOverwrite);
   if (!confirmed || state.appClosing || state.queueCancelRequested) return "declined";
 
   const forceOverwrite =
-    probe.action === "full_redownload" || forceOverwriteInput.checked;
+    probe.action === "full_redownload" || spec.forceOverwrite;
   state.runRemotePath = probe.resolved_remote_path;
   state.runLocalPath = probe.resolved_local_path;
   state.runPostCommandTemplate = "";
@@ -330,7 +342,7 @@ export async function startOneDownload(): Promise<UploadStart> {
 
   const taskId = beginTransferAttempt("download");
   try {
-    await invoke("start_download", { request: { ...transferPayload(forceOverwrite), task_id: taskId } });
+    await invoke("start_download", { request: { ...transferPayload(spec, forceOverwrite), task_id: taskId } });
   } catch (error) {
     taskEvents.retire(taskId);
     throw error;
@@ -374,8 +386,8 @@ export async function finishIdenticalTransfer(direction: TransferDirection) {
 }
 
 
-export async function startOneUpload(): Promise<UploadStart> {
-  const probe = await probeRemoteUpload();
+export async function startOneUpload(spec: RunSpec = readRunSpec()): Promise<UploadStart> {
+  const probe = await probeRemoteUpload(spec.localPath, spec.remotePath);
   clearStartPhase();
   // 批量中用户在预检期间点了取消：这个文件不再启动，交回队列收尾。
   if (state.appClosing || state.queueCancelRequested) return "declined";
@@ -385,21 +397,21 @@ export async function startOneUpload(): Promise<UploadStart> {
     throw new Error(probe.message);
   }
   // 勾了「忽略断点，重新传输」说明用户明确要重传，此时不走跳过逻辑。
-  if (probe.action === "identical" && !forceOverwriteInput.checked) {
+  if (probe.action === "identical" && !spec.forceOverwrite) {
     showProbeResult(probe);
     state.runRemotePath = probe.resolved_remote_path;
-    state.runLocalPath = localPathInput.value.trim();
-    state.runPostCommandTemplate = postCommandInput.value.trim();
+    state.runLocalPath = spec.localPath;
+    state.runPostCommandTemplate = spec.postCommand;
     return "identical";
   }
-  const confirmed = await confirmUploadAction(probe);
+  const confirmed = await confirmUploadAction(probe, spec.forceOverwrite);
   if (!confirmed || state.appClosing || state.queueCancelRequested) return "declined";
 
   const forceOverwrite =
-    probe.action === "full_reupload" || forceOverwriteInput.checked;
+    probe.action === "full_reupload" || spec.forceOverwrite;
   state.runRemotePath = probe.resolved_remote_path;
-  state.runLocalPath = localPathInput.value.trim();
-  state.runPostCommandTemplate = postCommandInput.value.trim();
+  state.runLocalPath = spec.localPath;
+  state.runPostCommandTemplate = spec.postCommand;
 
   setTransferring(true);
   state.retryCount = 0;
@@ -411,7 +423,7 @@ export async function startOneUpload(): Promise<UploadStart> {
 
   const taskId = beginTransferAttempt("upload");
   try {
-    await invoke("start_upload", { request: { ...transferPayload(forceOverwrite), task_id: taskId } });
+    await invoke("start_upload", { request: { ...transferPayload(spec, forceOverwrite), task_id: taskId } });
   } catch (error) {
     taskEvents.retire(taskId);
     throw error;

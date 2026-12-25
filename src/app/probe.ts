@@ -268,10 +268,12 @@ export function invalidateProbeOnEdit() {
 }
 
 
-export async function probeRemoteDownload(): Promise<RemoteDownloadProbe> {
+/** 不传路径时取表单当前内容（后台预检）；开始流程传入它启动时读好的那一份。 */
+export async function probeRemoteDownload(
+  localPath = localPathInput.value.trim(),
+  remotePath = remotePathInput.value.trim(),
+): Promise<RemoteDownloadProbe> {
   validateConnectionBeforeTransfer();
-  const localPath = localPathInput.value.trim();
-  const remotePath = remotePathInput.value.trim();
   if (!localPath) throw new Error(t("请填写本地保存路径"));
   if (!remotePath) throw new Error(t("请填写远端文件路径"));
 
@@ -279,7 +281,7 @@ export async function probeRemoteDownload(): Promise<RemoteDownloadProbe> {
 }
 
 
-export async function confirmDownloadAction(probe: RemoteDownloadProbe): Promise<boolean> {
+export async function confirmDownloadAction(probe: RemoteDownloadProbe, forceOverwrite: boolean): Promise<boolean> {
   showDownloadProbeResult(probe);
   if (state.activeQueue) return true;
 
@@ -287,7 +289,7 @@ export async function confirmDownloadAction(probe: RemoteDownloadProbe): Promise
     return true;
   }
 
-  if (forceOverwriteInput.checked) {
+  if (forceOverwrite) {
     return showConfirm(
       t("强制覆盖下载"),
       t("将从头重新下载，本地原文件在新文件校验通过后才会被替换。是否继续？"),
@@ -315,10 +317,12 @@ export async function confirmDownloadAction(probe: RemoteDownloadProbe): Promise
 }
 
 
-export async function probeRemoteUpload(): Promise<RemoteUploadProbe> {
+/** 不传路径时取表单当前内容（后台预检）；开始流程传入它启动时读好的那一份。 */
+export async function probeRemoteUpload(
+  localPath = localPathInput.value.trim(),
+  remotePath = remotePathInput.value.trim(),
+): Promise<RemoteUploadProbe> {
   validateConnectionBeforeTransfer();
-  const localPath = localPathInput.value.trim();
-  const remotePath = remotePathInput.value.trim();
   if (!localPath) throw new Error(t("请选择本地文件"));
   if (!remotePath) throw new Error(t("请填写远端路径"));
 
@@ -358,7 +362,7 @@ function sharedProbe<T extends RemoteUploadProbe | RemoteDownloadProbe>(
 }
 
 
-export async function confirmUploadAction(probe: RemoteUploadProbe): Promise<boolean> {
+export async function confirmUploadAction(probe: RemoteUploadProbe, forceOverwrite: boolean): Promise<boolean> {
   showProbeResult(probe);
   // 批量传输已在开始前统一确认过（见 confirmBatch），逐个文件不再询问。
   if (state.activeQueue) return true;
@@ -367,7 +371,7 @@ export async function confirmUploadAction(probe: RemoteUploadProbe): Promise<boo
     return true;
   }
 
-  if (forceOverwriteInput.checked) {
+  if (forceOverwrite) {
     return showConfirm(
       t("强制覆盖上传"),
       t("将从头重新上传，远端原文件在新文件校验通过后才会被替换。是否继续？"),

@@ -1,4 +1,4 @@
-import { reduceTask, type TaskState, type TaskAction } from "./taskState";
+import { freeOccupancy, isOccupied, reduceOccupancy, reduceTask, type OccupancyAction, type TaskState, type TaskAction } from "./taskState";
 import type { ConnectionPayload } from "./connection";
 // 运行时可变状态的唯一来源：各模块通过 state.xxx 读写，避免模块间各自持有副本。
 import { ActiveQueue, ConnectionProfile, DownloadCheckpoint, PageId, RemoteDirListing, RemoteDownloadProbe, RemoteUploadProbe, RunReceipt, RunStepResult, TransferDirection, TransferView, UploadCheckpoint, UploadHistoryEntry } from "./types";
@@ -8,11 +8,13 @@ import { ActiveQueue, ConnectionProfile, DownloadCheckpoint, PageId, RemoteDirLi
  * （ES 模块不能对导入的变量重新赋值，所以不能把 let 直接 export 给别的模块改。）
  */
 export const state = {
+  /** 任务之外的占用（四把锁和批量），只经 occupy() 改变；下面几个只读属性是它的视图。 */
+  occupancy: freeOccupancy<ActiveQueue>(),
   /** 关闭确认后禁止启动后续文件或命令，避免取消与预检返回竞争。 */
-  appClosing: false,
-  serverSaving: false,
+  get appClosing(): boolean { return this.occupancy.locks.includes("closing"); },
+  get serverSaving(): boolean { return this.occupancy.locks.includes("savingServer"); },
   /** 正在清除断点：后端要连服务器删临时文件，弱网下是几秒；期间不能开始新传输，否则新任务的临时文件可能被这次清理删掉。 */
-  checkpointClearing: false,
+  get checkpointClearing(): boolean { return this.occupancy.locks.includes("clearingCheckpoint"); },
   /** 整次任务使用不可变连接快照，不再依赖编辑表单的后续状态。 */
   taskConnection: null as ConnectionPayload | null,
   task: { kind: "idle" } as TaskState,
@@ -84,10 +86,10 @@ export const state = {
   downloadExcluded: new Set<string>(),
   downloadSizes: new Map<string, number>(),
   /** 队列执行中的状态；为 null 表示当前是普通单文件传输。 */
-  activeQueue: null as ActiveQueue | null,
+  get activeQueue(): ActiveQueue | null { return this.occupancy.batch?.queue ?? null; },
   resolveQueueStep: null as ((result: RunStepResult) => void) | null,
   /** 批量进行中用户点了取消：文件之间没有可取消的后端任务，只能由队列在启动下一个文件前检查这个标记。 */
-  queueCancelRequested: false,
+  get queueCancelRequested(): boolean { return this.occupancy.batch?.cancelRequested ?? false; },
   probeDebounceTimer: null as number | null,
   backgroundProbeGeneration: 0,
   /** 在途的预检请求：目标相同的第二次预检直接复用它，弱网下不必为同一个问题再开一条 SSH 连接。 */
@@ -102,7 +104,7 @@ export const state = {
   /** 远端浏览的请求代次：关闭对话框或发起新请求后，迟到的旧结果据此丢弃。 */
   remoteBrowseGeneration: 0,
   /** 开始流程里有预检、确认框等多个 await，期间按钮仍可点；不加闸门的话双击会并发出第二个流程。 */
-  startInFlight: false,
+  get startInFlight(): boolean { return this.occupancy.locks.includes("starting"); },
   /** 开始流程当前显示在页脚的阶段提示（连接中、检查中）；只清除自己写的这一句，不误删之后出现的错误信息。 */
   startPhaseText: "",
   /** 单文件传完到结果页（或传完后命令）之间有一段完成动画，这期间同样不能改表单或另起传输。 */
@@ -115,16 +117,7 @@ export const state = {
  * 传完后命令执行期间和开始流程的预检阶段——这些时候表单仍会被后续步骤读取。
  */
 export function isBusy(): boolean {
-  return (
-    state.appClosing ||
-    state.serverSaving ||
-    state.checkpointClearing ||
-    state.isTransferring ||
-    state.commandRunning ||
-    state.activeQueue !== null ||
-    state.startInFlight ||
-    state.finishingRun
-  );
+  return state.task.kind !== "idle" || isOccupied(state.occupancy);
 }
 
 /** 所有生命周期写入经过同一入口；日志只包含阶段，不记录连接和凭据。 */
@@ -132,4 +125,13 @@ export function transitionTask(action: TaskAction) {
   const previous = state.task;
   state.task = reduceTask(previous, action);
   if (previous.kind !== state.task.kind) console.info("task_transition", { from: previous.kind, to: state.task.kind, action: action.type });
+}
+
+/** 占用状态的唯一写入口，与 transitionTask 对称；日志只记锁名和批量的起止。 */
+export function occupy(action: OccupancyAction<ActiveQueue>) {
+  const previous = state.occupancy;
+  state.occupancy = reduceOccupancy(previous, action);
+  if (previous !== state.occupancy) {
+    console.info("occupancy_transition", { action: action.type, lock: "name" in action ? action.name : undefined, locks: state.occupancy.locks, batch: state.occupancy.batch !== null });
+  }
 }

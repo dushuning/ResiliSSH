@@ -13,7 +13,7 @@ import { checkpointForForm, checkpointMatchesForm, selectLocalPathsExpanded, sel
 import { clearProbeResult, scheduleBackgroundProbe, updateTransferStatePanel } from "./probe";
 import { setProgressState, setStatus } from "./progress";
 import { applyProfile, findProfileFor, restoreCredentialsFromProfile, setJumpSelection } from "./servers";
-import { isBusy, state } from "./state";
+import { isBusy, occupy, state } from "./state";
 import { getTransferredBytes, isDownloadMode, setTransferDirection, showTransferView, syncBusyLock } from "./transfer";
 import { DownloadCheckpoint, TransferDirection, UploadCheckpoint, UploadHistoryEntry } from "./types";
 
@@ -272,7 +272,7 @@ export async function clearCheckpointFor(direction: TransferDirection, cp: Uploa
     return;
   }
 
-  state.checkpointClearing = true;
+  occupy({ type: "lock", name: "clearingCheckpoint" });
   syncBusyLock();
   try {
     if (download) {
@@ -304,7 +304,7 @@ export async function clearCheckpointFor(direction: TransferDirection, cp: Uploa
     console.warn("clear checkpoint failed", { direction, error });
     reportHistoryFeedback(describeError(error), "error");
   } finally {
-    state.checkpointClearing = false;
+    occupy({ type: "unlock", name: "clearingCheckpoint" });
     syncBusyLock();
   }
 }

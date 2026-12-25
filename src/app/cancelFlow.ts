@@ -6,7 +6,7 @@ import { t } from "../i18n";
 import { cancelBtn } from "./dom";
 import { describeError } from "./format";
 import { setBadge, setStatus } from "./progress";
-import { state, transitionTask } from "./state";
+import { occupy, state, transitionTask } from "./state";
 
 
 export function requestCancel() {
@@ -31,7 +31,7 @@ export function requestCancel() {
   cancelBtn.textContent = t("取消中…");
   setBadge(t("取消中"), "retrying");
   // 批量：无论当前文件能否被取消，都不再开始后面的文件。也覆盖「取消发出时当前文件刚好传完」的情况。
-  if (state.activeQueue) state.queueCancelRequested = true;
+  occupy({ type: "batchCancel" });
   // 批量的文件间隙（上一个已结束、下一个还在预检）没有后端任务可取消，置好标记即可，
   // 队列会在启动下一个文件前停下。
   if (!state.isTransferring) return;

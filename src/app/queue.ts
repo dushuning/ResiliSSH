@@ -16,8 +16,8 @@ import { loadHistory, refreshCheckpointFromDisk } from "./history";
 import { beginRunVisuals, hideProgressSpeed, hideVerifySummary, setBadge, setStatus, showProgressSpeed, updateQueueChip } from "./progress";
 import { LoadedBatch, SavedFileStatus, clearSavedBatch, loadSavedBatch, saveBatch, saveBatchStatuses, showBatchRecoveryStatus } from "./savedBatch";
 import { applyProfile, currentProfile, profileById } from "./servers";
-import { isBusy, state } from "./state";
-import { clearStartPhase, finishSuccessfulRun, isReliableMode, resetCancelButton, setTransferDirection, setTransferring, showResult, showStartPhase, showTransferView, startOneDownload, startOneUpload, syncBusyLock, updateModeHint, verificationModeText } from "./transfer";
+import { isBusy, occupy, state } from "./state";
+import { clearStartPhase, finishSuccessfulRun, isReliableMode, readRunSpec, resetCancelButton, setTransferDirection, setTransferring, showResult, showStartPhase, showTransferView, startOneDownload, startOneUpload, syncBusyLock, updateModeHint, verificationModeText } from "./transfer";
 import { ConnectionProfile, LocalEntry, QueueItem, QueueItemStatus, RunStats, RunStepResult, TransferDirection, UploadStart } from "./types";
 
 /**
@@ -42,7 +42,9 @@ export async function startQueueFlow() {
 
   const queueStartedAt = Date.now();
   // 传完后命令只用于上传（把文件送到服务器之后再做点什么）；下载时该字段是隐藏的，不能悄悄执行。
-  const template = download ? "" : postCommandInput.value.trim();
+  // 整批共用的设置在这里读一次；每个文件只替换两端路径。
+  const baseSpec = readRunSpec();
+  const template = baseSpec.postCommand;
   const sources = download ? [...state.selectedDownloads] : [...state.selectedUploads];
   const relDirs = new Map(download ? state.downloadRelDirs : state.uploadRelDirs);
   const roots = [...(download ? state.downloadRoots : state.uploadRoots)];
@@ -80,8 +82,7 @@ export async function startQueueFlow() {
     if (persisted) persisted = await saveBatchStatuses(queue.items.map(savedStatusOf));
   };
   // 设置后，逐个文件的预检不再弹确认框（见 confirmUploadAction / confirmDownloadAction）。
-  state.activeQueue = queue;
-  state.queueCancelRequested = false;
+  occupy({ type: "batchStart", queue });
   // 整个批量期间表单保持锁定并停在进行中视图：否则每个文件之间表单会被放开，
   // 而「全部已是最新」的批量根本不会进入传输态，用户既看不到进度也无法取消。
   syncBusyLock();
@@ -115,20 +116,20 @@ export async function startQueueFlow() {
       updateQueueChip(null);
       setBadge(t("连接中"), "retrying");
       showProgressSpeed(t("正在检查远端文件…"));
-      if (download) {
-        remotePathInput.value = item.source;
-        localPathInput.value = item.target;
-      } else {
-        localPathInput.value = item.source;
-        remotePathInput.value = item.target;
-      }
+      const spec = download
+        ? { ...baseSpec, remotePath: item.source, localPath: item.target }
+        : { ...baseSpec, localPath: item.source, remotePath: item.target };
+      // 输入框跟着换成当前文件只是给进行中画面看的（标题、断点面板按表单内容显示）；
+      // 预检和启动用的是上面的 spec，不从输入框读回。
+      localPathInput.value = spec.localPath;
+      remotePathInput.value = spec.remotePath;
       item.status = "running";
       const step = new Promise<RunStepResult>((resolve) => {
         state.resolveQueueStep = resolve;
       });
       let started: UploadStart;
       try {
-        started = download ? await startOneDownload() : await startOneUpload();
+        started = download ? await startOneDownload(spec) : await startOneUpload(spec);
       } catch (error) {
         state.resolveQueueStep = null;
         setTransferring(false);
@@ -170,8 +171,7 @@ export async function startQueueFlow() {
     }
   } finally {
     state.resolveQueueStep = null;
-    state.activeQueue = null;
-    state.queueCancelRequested = false;
+    occupy({ type: "batchEnd" });
     // 最后一个文件的结果，以及取消时「哪些还没传」，都要在这里补记。
     await persistProgress();
     // 文件间隙里点的取消不经过 setTransferring，按钮的「取消中…」要在这里复位。

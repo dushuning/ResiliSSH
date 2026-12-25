@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadModule } from './helpers.mjs';
+import { loadModule, realState } from './helpers.mjs';
 
 const t = (key) => key;
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -12,7 +12,10 @@ function button() {
 // ---- 关闭窗口 ----
 
 function closeFlow({ busy = false, queue = null, confirm = async () => true, draft = async () => true, invoke = async () => {} } = {}) {
-  const state = { appClosing: false, queueCancelRequested: false, activeQueue: queue, commandRunning: false };
+  const real = realState();
+  const { state } = real;
+  if (busy) real.transitionTask({ type: 'start' });
+  if (queue) real.occupy({ type: 'batchStart', queue });
   const log = { confirms: 0, invoked: [], closed: 0, statuses: [], locks: 0 };
   const module = loadModule('src/app/closeFlow.ts', {
     '@tauri-apps/api/core': { invoke: async (command) => { log.invoked.push(command); return invoke(command); } },
@@ -22,7 +25,7 @@ function closeFlow({ busy = false, queue = null, confirm = async () => true, dra
     './format': { describeError: (error) => String(error?.message ?? error) },
     './progress': { showTransferStatus: (message, kind) => log.statuses.push([message, kind]) },
     './serverDraft': { resolveServerDraft: draft },
-    './state': { state, isBusy: () => busy || state.appClosing },
+    './state': real,
     './transfer': { syncBusyLock: () => { log.locks++; } },
   });
   return { module, state, log };
@@ -81,10 +84,13 @@ test('repeated close requests share one confirmation', async () => {
 // ---- 取消 ----
 
 function cancelFlow({ invoke = async () => {}, ...initial } = {}) {
-  const state = {
-    commandRunning: false, cancelInFlight: false, isTransferring: false, activeQueue: null,
-    queueCancelRequested: false, runDirection: 'upload', ...initial,
-  };
+  const real = realState();
+  const { state } = real;
+  const { isTransferring = false, commandRunning = false, activeQueue = null, runDirection = 'upload' } = initial;
+  state.runDirection = runDirection;
+  if (commandRunning) real.transitionTask({ type: 'command' });
+  else if (isTransferring) real.transitionTask({ type: 'start' });
+  if (activeQueue) real.occupy({ type: 'batchStart', queue: activeQueue });
   const cancelBtn = button();
   const log = { invoked: [], statuses: [], transitions: [] };
   const module = loadModule('src/app/cancelFlow.ts', {
@@ -93,7 +99,7 @@ function cancelFlow({ invoke = async () => {}, ...initial } = {}) {
     './dom': { cancelBtn },
     './format': { describeError: (error) => String(error?.message ?? error) },
     './progress': { setBadge() {}, setStatus: (message, kind) => log.statuses.push([message, kind ?? 'normal']) },
-    './state': { state, transitionTask: (action) => log.transitions.push(action) },
+    './state': { ...real, state, transitionTask: (action) => { log.transitions.push(action); real.transitionTask(action); } },
   }, { console: { warn() {} } });
   return { module, state, cancelBtn, log };
 }

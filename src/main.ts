@@ -33,7 +33,7 @@ import { startupSequence } from "./app/startup";
 import { applyHostSelection, applyProfile, defaultProfileName, renderServerList, loadHosts, loadProfiles, setJumpSelection, startNewServer } from "./app/servers";
 import { applyParallelConnections, applyThemePreference, initLanguagePreference, initParallelConnections, initThemePreference } from "./app/settings";
 import { copyReceipt, saveReceipt } from "./app/receipt";
-import { isBusy, state } from "./app/state";
+import { isBusy, occupy, state } from "./app/state";
 import { clearStartPhase, getActiveCheckpoint, handleProgressUpdate, handleRetryEvent, isDownloadMode, setTransferring, showStartPhase, showTransferView, startDownloadFlow, startUploadFlow, syncBusyLock, updateModeHint, updateTransferButtonLabel, updateTransferDirectionUI } from "./app/transfer";
 import { ConnectionProfile, DownloadProgressEvent, DownloadRetryEvent, PageId, ThemePreference, TransferDirection, UploadProgressEvent, UploadRetryEvent } from "./app/types";
 
@@ -92,7 +92,7 @@ async function saveServerDraft(): Promise<boolean> {
     return false;
   }
 
-  state.serverSaving = true;
+  occupy({ type: "lock", name: "savingServer" });
   syncBusyLock();
   try {
     const saved = await invoke<ConnectionProfile>("save_connection_profile", {
@@ -133,7 +133,7 @@ async function saveServerDraft(): Promise<boolean> {
     setConnectionStatus(describeError(error), "error");
     return false;
   } finally {
-    state.serverSaving = false;
+    occupy({ type: "unlock", name: "savingServer" });
     syncBusyLock();
   }
 }
@@ -462,7 +462,7 @@ transferBtn.addEventListener("click", async () => {
   if (isBusy()) return;
   state.activityStartedAt = Date.now();
   state.runWarnings.clear();
-  state.startInFlight = true;
+  occupy({ type: "lock", name: "starting" });
   syncBusyLock();
   // 从这一刻到进入进行中视图之间要确认主机指纹、做一次完整的预检连接，弱网下可达数秒：
   // 立刻换掉按钮文案并在页脚说明进行到哪一步，否则看起来像点了没反应。
@@ -484,7 +484,7 @@ transferBtn.addEventListener("click", async () => {
     // 开始传输是需要解释错误的入口：有错误码时按错误码，没有时（尚未迁移的命令）退回按文案识别。
     setStatus(clarifyTransferError(describeError(error), commandFailureOf(error)), "error");
   } finally {
-    state.startInFlight = false;
+    occupy({ type: "unlock", name: "starting" });
     // 所有出口（成功进入传输、确认框里取消、出错）都走这里：撤掉阶段提示、还原按钮文案，
     // 并按最终状态决定锁不锁——已进入传输态时保持锁定，否则把表单和按钮还回去。
     clearStartPhase();
