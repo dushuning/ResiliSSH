@@ -51,3 +51,9 @@ pub use upload::{
     format_remote_sftp_error, is_staging_file, remote_parent_status, resolve_remote_path,
     resolve_upload_target, staging_path, upload_with_resume, UploadCallbacks, UploadError,
 };
+
+/// 测试里用来算期望值。
+#[cfg(test)]
+pub(crate) fn sha256_of(bytes: &[u8]) -> [u8; 32] {
+    transfer_common::sha256_bytes(bytes)
+}

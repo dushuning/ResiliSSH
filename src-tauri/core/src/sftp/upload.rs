@@ -1366,12 +1366,14 @@ fn remote_block_hash(
     sha256_remote_handle_range(remote_file, offset, len, Some(on_activity))
 }
 
-/// 每写完一轮立即核对远端内容；不一致就报错，这一轮会被重新传。
-/// 优先让服务器把这一轮当成一整段算一个哈希（一条指令、一个往返）；这条路走不通，
-/// 或者它给出的结果与本地不一致时，再逐块读回来核对——既确认问题是否真的存在，也定位到具体的块。
-fn verify_written_run(
+/// 核对写入的一轮数据；不一致就报错，这一轮会被重新传。
+/// `requested` 为真表示已经让服务器把这一轮当成一整段算哈希（见 `request_run_hash`），这里读回复；
+/// 这条路走不通、没有请求过，或者它给出的结果与本地不一致时，逐块读回来核对——
+/// 既确认问题是否真的存在，也定位到具体的块。
+fn confirm_written_run(
     remote_file: &mut RemoteFile,
     hasher: &mut Option<BlockHasher>,
+    requested: bool,
     local_bytes: &[u8],
     offset: u64,
     shared: &UploadShared<'_>,
@@ -1379,8 +1381,8 @@ fn verify_written_run(
 ) -> Result<(), UploadError> {
     on_activity();
     let mut hasher_disagreed = false;
-    if let Some(active) = hasher.as_mut() {
-        match active.hash(offset, local_bytes.len() as u64, shared.cancel) {
+    if let Some(active) = hasher.as_mut().filter(|_| requested) {
+        match active.read_reply(shared.cancel) {
             Ok(remote_hash) if remote_hash == sha256_bytes(local_bytes) => {
                 log::debug!(
                     "run verified by the server offset={offset} len={}",
@@ -1423,6 +1425,28 @@ fn verify_written_run(
     Ok(())
 }
 
+/// 让服务器开始计算刚写完的这一轮的哈希，不等回复。返回请求是否发出；
+/// 服务器算不了（不允许执行命令、通道坏了）时返回 false，调用方改用读回比对。
+fn request_run_hash(hasher: &mut Option<BlockHasher>, offset: u64, len: u64) -> bool {
+    let Some(active) = hasher.as_mut() else {
+        return false;
+    };
+    match active.request(offset, len) {
+        Ok(()) => true,
+        Err(e) => {
+            log::info!("remote block hasher unavailable ({e}), reading blocks back instead");
+            *hasher = None;
+            false
+        }
+    }
+}
+
+/// 已经写完、校验请求也已发给服务器、只差读回复的一轮；它的数据留在备用缓冲区里。
+struct PendingRun {
+    offset: u64,
+    len: usize,
+}
+
 /// 从队列里不断领任务并传输，直到全部完成。主连接和辅助连接共用。
 /// 一个连接只打开一次远端文件，所有块复用同一个句柄：此前每块都要 stat + open + close，
 /// 读回校验再 open + close，每 MB 多出约 5 次往返，高延迟链路上 1 GB 文件要多花二十多分钟。
@@ -1445,6 +1469,9 @@ fn pump_pieces(
     let mut idle_since: Option<Instant> = None;
     // 一轮最多写一整段任务，缓冲区按这个上限分配一次。
     let mut run_buffer = vec![0_u8; PIECE_BYTES as usize];
+    // 可靠模式下「上一轮」的数据：它的校验回复要等这一轮写完才读，万一不一致还得拿原数据逐块核对，
+    // 所以写下一轮时不能覆盖它。两个缓冲区轮换使用。
+    let mut pending_buffer = vec![0_u8; PIECE_BYTES as usize];
 
     loop {
         if shared.cancel.load(Ordering::Relaxed) {
@@ -1481,11 +1508,60 @@ fn pump_pieces(
         }
         let remote = remote_file.as_mut().unwrap();
 
+        // 可靠模式的校验是「流水」式的：写完一轮就把校验请求发给服务器，不停下来等回复，
+        // 直接接着写下一轮；上一轮的回复在这一轮写的过程中到达，写完再读。
+        // 以前每轮都要停两个往返（等最后一个写确认、等哈希），高延迟链路上链路有一成多的时间是空着的。
+        let mut pending: Option<PendingRun> = None;
         while piece.next < piece.end {
             if shared.cancel.load(Ordering::Relaxed) {
+                // 取消时还有一轮写完了没确认：数据已经在服务器上，只差一个回复。能确认就记进断点，
+                // 下次续传不必重传这一轮；确认不了（连接已被打断）就算了，照常按取消结束。
+                if let Some(run) = pending.take() {
+                    let confirmed = confirm_written_run(
+                        remote,
+                        &mut hasher,
+                        true,
+                        &pending_buffer[..run.len],
+                        run.offset,
+                        shared,
+                        &|| {},
+                    )
+                    .and_then(|()| shared.complete_range(run.offset, run.len as u64, true));
+                    match confirmed {
+                        Ok(()) => piece.advance(run.len as u64),
+                        Err(error) => log::info!(
+                            "connection {connection}: last written run not confirmed on cancel: {error}"
+                        ),
+                    }
+                }
                 return Err(UploadError::Cancelled);
             }
-            let offset = piece.next;
+            let pending_len = pending.as_ref().map_or(0, |run| run.len as u64);
+            let offset = piece.next + pending_len;
+            if offset >= piece.end {
+                // 这一段任务的数据都写出去了，只剩最后一轮的校验回复：这里才真正需要等。
+                if let Some(run) = pending.take() {
+                    shared.report("chunk_verifying");
+                    confirm_written_run(
+                        remote,
+                        &mut hasher,
+                        true,
+                        &pending_buffer[..run.len],
+                        run.offset,
+                        shared,
+                        &|| {
+                            // 校验不产生字节进度：除了给界面的无响应检测报平安，也要让调度知道这条连接还活着。
+                            (shared.callbacks.on_activity)();
+                            piece.touch();
+                        },
+                    )?;
+                    shared.complete_range(run.offset, run.len as u64, true)?;
+                    piece.advance(run.len as u64);
+                    shared.report("uploading");
+                }
+                continue;
+            }
+
             let run_len = run_length(*write_slice, piece.end - offset) as usize;
             log::debug!(
                 "connection {connection}: writing {run_len} bytes at {offset} (slice {})",
@@ -1501,7 +1577,7 @@ fn pump_pieces(
 
             let write_started = Instant::now();
             write_remote_chunk(remote, offset, run, *write_slice, |absolute| {
-                piece.set_partial(absolute - offset);
+                piece.set_partial(pending_len + (absolute - offset));
                 shared.report("uploading");
             })
             // 磁盘满在 OpenSSH 上只表现为一个笼统的「失败」，与瞬时错误无从区分，直接重试的话
@@ -1515,22 +1591,63 @@ fn pump_pieces(
                 .min(run_len * SLICE_GROWTH_LIMIT);
 
             let read_back = shared.strict.load(Ordering::Relaxed);
-            if read_back {
-                if !std::mem::replace(&mut hasher_started, true) {
-                    hasher = start_block_hasher(session, shared, write_path);
-                }
-                shared.report("chunk_verifying");
-                // 读回校验不产生字节进度：除了给界面的无响应检测报平安，也要让调度知道这条连接还活着。
-                let alive = || {
-                    (shared.callbacks.on_activity)();
-                    piece.touch();
-                };
-                verify_written_run(remote, &mut hasher, run, offset, shared, &alive)?;
+            if read_back && !std::mem::replace(&mut hasher_started, true) {
+                hasher = start_block_hasher(session, shared, write_path);
+            }
+            // 先把这一轮的校验请求发出去，再处理上一轮的回复：回复按请求顺序到达，
+            // 而上一轮的回复在这一轮写的时候早已到了。
+            let requested = read_back && request_run_hash(&mut hasher, offset, run_len as u64);
+            if let Some(previous) = pending.take() {
+                confirm_written_run(
+                    remote,
+                    &mut hasher,
+                    true,
+                    &pending_buffer[..previous.len],
+                    previous.offset,
+                    shared,
+                    &|| {
+                        // 校验不产生字节进度：除了给界面的无响应检测报平安，也要让调度知道这条连接还活着。
+                        (shared.callbacks.on_activity)();
+                        piece.touch();
+                    },
+                )?;
+                shared.complete_range(previous.offset, previous.len as u64, true)?;
+                piece.advance(previous.len as u64);
+                // advance 把「这一段里已写未确认」的平滑进度清零了；这一轮已经整轮写完，补回来。
+                piece.set_partial(run_len as u64);
             }
 
-            log::debug!("connection {connection}: {run_len} bytes at {offset} written and checked");
-            shared.complete_range(offset, run_len as u64, read_back)?;
-            piece.advance(run_len as u64);
+            if requested {
+                // 这一轮的数据留到读回复时用：换到备用缓冲区，下一轮写进另一个。
+                std::mem::swap(&mut run_buffer, &mut pending_buffer);
+                pending = Some(PendingRun {
+                    offset,
+                    len: run_len,
+                });
+            } else {
+                if read_back {
+                    // 服务器算不了哈希：只能把这一轮读回来核对，这一步没法和下一轮的写入并行。
+                    shared.report("chunk_verifying");
+                    confirm_written_run(
+                        remote,
+                        &mut hasher,
+                        false,
+                        &run_buffer[..run_len],
+                        offset,
+                        shared,
+                        &|| {
+                            // 校验不产生字节进度：除了给界面的无响应检测报平安，也要让调度知道这条连接还活着。
+                            (shared.callbacks.on_activity)();
+                            piece.touch();
+                        },
+                    )?;
+                }
+                log::debug!(
+                    "connection {connection}: {run_len} bytes at {offset} written and checked"
+                );
+                shared.complete_range(offset, run_len as u64, read_back)?;
+                piece.advance(run_len as u64);
+            }
             shared.report("uploading");
         }
     }
@@ -1699,10 +1816,14 @@ fn verify_upload_integrity(
         );
         return Ok(current_retry_count(checkpoint));
     }
-    let sftp = session.sftp().map_err(UploadError::SftpProtocol)?;
+    // SFTP 通道只在要把文件读回来时才开：服务器已经给出哈希的话用不到它，
+    // 而开一条通道要三个往返，关掉还要一个。
     let remote_result = match server_hash {
         Some(hash) => Ok(hash),
-        None => sha256_remote_file(&sftp, remote_path, local_size, cancel_flag, checkpoint),
+        None => {
+            let sftp = session.sftp().map_err(UploadError::SftpProtocol)?;
+            sha256_remote_file(&sftp, remote_path, local_size, cancel_flag, checkpoint)
+        }
     };
     let remote_hash = match remote_result {
         Ok(hash) => hash,
@@ -1729,7 +1850,10 @@ fn verify_upload_integrity(
             hex_encode(&local_hash),
             hex_encode(&remote_hash)
         );
-        let _ = sftp.unlink(Path::new(remote_path));
+        // 校验失败的文件不能留着被当成可续传的数据；删不掉（连接恰好断了）时下次传输会从头覆盖它。
+        if let Ok(sftp) = session.sftp() {
+            let _ = sftp.unlink(Path::new(remote_path));
+        }
         {
             let mut cp = checkpoint
                 .lock()

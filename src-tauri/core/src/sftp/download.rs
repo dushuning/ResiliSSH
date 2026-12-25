@@ -1232,10 +1232,14 @@ fn verify_download_integrity(
         );
         return Ok(current_retry_count(checkpoint));
     }
-    let sftp = session.sftp().map_err(DownloadError::SftpProtocol)?;
+    // SFTP 通道只在要把文件读回来时才开：服务器已经给出哈希的话用不到它，
+    // 而开一条通道要三个往返，关掉还要一个。
     let remote_result = match server_hash {
         Some(hash) => Ok(hash),
-        None => sha256_remote_file(&sftp, remote_path, remote_size, cancel_flag, checkpoint),
+        None => {
+            let sftp = session.sftp().map_err(DownloadError::SftpProtocol)?;
+            sha256_remote_file(&sftp, remote_path, remote_size, cancel_flag, checkpoint)
+        }
     };
     let remote_hash = match remote_result {
         Ok(hash) => hash,

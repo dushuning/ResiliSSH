@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 /// 空闲会话最多保留多久。要覆盖「看完预检结果、点确认」的间隔，又不能让一条没人用的连接
 /// 长时间挂在服务器上；也必须远小于跳板机转发线程的空闲上限，否则会被它先掐断。
 const IDLE_TTL: Duration = Duration::from_secs(45);
+/// 交还后这么短的时间内再取用，不做探活。
+const TRUST_WITHOUT_PROBE: Duration = Duration::from_secs(2);
+
 struct Idle {
     key: [u8; 32],
     session: Session,
@@ -74,8 +77,12 @@ fn take(config: &ConnectionConfig) -> Option<(Session, TcpStream)> {
             _ => None,
         }
     }?;
-    // 探活要走网络，必须在释放锁之后做。
-    if idle.stored_at.elapsed() > IDLE_TTL || !is_responsive(&idle.session) {
+    // 探活要走网络（两个往返），必须在释放锁之后做。刚刚才成功用过的会话不必探：
+    // 一次操作里连着好几步各取一次会话，每步都探一遍，高延迟链路上白白多等。
+    // 万一它恰好在这一两秒里断了，接下来的操作会失败并走各自的重连，与探活漏判时的结果相同。
+    let idle_for = idle.stored_at.elapsed();
+    let needs_probe = idle_for > TRUST_WITHOUT_PROBE;
+    if idle_for > IDLE_TTL || (needs_probe && !is_responsive(&idle.session)) {
         log::debug!(
             "pooled session for {} is stale, reconnecting",
             config.endpoint()

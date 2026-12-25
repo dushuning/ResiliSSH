@@ -1155,7 +1155,8 @@ fn e2e_final_hash_catches_damage_after_chunks_were_verified() {
         FILE_SIZE as u64,
     )));
 
-    // 传到 CANCEL_AT 时第一块早已写完并校验过：此时把它改坏，大小不变。
+    // 数据全部写出去之后再把第一块改坏（大小不变）：第一块所在的那一轮此时早已校验过。
+    // 不能更早：校验是流水式的，刚写完的一轮可能还没等到服务器的回复，那时改坏会被逐轮校验发现并重传修好。
     let damaged = part.clone();
     let damage = Box::new(move || {
         use std::io::{Seek, SeekFrom, Write};
@@ -1172,7 +1173,7 @@ fn e2e_final_hash_catches_damage_after_chunks_were_verified() {
         &remote_str,
         true,
         &cp,
-        Some((CANCEL_AT, damage)),
+        Some((FILE_SIZE as u64, damage)),
     );
     assert!(
         matches!(result, Err(UploadError::HashMismatch)),
@@ -2176,3 +2177,37 @@ fn e2e_preflight_errors_keep_protocol_identity() {
     assert_eq!(error.failure.code, "remote_permission_denied");
     assert!(!error.failure.retryable);
 }
+
+/// 连发两个校验请求、之后再依次读回复：两个回复都要在，而且顺序与请求一致。
+/// 回归：发请求时曾调用通道的 flush，它在 libssh2 里的含义是丢弃尚未读取的数据——
+/// 上一个请求的回复若已到达就被清掉，读到的变成下一个请求的回复。逐个「发完就读」时暴露不出来。
+#[test]
+fn e2e_block_hasher_answers_queued_requests_in_order() {
+    let _guard = serial();
+    let Some(env) = env("queued-hash-requests") else {
+        return;
+    };
+    let file = env.work.join("remote/queued.bin");
+    let data = sample_bytes(4 * MB as usize, 119);
+    std::fs::write(&file, &data).unwrap();
+    let (session, _) = crate::sftp::connect_session(&env.config).expect("connect");
+    let cancel = AtomicBool::new(false);
+    let mut hasher = crate::sftp::BlockHasher::start(&session, &file.to_string_lossy())
+        .expect("the test server allows commands");
+
+    hasher.request(0, MB).unwrap();
+    // 留出时间让第一个回复到达客户端：它必须在发出第二个请求之后仍然读得到。
+    std::thread::sleep(QUEUED_REPLY_ARRIVAL);
+    hasher.request(MB, 2 * MB).unwrap();
+
+    let expected = |range: std::ops::Range<usize>| crate::sftp::sha256_of(&data[range]);
+    let megabyte = MB as usize;
+    assert_eq!(hasher.read_reply(&cancel), Ok(expected(0..megabyte)));
+    assert_eq!(
+        hasher.read_reply(&cancel),
+        Ok(expected(megabyte..3 * megabyte))
+    );
+}
+
+/// 本机回环上服务器几十毫秒内就能算完 1 MB 并把回复送到。
+const QUEUED_REPLY_ARRIVAL: std::time::Duration = std::time::Duration::from_millis(300);

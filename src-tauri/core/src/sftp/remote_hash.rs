@@ -227,9 +227,11 @@ impl BlockHasher {
         Some(Self { channel })
     }
 
-    /// 服务器上 `[offset, offset+len)` 这一段的 SHA-256；`offset` 必须是块大小的整数倍，
-    /// `len` 可以跨多个块。
-    pub fn hash(&mut self, offset: u64, len: u64, cancel: &AtomicBool) -> Result<[u8; 32], String> {
+    /// 请求服务器计算 `[offset, offset+len)` 这一段的 SHA-256，不等回复；`offset` 必须是块大小的整数倍，
+    /// `len` 可以跨多个块。回复按请求的顺序到达，用 `read_reply` 逐个取。
+    ///
+    /// 拆成「发请求」和「取回复」两步，调用方才能在等回复的这一个往返里继续干活（接着写下一轮数据）。
+    pub fn request(&mut self, offset: u64, len: u64) -> Result<(), String> {
         debug_assert_eq!(
             offset % CHUNK_SIZE,
             0,
@@ -240,15 +242,27 @@ impl BlockHasher {
             offset / CHUNK_SIZE,
             len.div_ceil(CHUNK_SIZE)
         );
+        // 只写，不调用 flush：这个库里通道的 flush 是 libssh2_channel_flush——丢弃通道里尚未读取的
+        // 数据，而不是「把待发数据发出去」（写入本身已经发出）。上一个请求的回复这时可能正躺在通道里
+        // 等着被读，一 flush 就没了，之后读到的是下一个请求的回复，对不上号。
         self.channel
             .write_all(request.as_bytes())
-            .and_then(|()| self.channel.flush())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+
+    /// 取回最早一个尚未读取的请求的结果。
+    pub fn read_reply(&mut self, cancel: &AtomicBool) -> Result<[u8; 32], String> {
         let deadline = Instant::now() + BLOCK_HASH_GRACE;
         read_line(&mut self.channel, deadline, cancel, &|| {})
             .as_deref()
             .and_then(parse_hash)
             .ok_or_else(|| "remote block hasher gave no usable reply".to_string())
+    }
+
+    /// 请求并立即等结果。
+    pub fn hash(&mut self, offset: u64, len: u64, cancel: &AtomicBool) -> Result<[u8; 32], String> {
+        self.request(offset, len)?;
+        self.read_reply(cancel)
     }
 }
 
