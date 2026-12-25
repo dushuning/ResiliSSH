@@ -2775,6 +2775,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "resiliss-core"
+version = "2.0.0"
+dependencies = [
+ "dirs",
+ "keyring",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ssh2",
+]
+
+[[package]]
 name = "rfd"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3256,14 +3270,10 @@ dependencies = [
 name = "sshutil"
 version = "2.0.0"
 dependencies = [
- "dirs",
- "keyring",
- "libc",
  "log",
+ "resiliss-core",
  "serde",
  "serde_json",
- "sha2",
- "ssh2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

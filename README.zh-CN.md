@@ -148,7 +148,7 @@ npm run app            # Release 构建，产物在 src-tauri/target/release/bun
 同一套传输引擎也提供命令行版本 `resiliss`，用于脚本、CI 和没有桌面的机器：
 
 ```bash
-cargo install --path src-tauri --bin resiliss     # 从源码安装
+cargo install --path src-tauri/core --bin resiliss     # 从源码安装
 # 用 `npm run app:universal` 构建的安装包里也带着它：
 #   ln -s /Applications/ResiliSSH.app/Contents/MacOS/resiliss /usr/local/bin/resiliss
 
@@ -183,7 +183,7 @@ npm install
 npm run tauri dev       # 开发模式（热更新）
 npm run check:i18n      # 检查界面文案是否都有英文翻译
 npm run test:frontend   # 草稿保护与批量恢复回归测试
-cd src-tauri && cargo test
+cd src-tauri && cargo test --workspace
 ```
 
 端到端测试对着一个只监听 `127.0.0.1` 的临时 `sshd` 运行（无需管理员权限，不碰你的 `~/.ssh`）：先启动 `scripts/e2e-sshd.sh`，再按脚本开头注释里的命令运行。CI 会在每次推送时自动跑。
@@ -194,7 +194,7 @@ cd src-tauri && cargo test
 | 后端 | Rust · [ssh2](https://crates.io/crates/ssh2)（libssh2，内置 OpenSSL）· keyring |
 | 前端 | TypeScript · Vite，无框架 |
 
-**多语言**采用 gettext 风格，以中文原文作为 key：`t("开始上传")` → `src/i18n/en.ts`。新增语言只需在 `en.ts` 旁边加一份字典；后端文案在 `src-tauri/src/i18n.rs` 中用 `tr!(中文, English)`。
+**多语言**采用 gettext 风格，以中文原文作为 key：`t("开始上传")` → `src/i18n/en.ts`。新增语言只需在 `en.ts` 旁边加一份字典；后端文案在 `src-tauri/core/src/i18n.rs` 中用 `tr!(中文, English)`。
 
 欢迎贡献——较大的改动请先开 issue 讨论。发展方向见 [ROADMAP.md](./ROADMAP.md)，版本历史见 [CHANGELOG.md](./CHANGELOG.md)。
 

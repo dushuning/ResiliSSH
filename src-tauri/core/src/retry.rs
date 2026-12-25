@@ -21,6 +21,12 @@ pub struct Backoff {
     bytes_at_last_failure: Option<u64>,
 }
 
+impl Default for Backoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Backoff {
     pub fn new() -> Self {
         Self {

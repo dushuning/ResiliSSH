@@ -148,7 +148,7 @@ Keyboard: ⌘1–⌘5 switch pages, ⌘O picks a file, ⌘↩ starts.
 The same engine is available as `resiliss`, for scripts, CI and machines without a desktop:
 
 ```bash
-cargo install --path src-tauri --bin resiliss     # from source
+cargo install --path src-tauri/core --bin resiliss     # from source
 # builds made with `npm run app:universal` also ship it inside the app:
 #   ln -s /Applications/ResiliSSH.app/Contents/MacOS/resiliss /usr/local/bin/resiliss
 
@@ -183,7 +183,7 @@ npm install
 npm run tauri dev       # run with hot reload
 npm run check:i18n      # every UI string has an English translation
 npm run test:frontend   # draft protection and batch recovery regressions
-cd src-tauri && cargo test
+cd src-tauri && cargo test --workspace
 ```
 
 End-to-end tests run against a throwaway `sshd` on `127.0.0.1` (no root, your `~/.ssh` is untouched): start `scripts/e2e-sshd.sh`, then follow the command printed in its header. CI runs them on every push.
@@ -194,7 +194,7 @@ End-to-end tests run against a throwaway `sshd` on `127.0.0.1` (no root, your `~
 | Backend | Rust · [ssh2](https://crates.io/crates/ssh2) (libssh2, vendored OpenSSL) · keyring |
 | Frontend | TypeScript · Vite, no framework |
 
-**Translations** use the Chinese source text as the key (gettext style): `t("开始上传")` → `src/i18n/en.ts`. To add a language, add a dictionary next to `en.ts`; backend messages use `tr!(zh, en)` in `src-tauri/src/i18n.rs`.
+**Translations** use the Chinese source text as the key (gettext style): `t("开始上传")` → `src/i18n/en.ts`. To add a language, add a dictionary next to `en.ts`; backend messages use `tr!(zh, en)` in `src-tauri/core/src/i18n.rs`.
 
 Contributions are welcome — please open an issue to discuss larger changes first. See [ROADMAP.md](./ROADMAP.md) for direction and [CHANGELOG.md](./CHANGELOG.md) for history.
 

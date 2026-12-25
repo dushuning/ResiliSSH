@@ -55,15 +55,15 @@ jobs:
       # 格式与静态检查放在测试之前：失败得快，也避免未格式化的代码再次积累成几百处差异。
       - name: Check Rust formatting
         working-directory: src-tauri
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Lint Rust (clippy)
         working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Unit tests
         working-directory: src-tauri
-        run: cargo test
+        run: cargo test --workspace
 
       - name: Start test sshd
         run: |
@@ -81,7 +81,7 @@ jobs:
           RESILISS_E2E_HOSTKEY: /tmp/resiliss-sshd/host_ed25519.pub
           # 环境不全时让测试失败，而不是静默跳过后显示通过。
           RESILISS_E2E_REQUIRED: "1"
-        run: cargo test e2e -- --test-threads=1
+        run: cargo test -p resiliss-core e2e -- --test-threads=1
 
       - name: SFTP-only server tests
         working-directory: src-tauri
@@ -96,7 +96,7 @@ jobs:
           ../scripts/e2e-sshd.sh > "$RUNNER_TEMP/sshd-sftp-only.log" 2>&1 &
           for _ in $(seq 1 30); do
             if nc -z 127.0.0.1 "$RESILISS_E2E_PORT"; then
-              cargo test e2e_sftp_only -- --ignored --test-threads=1
+              cargo test -p resiliss-core e2e_sftp_only -- --ignored --test-threads=1
               exit $?
             fi
             sleep 1

@@ -1,11 +1,13 @@
+[workspace]
+# 核心库（传输引擎、断点、命令行）与图形界面分成两个包；发布配置在工作区根上统一设置。
+members = ["core"]
+
 [package]
 name = "sshutil"
 version = "2.0.0"
 description = "ResiliSSH — macOS SFTP upload/download with weak-network resume"
 authors = ["cabbage"]
 edition = "2021"
-# 包里有两个可执行文件（图形界面与命令行 resiliss），`cargo run` / tauri 默认运行图形界面。
-default-run = "sshutil"
 
 [lib]
 name = "sshutil_lib"
@@ -16,24 +18,21 @@ crate-type = ["lib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+# 传输引擎、断点、已保存的服务器、命令行等全部逻辑；本包只负责窗口、命令转发和事件。
+resiliss-core = { path = "core" }
 # 关掉默认功能，只留用得到的：wry（窗口与网页视图）和 compression（内嵌的前端资源压缩存放）。
 # 去掉的 dynamic-acl（运行时增删权限，本应用的权限在构建时就定死了）、common-controls-v6 / x11 / dbus
 # （Windows、Linux 专用）都不影响 macOS 上的行为，只是让二进制更小。
 tauri = { version = "2", default-features = false, features = ["wry", "compression"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-# asm：启用处理器的 SHA 指令。不开的话 sha2 在 Apple 芯片上走纯软件实现，实测只有 252 MB/s，
-# 开了是 1278 MB/s（同机 openssl 的水平）。校验要把整个文件哈希一遍，这直接决定校验阶段的耗时。
-sha2 = { version = "0.10", features = ["asm"] }
-ssh2 = { version = "0.9", features = ["vendored-openssl"] }
-log = "0.4"
-dirs = "6"
-keyring = { version = "3", features = ["apple-native"] }
 tauri-plugin-log = "2"
-# 查询本地磁盘剩余空间（statvfs）。已是 ssh2 的间接依赖，显式声明不引入新代码。
-libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+log = "0.4"
+
+[dev-dependencies]
+# 只在测试里用来核对事件序列化后的形状。
+serde_json = "1"
 
 [profile.release]
 panic = "abort"

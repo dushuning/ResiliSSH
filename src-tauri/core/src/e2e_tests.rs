@@ -816,8 +816,8 @@ fn e2e_legacy_download_checkpoint_resumes_in_place() {
     assert_same_file(&remote, &local);
 }
 
-fn connection_request(env: &Env) -> crate::ConnectionRequest {
-    crate::ConnectionRequest {
+fn connection_request(env: &Env) -> crate::connection::ConnectionRequest {
+    crate::connection::ConnectionRequest {
         host: env.config.host.clone(),
         port: env.config.port,
         username: env.config.username.clone(),
@@ -846,7 +846,7 @@ fn e2e_clearing_checkpoints_removes_staging_files() {
     crate::checkpoint::save_checkpoint(&upload_checkpoint(&local, &remote_str, &env, 100)).unwrap();
     let mut other = connection_request(&env);
     other.username = "someone-else".into();
-    let outcome = crate::discard_upload_checkpoint(Some(other), "").expect("clear");
+    let outcome = crate::resume::discard_upload_checkpoint(Some(other), "").expect("clear");
     assert_eq!(
         outcome.leftover.as_deref(),
         Some(remote_part.to_string_lossy().as_ref())
@@ -858,8 +858,8 @@ fn e2e_clearing_checkpoints_removes_staging_files() {
 
     // 同一台服务器：删除临时文件，目标文件不动。
     crate::checkpoint::save_checkpoint(&upload_checkpoint(&local, &remote_str, &env, 100)).unwrap();
-    let outcome =
-        crate::discard_upload_checkpoint(Some(connection_request(&env)), "").expect("clear");
+    let outcome = crate::resume::discard_upload_checkpoint(Some(connection_request(&env)), "")
+        .expect("clear");
     assert!(outcome.leftover.is_none());
     assert!(!remote_part.exists(), "staging file should be removed");
     assert_eq!(std::fs::read(&remote).unwrap(), b"current release");
@@ -869,7 +869,7 @@ fn e2e_clearing_checkpoints_removes_staging_files() {
     let mut legacy = upload_checkpoint(&local, &remote_str, &env, 100);
     legacy.staged = false;
     crate::checkpoint::save_checkpoint(&legacy).unwrap();
-    crate::discard_upload_checkpoint(Some(connection_request(&env)), "").expect("clear");
+    crate::resume::discard_upload_checkpoint(Some(connection_request(&env)), "").expect("clear");
     assert!(
         remote.exists(),
         "legacy checkpoints must never delete the target file"
@@ -887,7 +887,7 @@ fn e2e_clearing_checkpoints_removes_staging_files() {
         100,
     ))
     .unwrap();
-    crate::discard_download_checkpoint("").expect("clear download");
+    crate::resume::discard_download_checkpoint("").expect("clear download");
     assert!(!local_part.exists(), "local staging file should be removed");
     assert_eq!(std::fs::read(&local).unwrap(), b"old copy");
 }
@@ -1390,9 +1390,6 @@ fn e2e_sftp_only_existing_target_is_refused_before_any_data_is_sent() {
     assert_eq!(std::env::var("RESILISS_E2E_SFTP_ONLY").as_deref(), Ok("1"));
     let _guard = serial();
     let env = env("sftp-only-existing").expect("SFTP-only test environment required");
-    let AuthMethod::PrivateKey { key_path, .. } = &env.config.auth else {
-        unreachable!()
-    };
     let local = env.work.join("local/new.bin");
     std::fs::write(&local, sample_bytes(FILE_SIZE, 114)).unwrap();
     let remote = env.work.join("remote/existing.bin");
@@ -1400,15 +1397,8 @@ fn e2e_sftp_only_existing_target_is_refused_before_any_data_is_sent() {
     let old = sample_bytes(4096, 115);
     std::fs::write(&remote, &old).unwrap();
 
-    let probe = crate::probe_remote_upload(crate::ProbeUploadRequest {
-        host: env.config.host.clone(),
-        port: env.config.port,
-        username: env.config.username.clone(),
-        auth_type: "key".into(),
-        password: None,
-        key_path: Some(key_path.clone()),
-        key_passphrase: None,
-        jump: None,
+    let probe = crate::probe::probe_remote_upload(crate::probe::ProbeUploadRequest {
+        connection: connection_request(&env),
         local_path: local.to_string_lossy().into_owned(),
         remote_path: remote_str.clone(),
     })
@@ -1960,21 +1950,11 @@ fn e2e_preflight_errors_keep_protocol_identity() {
     let Some(env) = env("preflight-errors") else {
         return;
     };
-    let AuthMethod::PrivateKey { key_path, .. } = &env.config.auth else {
-        unreachable!()
-    };
     let local = env.work.join("local/source.bin");
     std::fs::write(&local, b"source").unwrap();
     let missing = env.work.join("remote/auth-missing.bin");
-    let download = crate::probe_remote_download(crate::ProbeDownloadRequest {
-        host: env.config.host.clone(),
-        port: env.config.port,
-        username: env.config.username.clone(),
-        auth_type: "key".into(),
-        password: None,
-        key_path: Some(key_path.clone()),
-        key_passphrase: None,
-        jump: None,
+    let download = crate::probe::probe_remote_download(crate::probe::ProbeDownloadRequest {
+        connection: connection_request(&env),
         local_path: env
             .work
             .join("local/result.bin")
@@ -1992,15 +1972,8 @@ fn e2e_preflight_errors_keep_protocol_identity() {
     std::fs::create_dir(&protected).unwrap();
     let permissions = std::fs::metadata(&protected).unwrap().permissions();
     std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let upload = crate::probe_remote_upload(crate::ProbeUploadRequest {
-        host: env.config.host.clone(),
-        port: env.config.port,
-        username: env.config.username.clone(),
-        auth_type: "key".into(),
-        password: None,
-        key_path: Some(key_path.clone()),
-        key_passphrase: None,
-        jump: None,
+    let upload = crate::probe::probe_remote_upload(crate::probe::ProbeUploadRequest {
+        connection: connection_request(&env),
         local_path: local.to_string_lossy().into_owned(),
         remote_path: protected.join("target.bin").to_string_lossy().into_owned(),
     });

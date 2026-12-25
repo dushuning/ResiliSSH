@@ -6,7 +6,7 @@
 # 这个脚本去掉网络瓶颈，专门用来比较「改动前后引擎本身快了还是慢了」——
 # 例如调整编译优化级别、合并落盘次数之后。数值只在同一台机器上前后对比才有意义。
 #
-#   cargo build --release --bin resiliss --manifest-path src-tauri/Cargo.toml
+#   cargo build --release -p resiliss-core --bin resiliss --manifest-path src-tauri/Cargo.toml
 #   scripts/bench-local.sh                 # 结果打印成表格
 #
 # 环境变量：SIZE_MB（文件大小，默认 512）、REPEATS（每项重复次数，取最快的一次，默认 3）、

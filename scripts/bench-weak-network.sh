@@ -3,7 +3,7 @@
 # 比较 resiliss（不同连接数 / 模式）与 scp、rsync 传同一个文件的耗时。
 # 不需要管理员权限，所有文件都在 /tmp 下，不读写 ~/.ssh。
 #
-#   cargo build --release --bin resiliss --manifest-path src-tauri/Cargo.toml
+#   cargo build --release -p resiliss-core --bin resiliss --manifest-path src-tauri/Cargo.toml
 #   scripts/bench-weak-network.sh            # 结果打印成表格
 #
 # 可用环境变量调整：SIZE_MB（文件大小）、DELAY_MS（单向延迟）、RATE_KBPS（每条连接的带宽上限）、
@@ -42,7 +42,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[[ -x "$BIN" ]] || { echo "先构建命令行工具：cargo build --release --bin resiliss --manifest-path src-tauri/Cargo.toml"; exit 1; }
+[[ -x "$BIN" ]] || { echo "先构建命令行工具：cargo build --release -p resiliss-core --bin resiliss --manifest-path src-tauri/Cargo.toml"; exit 1; }
 
 # 两个 sshd：复用 e2e 的密钥，第二个强制只提供 SFTP。
 RESILISS_SSHD_DIR="$SSHD_DIR" RESILISS_E2E_PORT="$SSHD_PORT" "$ROOT/scripts/e2e-sshd.sh" >"$WORK/sshd.log" 2>&1 &

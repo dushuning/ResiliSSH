@@ -8,7 +8,6 @@
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
-use tauri::{AppHandle, Emitter};
 
 /// 界面与内存中最多保留的条数：足够覆盖一次长时间弱网传输的重连过程，又不会无限增长。
 const MAX_ENTRIES: usize = 500;
@@ -45,11 +44,15 @@ pub struct ActivityEntry {
     pub message: String,
 }
 
+/// 新记录的实时出口。
+type EntryListener = Box<dyn Fn(&ActivityEntry) + Send>;
+
 #[derive(Default)]
 struct Sink {
     entries: VecDeque<ActivityEntry>,
     next_id: u64,
-    app: Option<AppHandle>,
+    /// 新记录的实时出口（图形界面注册为「发事件给窗口」）；命令行不注册，记录只进内存和日志文件。
+    on_entry: Option<EntryListener>,
 }
 
 fn sink() -> &'static Mutex<Sink> {
@@ -57,10 +60,11 @@ fn sink() -> &'static Mutex<Sink> {
     SINK.get_or_init(|| Mutex::new(Sink::default()))
 }
 
-/// 应用启动时注册事件出口；注册前产生的记录只进内存，界面打开后通过 `entries` 补拉。
-pub fn init(app: AppHandle) {
+/// 应用启动时注册实时出口；注册前产生的记录只进内存，界面打开后通过 `entries` 补拉。
+/// 用回调而不是直接持有窗口句柄：核心库不认识界面框架，由外壳决定一条记录怎么送到用户眼前。
+pub fn init(on_entry: impl Fn(&ActivityEntry) + Send + 'static) {
     if let Ok(mut s) = sink().lock() {
-        s.app = Some(app);
+        s.on_entry = Some(Box::new(on_entry));
     }
 }
 
@@ -89,8 +93,8 @@ pub fn record(level: Level, category: Category, message: impl Into<String>) {
         s.entries.pop_front();
     }
     s.entries.push_back(entry.clone());
-    if let Some(app) = &s.app {
-        let _ = app.emit(ACTIVITY_EVENT, entry);
+    if let Some(on_entry) = &s.on_entry {
+        on_entry(&entry);
     }
 }
 

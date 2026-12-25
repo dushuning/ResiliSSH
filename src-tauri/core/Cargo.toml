@@ -1,0 +1,31 @@
+[package]
+name = "resiliss-core"
+version = "2.0.0"
+description = "ResiliSSH core: resumable, verified SFTP transfers (engine, checkpoints, saved servers, command line)"
+authors = ["cabbage"]
+edition = "2021"
+license = "MIT"
+
+# 这个库不依赖界面框架：图形界面和命令行都只是它的外壳（见 src/lib.rs）。
+
+[lib]
+name = "resiliss_core"
+
+# 独立的命令行可执行文件。安装包里不带它（主程序以 resiliss 的名字被调用时就是命令行模式，
+# 省下一整份加密库），这里保留是为了基准测试、cargo install 和不带界面的环境。
+[[bin]]
+name = "resiliss"
+path = "src/bin/resiliss.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# asm：启用处理器的 SHA 指令。不开的话 sha2 在 Apple 芯片上走纯软件实现，实测只有 252 MB/s，
+# 开了是 1278 MB/s（同机 openssl 的水平）。校验要把整个文件哈希一遍，这直接决定校验阶段的耗时。
+sha2 = { version = "0.10", features = ["asm"] }
+ssh2 = { version = "0.9", features = ["vendored-openssl"] }
+log = "0.4"
+dirs = "6"
+keyring = { version = "3", features = ["apple-native"] }
+# 查询本地磁盘剩余空间（statvfs）。已是 ssh2 的间接依赖，显式声明不引入新代码。
+libc = "0.2"

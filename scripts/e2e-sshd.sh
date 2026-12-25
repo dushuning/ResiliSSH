@@ -6,7 +6,7 @@
 #   然后在另一个终端：
 #   RESILISS_E2E_PORT=2299 RESILISS_E2E_KEY=/tmp/resiliss-sshd/client_ed25519 \
 #   RESILISS_E2E_HOSTKEY=/tmp/resiliss-sshd/host_ed25519.pub \
-#   cargo test --manifest-path src-tauri/Cargo.toml e2e -- --test-threads=1
+#   cargo test --manifest-path src-tauri/Cargo.toml -p resiliss-core e2e -- --test-threads=1
 set -euo pipefail
 
 DIR="${RESILISS_SSHD_DIR:-/tmp/resiliss-sshd}"

@@ -84,7 +84,6 @@ impl SavedBatch {
     }
 }
 
-#[tauri::command(async)]
 pub fn save_batch(batch: SavedBatch) -> Result<(), String> {
     batch.validate()?;
     let _guard = crate::storage::lock_store()?;
@@ -93,7 +92,6 @@ pub fn save_batch(batch: SavedBatch) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command(async)]
 pub fn load_batch() -> Result<Option<SavedBatch>, String> {
     let _guard = crate::storage::lock_store()?;
     let bytes = match std::fs::read(crate::storage::app_data_dir().join(FILE_NAME)) {
@@ -106,7 +104,6 @@ pub fn load_batch() -> Result<Option<SavedBatch>, String> {
     Ok(Some(batch))
 }
 
-#[tauri::command(async)]
 pub fn clear_batch() -> Result<(), String> {
     let _guard = crate::storage::lock_store()?;
     match std::fs::remove_file(crate::storage::app_data_dir().join(FILE_NAME)) {

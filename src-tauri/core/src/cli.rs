@@ -641,7 +641,7 @@ fn put_file(
             && cp.local_path == local_str
             && cp.file_size == file_size
             && cp.local_mtime == Some(mtime)
-            && crate::can_resume_from(
+            && crate::resume::can_resume_from(
                 cp.verified_bytes,
                 cp.file_size,
                 cp.failure_reason.as_deref(),
@@ -733,7 +733,7 @@ fn get_file(
     // 远端文件是否还是断点记录的那一个，由引擎在连接后核对；这里只看进度本身是否可用。
     let resumable = load_download_checkpoint().ok().flatten().filter(|cp| {
         !options.force
-            && crate::can_resume_from(
+            && crate::resume::can_resume_from(
                 cp.verified_bytes,
                 cp.file_size,
                 cp.failure_reason.as_deref(),

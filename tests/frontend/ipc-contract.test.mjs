@@ -5,7 +5,7 @@ import ts from 'typescript';
 
 const types = readFileSync(new URL('../../src/app/types.ts', import.meta.url), 'utf8');
 const source = ts.createSourceFile('types.ts', types, ts.ScriptTarget.Latest, true);
-const rustSources = ['lib.rs','sftp/browse.rs','sftp/failure.rs','checkpoint.rs','download_checkpoint.rs'].map(path => readFileSync(new URL(`../../src-tauri/src/${path}`, import.meta.url), 'utf8')).join('\n');
+const rustSources = ['src/lib.rs','core/src/sftp/browse.rs','core/src/sftp/failure.rs','core/src/checkpoint.rs','core/src/download_checkpoint.rs'].map(path => readFileSync(new URL(`../../src-tauri/${path}`, import.meta.url), 'utf8')).join('\n');
 const names = ['UploadProgressEvent','DownloadProgressEvent','UploadRetryEvent','DownloadRetryEvent','RemoteDirEntry','RemoteDirListing','TransferFailure','UploadCheckpoint','DownloadCheckpoint'];
 // Compare both sides of the actual wire contract, so renaming or changing field optionality cannot silently drift.
 for (const name of names) test(`Rust/TypeScript wire fields agree: ${name}`, () => {
