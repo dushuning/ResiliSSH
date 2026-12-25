@@ -35,7 +35,7 @@ pub use download::{
     download_with_resume, remote_file_name, resolve_local_path, DownloadCallbacks, DownloadError,
 };
 pub use host_key::{app_known_hosts_path, inspect_host_key, trust_host_key, HostKeyInfo};
-pub use plan::{RangeSet, DEFAULT_CONNECTIONS};
+pub use plan::{RangeSet, DEFAULT_CONNECTIONS, MAX_CONNECTIONS};
 pub use pool::{acquire as acquire_session, release as release_session, with_session};
 #[cfg(test)]
 pub(crate) use pool::{clear as clear_session_pool, has_idle as session_pool_has_idle};

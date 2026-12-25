@@ -15,7 +15,7 @@ use crate::download_checkpoint::{
 use crate::profiles::{list_profiles, profile_secrets};
 use crate::sftp::{
     self, AbortHandles, AuthMethod, ConnectError, ConnectionConfig, DownloadCallbacks,
-    UploadCallbacks, DEFAULT_CONNECTIONS,
+    UploadCallbacks, DEFAULT_CONNECTIONS, MAX_CONNECTIONS,
 };
 use crate::{activity, storage, tr};
 use sha2::{Digest, Sha256};
@@ -139,12 +139,20 @@ fn parse_args(args: &[String]) -> Result<(Command, Options), String> {
             "-J" | "--jump" => options.jump = Some(value_of(arg, &mut iter)?),
             "-c" | "--connections" => {
                 let value = value_of(arg, &mut iter)?;
-                options.connections = Some(value.parse().map_err(|_| {
-                    tr!(
-                        format!("并行连接数必须是数字: {value}"),
-                        format!("Connections must be a number: {value}")
-                    )
-                })?);
+                // 越界时明确报错：以前 `-c 0`、`-c 99` 会被引擎悄悄改成 1 或 8，与用户写的不一致。
+                let connections = value
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=MAX_CONNECTIONS).contains(n))
+                    .ok_or_else(|| {
+                        tr!(
+                            format!("并行连接数必须是 1 到 {MAX_CONNECTIONS} 之间的数字: {value}"),
+                            format!(
+                                "Connections must be a number from 1 to {MAX_CONNECTIONS}: {value}"
+                            )
+                        )
+                    })?;
+                options.connections = Some(connections);
             }
             "--then" => options.then = Some(value_of(arg, &mut iter)?),
             "--fast" => options.fast = true,
@@ -415,20 +423,14 @@ fn connect_and_trust(config: &ConnectionConfig, options: &Options) -> Result<(),
     loop {
         let (unknown, fingerprint) = match sftp::test_connection(config) {
             Ok(_) => return Ok(()),
-            Err(ConnectError::HostKeyUnknown(fingerprint)) => (config, fingerprint),
-            Err(ConnectError::Jump { source, .. }) => match (*source, config.jump.as_deref()) {
-                (ConnectError::HostKeyUnknown(fingerprint), Some(jump)) => (jump, fingerprint),
-                (other, _) if other.is_permanent() => return Err(other.to_string()),
-                (other, _) => {
+            Err(err) => match locate_unknown_host(err, config) {
+                Ok(found) => found,
+                Err(other) if other.is_permanent() => return Err(other.to_string()),
+                Err(other) => {
                     retry_later(&other, &mut backoff);
                     continue;
                 }
             },
-            Err(other) if other.is_permanent() => return Err(other.to_string()),
-            Err(other) => {
-                retry_later(&other, &mut backoff);
-                continue;
-            }
         };
         // 每一跳最多需要确认一次，链路再长也不会超过这个次数；超过说明确认没有生效，不能无限问下去。
         confirmations += 1;
@@ -453,6 +455,24 @@ fn connect_and_trust(config: &ConnectionConfig, options: &Options) -> Result<(),
                 retry_later(&err, &mut backoff);
             }
         }
+    }
+}
+
+/// 从连接错误里找出「哪一台服务器的指纹还没被信任」。跳板机链上每一级的错误都包在上一级的
+/// `Jump` 里，要逐层剥到底：以前只剥一层，两级跳板机里靠内的那台未知时会被当成永久错误直接失败，
+/// `--accept-new` 也不起作用。不是指纹未知的错误原样交还（保留跳板机的上下文），由调用方决定重试还是放弃。
+fn locate_unknown_host(
+    err: ConnectError,
+    config: &ConnectionConfig,
+) -> Result<(&ConnectionConfig, String), ConnectError> {
+    match (err, config.jump.as_deref()) {
+        (ConnectError::HostKeyUnknown(fingerprint), _) => Ok((config, fingerprint)),
+        (ConnectError::Jump { hop, source }, Some(jump)) => locate_unknown_host(*source, jump)
+            .map_err(|inner| ConnectError::Jump {
+                hop,
+                source: Box::new(inner),
+            }),
+        (other, _) => Err(other),
     }
 }
 
@@ -1173,6 +1193,57 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_string).collect()
+    }
+
+    fn hop(host: &str, jump: Option<ConnectionConfig>) -> ConnectionConfig {
+        ConnectionConfig {
+            host: host.into(),
+            port: 22,
+            username: "u".into(),
+            auth: AuthMethod::Password("x".into()),
+            jump: jump.map(Box::new),
+        }
+    }
+
+    fn via(hop: &str, source: ConnectError) -> ConnectError {
+        ConnectError::Jump {
+            hop: hop.into(),
+            source: Box::new(source),
+        }
+    }
+
+    #[test]
+    fn unknown_host_key_is_found_at_any_jump_depth() {
+        // target ← inner ← outer：靠外的两级都是跳板机。
+        let config = hop("target", Some(hop("inner", Some(hop("outer", None)))));
+        let unknown = |fp: &str| ConnectError::HostKeyUnknown(fp.into());
+
+        let (host, fp) = locate_unknown_host(unknown("T"), &config).unwrap();
+        assert_eq!((host.host.as_str(), fp.as_str()), ("target", "T"));
+        let (host, fp) = locate_unknown_host(via("inner", unknown("I")), &config).unwrap();
+        assert_eq!((host.host.as_str(), fp.as_str()), ("inner", "I"));
+        // 两级跳板机里靠外的那一台：以前只剥一层，这里会被当成永久错误。
+        let nested = via("inner", via("outer", unknown("O")));
+        let (host, fp) = locate_unknown_host(nested, &config).unwrap();
+        assert_eq!((host.host.as_str(), fp.as_str()), ("outer", "O"));
+
+        // 不是指纹问题的错误原样交还，跳板机的上下文不能丢。
+        let other = locate_unknown_host(via("inner", ConnectError::Auth("no".into())), &config)
+            .unwrap_err();
+        assert!(matches!(other, ConnectError::Jump { ref hop, .. } if hop == "inner"));
+    }
+
+    #[test]
+    fn connection_count_outside_the_supported_range_is_a_usage_error() {
+        for bad in ["0", "9", "many"] {
+            let line = format!("put a.jar -c {bad} deploy@host:/opt/");
+            assert!(
+                parse_args(&args(&line)).is_err(),
+                "-c {bad} must be refused"
+            );
+        }
+        let (_, options) = parse_args(&args("put a.jar -c 8 deploy@host:/opt/")).unwrap();
+        assert_eq!(options.connections, Some(MAX_CONNECTIONS));
     }
 
     #[test]
