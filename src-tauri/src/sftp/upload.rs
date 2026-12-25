@@ -11,7 +11,7 @@ use super::plan::{
     DELTA_MIN_BYTES, PIECE_BYTES,
 };
 use super::pool;
-use super::preflight::shell_quote;
+use super::preflight::{remote_free_bytes, shell_quote};
 use super::remote_hash::{remote_block_hashes, remote_copy, remote_file_sha256, BlockHasher};
 use super::transfer_common::{
     align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
@@ -99,6 +99,10 @@ pub enum UploadError {
     LocalIo(String),
     /// 本地文件在传输途中被改写：已传的部分和后传的部分来自不同版本，结果不可信。
     LocalFileChanged,
+    /// 服务器磁盘已满：写入被拒绝，且查到的剩余空间不足一块。重连解决不了，必须停下。
+    RemoteStorageFull {
+        free_bytes: u64,
+    },
     Connect(ConnectError),
     Sftp(String),
     /// 保留协议状态码，重试策略不再从其文案猜测。
@@ -144,6 +148,16 @@ impl std::fmt::Display for UploadError {
                 "The local file was modified during the upload, so the upload was stopped. Upload again once the file is no longer changing"
             )
             .to_string(),
+            UploadError::RemoteStorageFull { free_bytes } => crate::tr!(
+                format!(
+                    "服务器磁盘空间已满（剩余 {}），已停止。已传的部分保留为断点，清理空间后可以继续",
+                    crate::activity::format_bytes(*free_bytes)
+                ),
+                format!(
+                    "The server's disk is full ({} left), so the upload was stopped. What was sent is kept as a checkpoint; free up space and resume",
+                    crate::activity::format_bytes(*free_bytes)
+                )
+            ),
             UploadError::Connect(e) => crate::tr!(format!("连接失败: {e}"), format!("Connection failed: {e}")),
             UploadError::RemoteIo(e) => crate::tr!(format!("远端读写失败: {e}"), format!("Remote I/O failed: {e}")),
             UploadError::VerifyReadFailed(e) => crate::tr!(format!("数据已传完，最终校验时读取远端失败: {e}"), format!("All data was transferred, but reading the remote file for final verification failed: {e}")),
@@ -957,6 +971,38 @@ fn lead_loop(
     }
 }
 
+/// 剩余空间低于这个值就认定磁盘已满：连一个数据块都写不下。
+const STORAGE_FULL_BELOW_BYTES: u64 = CHUNK_SIZE;
+
+/// 这个错误是不是「服务器明确拒绝了操作」。只有这种错误才值得去查剩余空间：
+/// 超时、断线时连接已经不可用，再发请求只会在一条死连接上多等一次超时，拖慢重连。
+fn is_server_refusal(err: &UploadError) -> bool {
+    match err {
+        UploadError::SftpProtocol(e) => matches!(e.code(), ssh2::ErrorCode::SFTP(_)),
+        // 写入走 std::io::Write，协议状态码在转换中丢失；能确定的是超时、未找到等有专门的类别，
+        // 笼统的服务器失败落在 Other 上（见 ssh2 的 From<Error> for io::Error）。
+        UploadError::RemoteIo(e) => e.kind() == std::io::ErrorKind::Other,
+        _ => false,
+    }
+}
+
+/// 写入被服务器拒绝后查一次剩余空间；确实不足一块时返回「磁盘已满」取代原错误。
+/// 查不到（服务器不支持、连接恰好断了）或空间充足时返回 None，照原来的错误处理——通常是重试。
+/// 注意它看不到用户配额：配额耗尽而磁盘未满时仍会按瞬时错误重试。
+fn storage_full_behind(
+    err: &UploadError,
+    session: &Session,
+    sftp: &Sftp,
+    write_path: &str,
+) -> Option<UploadError> {
+    if !is_server_refusal(err) {
+        return None;
+    }
+    let free_bytes = remote_free_bytes(session, sftp, write_path)?;
+    log::warn!("upload_write_refused free_bytes={free_bytes} path={write_path} error={err}");
+    (free_bytes < STORAGE_FULL_BELOW_BYTES).then_some(UploadError::RemoteStorageFull { free_bytes })
+}
+
 /// 主连接一轮的工作：必要时做准备，然后传到所有块完成为止，返回最终目标路径。
 fn lead_transfer(
     session: &Session,
@@ -1440,7 +1486,11 @@ fn pump_pieces(
             write_remote_chunk(remote, offset, run, *write_slice, |absolute| {
                 piece.set_partial(absolute - offset);
                 shared.report("uploading");
-            })?;
+            })
+            // 磁盘满在 OpenSSH 上只表现为一个笼统的「失败」，与瞬时错误无从区分，直接重试的话
+            // 每轮都重传几 MB 再失败，永远不会停。所以写入被拒绝时先问一次剩余空间。
+            // 必须就地问：错误一旦传出本函数，`teardown` 会立刻打断这条连接，之后就问不了了。
+            .map_err(|err| storage_full_behind(&err, session, sftp, write_path).unwrap_or(err))?;
             // 每轮最多比上一轮翻一倍：一次测速偏高（刚连上、缓冲区还空）就直接跳到上限的话，
             // 下一轮可能一口气写出好几秒的数据，取消要等它写完才生效，断线时白传的也多。
             let round_secs = shared.round_millis.load(Ordering::Relaxed) as f64 / 1000.0;

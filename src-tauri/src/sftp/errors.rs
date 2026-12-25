@@ -38,8 +38,9 @@ pub fn is_remote_path_message(message: &str) -> bool {
 
 /// 只有「重连也不会好」的错误才停止重试；网络抖动、超时、断线一律无限重试——
 /// 弱网下可能断上很久，设上限会让本可续传完成的任务提前失败。
-/// 注意：OpenSSH 的 SFTP v3 会把磁盘满等错误笼统报成 "Failure"，无法与偶发失败区分，
-/// 这类情况宁可继续重试（界面会持续显示重试原因，用户可自行取消）。
+/// 注意：OpenSSH 的 SFTP v3 会把磁盘满等错误笼统报成 "Failure"，单凭文案无法与偶发失败区分。
+/// 磁盘满由上传引擎在写入被拒绝时查剩余空间来识别（见 upload.rs 的 storage_full_behind）；
+/// 其余笼统的失败（如用户配额耗尽）仍会继续重试，界面持续显示重试原因，用户可自行取消。
 const PERMANENT_ERROR_KEYWORDS: &[&str] = &[
     "permission denied",
     "access denied",

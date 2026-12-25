@@ -1125,6 +1125,111 @@ fn e2e_final_hash_catches_damage_after_chunks_were_verified() {
     );
 }
 
+/// 测试用的小内存盘：挂载后只有十几 MB，用来真实地制造「服务器磁盘写满」。离开作用域时卸载。
+struct RamDisk {
+    device: String,
+    mount: PathBuf,
+}
+
+impl RamDisk {
+    /// 512 字节扇区的数量；32768 个扇区是 16 MB。
+    const SECTORS: u32 = 32768;
+
+    fn create(name: &str) -> Self {
+        let run = |program: &str, args: &[&str]| {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .unwrap_or_else(|e| panic!("{program} failed to start: {e}"));
+            assert!(
+                output.status.success(),
+                "{program} {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let device = run(
+            "/usr/bin/hdiutil",
+            &["attach", "-nomount", &format!("ram://{}", Self::SECTORS)],
+        );
+        run(
+            "/usr/sbin/diskutil",
+            &["erasevolume", "HFS+", name, &device],
+        );
+        Self {
+            device,
+            mount: PathBuf::from("/Volumes").join(name),
+        }
+    }
+}
+
+impl Drop for RamDisk {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("/usr/bin/hdiutil")
+            .args(["detach", &self.device, "-force"])
+            .output();
+    }
+}
+
+/// 服务器磁盘写满：OpenSSH 只回一个笼统的「失败」，以前被当成瞬时错误无限重试
+/// （每轮重传几 MB 再失败）。现在必须查出真实原因并停下，已传的部分留作断点。
+#[test]
+fn e2e_upload_stops_when_the_server_disk_is_full() {
+    let _guard = serial();
+    let Some(env) = env("disk-full") else {
+        return;
+    };
+    let disk = RamDisk::create(&format!("resiliss-e2e-full-{}", std::process::id()));
+    // 比整个内存盘还大，一定写不完。
+    let size = (RamDisk::SECTORS as usize) * 512 + 8 * MB as usize;
+    let local = env.work.join("local/too-big.bin");
+    std::fs::write(&local, sample_bytes(size, 117)).unwrap();
+    let remote_str = disk.mount.join("too-big.bin").to_string_lossy().to_string();
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        size as u64,
+    )));
+
+    // 回归保护：万一又变回无限重试，重试几次后取消，让测试以断言失败结束而不是挂住。
+    const RETRIES_BEFORE_GIVING_UP: u32 = 4;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let result = upload_with_resume(
+        env.config.clone(),
+        &local,
+        &remote_str,
+        cancel,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AbortHandles::default()),
+        cp.clone(),
+        UploadCallbacks {
+            on_progress: Box::new(|_, _, _, _| {}),
+            on_retry: Box::new(move |count, _, _| {
+                if count >= RETRIES_BEFORE_GIVING_UP {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }),
+            on_activity: Box::new(|| {}),
+        },
+        SINGLE_CONNECTION,
+    );
+    let error = result.expect_err("an upload larger than the disk cannot succeed");
+    assert!(
+        matches!(error, UploadError::RemoteStorageFull { .. }),
+        "a full disk must stop the upload with its real cause: {error:?}"
+    );
+    let failure = error.failure();
+    assert_eq!(failure.code, "remote_storage_full");
+    assert!(!failure.retryable);
+    assert!(
+        cp.lock().unwrap().uploaded_bytes > 0,
+        "what was written before the disk filled up stays resumable"
+    );
+}
+
 /// 服务器能自己算哈希时，可靠模式也一定做整文件哈希（不占带宽），并如实上报校验方式。
 #[test]
 fn e2e_strict_upload_and_download_end_with_whole_file_hash() {

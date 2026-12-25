@@ -123,6 +123,7 @@ impl UploadError {
             }
             Self::LocalIo(_) => ("local_io", "check_local_path"),
             Self::LocalFileChanged => ("source_changed", "restart_transfer"),
+            Self::RemoteStorageFull { .. } => ("remote_storage_full", "check_remote_space"),
         };
         TransferFailure::new(code, false, action)
     }
