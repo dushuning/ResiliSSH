@@ -30,6 +30,7 @@
 - The "Reuse" button on history rows can be reached with the keyboard.
 
 ### Changed
+- Much faster on fast links. Measured on loopback with a 256 MB file: reliable download 34 → 189 MB/s, fast download 49 → 225 MB/s, fast upload 122 → 218 MB/s, reliable upload 68 → 113 MB/s. Two causes were removed: checkpoints and downloaded data were forced to disk after every megabyte (now once per second, and always before verification and when a transfer stops), and SHA-256 ran without the processor's hardware acceleration (252 → 1278 MB/s). The guarantee that a checkpoint never claims data that is not on disk is unchanged; after a crash or power loss at most the last second of progress is sent again.
 - Smaller app binary (about 18% on Apple Silicon: 7.6 MB → 6.2 MB): unused framework features and commands are no longer compiled in, and the build optimises for size. Transfer speed is unchanged in the new unthrottled benchmark.
 - `scripts/bench-local.sh`: an unthrottled loopback benchmark that shows the engine's own overhead, which the weak-network benchmark (limited to a few Mbit/s) cannot reveal.
 - Rust code is formatted with rustfmt and lint-clean under clippy; CI enforces both.

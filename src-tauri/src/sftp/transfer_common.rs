@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 固定块大小：续传时回退到块边界，避免“半块”脏数据。断点文件按此粒度记录，改动会让旧断点失效。
 pub const CHUNK_SIZE: u64 = 1024 * 1024;
@@ -169,6 +169,39 @@ pub type ProgressCallback = Box<dyn Fn(u64, u64, &str, u32) + Send + Sync>;
 /// 重试回调：第几次重试、多少毫秒后重连、失败原因。
 pub type RetryCallback = Box<dyn Fn(u32, u64, &str) + Send + Sync>;
 
+/// 断点文件多久写一次盘。
+///
+/// 以前每完成一块（1 MB）就写一次：原子写要强制刷盘两次，下载还要先把数据文件强制刷盘一次，
+/// 而 macOS 的强制刷盘（F_FULLFSYNC）要等硬盘把缓存真正写到介质，一次就是几毫秒到几十毫秒。
+/// 快速链路上，传输速度被这三次刷盘卡在几十 MB/s。改成按时间写：进度始终先记在内存里，
+/// 每隔这么久（以及传输结束、出错、取消时）才落盘一次。
+///
+/// 代价是进程被强杀或断电时，最多丢掉这么久的进度记录——丢的只是「记录」，已传的数据仍在，
+/// 下次续传会把这一小段重传一遍，不影响正确性。断点永远只会少报、不会多报。
+pub const CHECKPOINT_SAVE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 决定「这一次要不要把断点写盘」的节拍器，一次传输的各条连接共用。
+pub struct SavePacer(Mutex<Instant>);
+
+impl Default for SavePacer {
+    fn default() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+}
+
+impl SavePacer {
+    /// 距上次写盘已满一个间隔时返回 true，并把这一次记在调用方名下：
+    /// 同一时刻只会有一条连接拿到 true，其余的继续传输，不排队等写盘。
+    pub fn claim(&self) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if last.elapsed() < CHECKPOINT_SAVE_INTERVAL {
+            return false;
+        }
+        *last = Instant::now();
+        true
+    }
+}
+
 /// 一次成功的传输最终是靠什么确认内容一致的。界面和回执据此如实描述，不把「逐块校验」说成「整文件哈希一致」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinalVerification {
@@ -318,6 +351,40 @@ pub fn sha256_remote_file<C: TransferCheckpoint>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 手动运行的测速：`cargo test --release hash_throughput -- --ignored --nocapture`。
+    /// 哈希速度决定了校验阶段的耗时，调整编译优化级别或哈希库的配置后用它复核。
+    #[test]
+    #[ignore = "manual throughput measurement"]
+    fn hash_throughput() {
+        const SAMPLE_BYTES: usize = 256 * 1024 * 1024;
+        let data = vec![0x5a_u8; SAMPLE_BYTES];
+        let started = Instant::now();
+        let digest = sha256_bytes(&data);
+        let seconds = started.elapsed().as_secs_f64();
+        println!(
+            "sha256: {:.0} MB/s ({} bytes in {seconds:.3} s, first byte {:02x})",
+            SAMPLE_BYTES as f64 / (1024.0 * 1024.0) / seconds,
+            SAMPLE_BYTES,
+            digest[0]
+        );
+    }
+
+    #[test]
+    fn save_pacer_grants_one_save_per_interval() {
+        let pacer = SavePacer::default();
+        assert!(
+            !pacer.claim(),
+            "nothing to save right after the transfer starts"
+        );
+        // 把「上次写盘」拨到一个间隔之前：此时只应放行一次。
+        *pacer.0.lock().unwrap() = Instant::now() - CHECKPOINT_SAVE_INTERVAL;
+        assert!(pacer.claim());
+        assert!(
+            !pacer.claim(),
+            "a second connection must not queue up behind the first save"
+        );
+    }
 
     #[test]
     fn clean_run_requires_a_fresh_start_and_no_interruption() {

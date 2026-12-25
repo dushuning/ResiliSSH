@@ -17,8 +17,8 @@ use super::transfer_common::{
     align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
     ensure_not_cancelled, hex_encode, increment_retry_count, sha256_bytes, sha256_local_file,
     sha256_remote_file, should_skip_full_file_hash, sleep_backoff, CleanRun, FinalVerification,
-    ProgressCallback, RetryCallback, TransferCheckpoint, TransferError, VerificationRecord,
-    CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
+    ProgressCallback, RetryCallback, SavePacer, TransferCheckpoint, TransferError,
+    VerificationRecord, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
 };
 pub use super::transfer_common::{is_staging_file, staging_path};
 use crate::checkpoint::{save_checkpoint, CheckpointStatus, UploadCheckpoint};
@@ -586,6 +586,8 @@ struct UploadShared<'a> {
     exec: ExecGate,
     /// 最终是否做过整文件哈希，传输结束时作为结果返回。
     verification: VerificationRecord,
+    /// 断点写盘的节拍（见 CHECKPOINT_SAVE_INTERVAL）。
+    saver: SavePacer,
     /// 是否一口气传完；决定服务器算不了哈希时能否免去把整个文件读回来。
     clean_run: CleanRun,
 }
@@ -602,18 +604,35 @@ impl UploadShared<'_> {
         (self.callbacks.on_progress)(transferred, self.local_size, status, retries);
     }
 
-    /// 一轮数据已写入（并按当前模式校验过）：记入断点并落盘。
+    /// 一轮数据已写入（并按当前模式校验过）：记入内存里的断点，到了节拍再落盘。
     fn complete_range(&self, offset: u64, len: u64, read_back: bool) -> Result<(), UploadError> {
-        let mut cp = self
+        let snapshot = {
+            let mut cp = self
+                .checkpoint
+                .lock()
+                .map_err(|e| UploadError::Sftp(e.to_string()))?;
+            cp.done_ranges.insert(offset, offset + len);
+            let total = cp.done_ranges.total();
+            cp.uploaded_bytes = total;
+            cp.verified_bytes = total;
+            cp.all_chunks_verified &= read_back;
+            if !self.saver.claim() {
+                return Ok(());
+            }
+            // 复制一份再放锁：写盘要几毫秒到几十毫秒，持着锁的话其他连接记进度、报进度都得等。
+            cp.clone()
+        };
+        save_checkpoint(&snapshot).map_err(checkpoint_error)
+    }
+
+    /// 立刻把断点落盘，不看节拍：传完准备校验时、以及以错误或取消结束时调用。
+    fn persist_now(&self) -> Result<(), UploadError> {
+        let snapshot = self
             .checkpoint
             .lock()
-            .map_err(|e| UploadError::Sftp(e.to_string()))?;
-        cp.done_ranges.insert(offset, offset + len);
-        let total = cp.done_ranges.total();
-        cp.uploaded_bytes = total;
-        cp.verified_bytes = total;
-        cp.all_chunks_verified &= read_back;
-        save_checkpoint(&cp).map_err(checkpoint_error)
+            .map_err(|e| UploadError::Sftp(e.to_string()))?
+            .clone();
+        save_checkpoint(&snapshot).map_err(checkpoint_error)
     }
 
     fn transferred(&self) -> u64 {
@@ -690,6 +709,7 @@ pub fn upload_with_resume(
         exec: ExecGate::default(),
         clean_run: CleanRun::default(),
         verification: VerificationRecord::default(),
+        saver: SavePacer::default(),
     };
     let helpers = effective_connections(connections, local_size) - 1;
 
@@ -723,6 +743,13 @@ pub fn upload_with_resume(
         // 无论成败都打断还登记着的连接（成功时主连接已交还连接池、不在其中，剩下的只有辅助连接）：
         // 辅助连接若正卡在一条已经死掉的连接上做收尾，会让一个早已传完并校验通过的任务迟迟不结束。
         aborts.abort_all();
+        if result.is_err() {
+            // 断点是按节拍落盘的，最后不到一个间隔的进度还只在内存里：以错误或取消结束时补写一次，
+            // 用户下次续传才不会白白重传这一小段。写不成不改变本次的结果，只记日志。
+            if let Err(error) = shared.persist_now() {
+                log::warn!("upload_final_checkpoint_failed error={error}");
+            }
+        }
         result.map(|()| shared.verification.outcome())
     })
 }
@@ -1043,6 +1070,8 @@ fn lead_transfer(
     if let Some(fatal) = shared.plan.take_fatal() {
         return Err(fatal);
     }
+    // 全部数据已写完：校验和替换之前把断点落盘（平时按节拍写，最后一小段可能还只在内存里）。
+    shared.persist_now()?;
 
     // 所有块都已完成：用路径 stat 核对最终大小。
     let final_size = sftp

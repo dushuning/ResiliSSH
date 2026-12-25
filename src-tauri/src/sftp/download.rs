@@ -13,8 +13,8 @@ use super::transfer_common::{
     align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
     ensure_not_cancelled, increment_retry_count, sha256_bytes, sha256_local_file,
     sha256_remote_file, should_skip_full_file_hash, sleep_backoff, staging_path, CleanRun,
-    FinalVerification, ProgressCallback, RetryCallback, TransferCheckpoint, TransferError,
-    VerificationRecord, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
+    FinalVerification, ProgressCallback, RetryCallback, SavePacer, TransferCheckpoint,
+    TransferError, VerificationRecord, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
 };
 use crate::checkpoint::CheckpointStatus;
 use crate::download_checkpoint::{save_download_checkpoint, DownloadCheckpoint};
@@ -241,6 +241,8 @@ struct DownloadShared<'a> {
     exec: ExecGate,
     /// 最终是否做过整文件哈希，传输结束时作为结果返回。
     verification: VerificationRecord,
+    /// 断点写盘的节拍（见 CHECKPOINT_SAVE_INTERVAL）。
+    saver: SavePacer,
     /// 是否一口气传完；决定服务器算不了哈希时能否免去把整个文件再读一遍。
     clean_run: CleanRun,
 }
@@ -257,18 +259,51 @@ impl DownloadShared<'_> {
         (self.callbacks.on_progress)(transferred, total, status, retries);
     }
 
-    /// 一块已写入本地并落盘（并按当前模式校验过）：记入断点。
-    fn complete_block(&self, offset: u64, len: u64, read_back: bool) -> Result<(), DownloadError> {
-        let mut cp = self
-            .checkpoint
-            .lock()
-            .map_err(|e| DownloadError::Sftp(e.to_string()))?;
-        cp.done_ranges.insert(offset, offset + len);
-        let total = cp.done_ranges.total();
-        cp.downloaded_bytes = total;
-        cp.verified_bytes = total;
-        cp.all_chunks_verified &= read_back;
-        save_download_checkpoint(&cp).map_err(checkpoint_error)
+    /// 一块已写入本地（并按当前模式校验过）：记入内存里的断点，到了节拍再落盘。
+    /// `local` 是写这一块用的文件句柄，落盘时先用它把数据刷到磁盘。
+    fn complete_block(
+        &self,
+        offset: u64,
+        len: u64,
+        read_back: bool,
+        local: &File,
+    ) -> Result<(), DownloadError> {
+        let snapshot = {
+            let mut cp = self
+                .checkpoint
+                .lock()
+                .map_err(|e| DownloadError::Sftp(e.to_string()))?;
+            cp.done_ranges.insert(offset, offset + len);
+            let total = cp.done_ranges.total();
+            cp.downloaded_bytes = total;
+            cp.verified_bytes = total;
+            cp.all_chunks_verified &= read_back;
+            if !self.saver.claim() {
+                return Ok(());
+            }
+            // 复制一份再放锁：写盘要几毫秒到几十毫秒，持着锁的话其他连接记进度、报进度都得等。
+            cp.clone()
+        };
+        persist_progress(local, &snapshot)
+    }
+
+    /// 立刻把数据和断点落盘，不看节拍：传完准备校验时、以及以错误或取消结束时调用。
+    /// 目标文件还没确定（准备阶段就失败了）时没有可落盘的东西。
+    fn persist_now(&self) -> Result<(), DownloadError> {
+        let lock_error = |e: &dyn std::fmt::Display| DownloadError::Sftp(e.to_string());
+        let Some(target) = self.target.lock().map_err(|e| lock_error(&e))?.clone() else {
+            return Ok(());
+        };
+        let snapshot = self.checkpoint.lock().map_err(|e| lock_error(&e))?.clone();
+        let local = match File::open(&target.write_path) {
+            Ok(file) => file,
+            // 文件不在（如刚被用户清掉）：没有数据可刷，断点照常保存，续传时会按实际大小校正。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return save_download_checkpoint(&snapshot).map_err(checkpoint_error);
+            }
+            Err(e) => return Err(DownloadError::LocalIo(e.to_string())),
+        };
+        persist_progress(&local, &snapshot)
     }
 
     fn transferred(&self) -> u64 {
@@ -277,6 +312,17 @@ impl DownloadShared<'_> {
             .map(|cp| cp.downloaded_bytes)
             .unwrap_or(0)
     }
+}
+
+/// 先把数据刷到磁盘，再保存断点。顺序不能反：断点声称已下载的字节必须已经落盘，否则断电后
+/// 断点会指向还停在系统缓存里、实际已丢失的数据。快照里的每一块都是在取快照之前写完的，
+/// 所以之后的这一次刷盘一定覆盖得到它们；对同一个文件刷盘会把所有句柄写入的数据一并刷下去，
+/// 不管是哪条连接写的。
+fn persist_progress(local: &File, snapshot: &DownloadCheckpoint) -> Result<(), DownloadError> {
+    local
+        .sync_all()
+        .map_err(|e| DownloadError::LocalIo(e.to_string()))?;
+    save_download_checkpoint(snapshot).map_err(checkpoint_error)
 }
 
 /// 断点写不进本地磁盘：本机的问题，重连解决不了，按本地错误停下来（理由同上传侧）。
@@ -326,6 +372,7 @@ pub fn download_with_resume(
         exec: ExecGate::default(),
         clean_run: CleanRun::default(),
         verification: VerificationRecord::default(),
+        saver: SavePacer::default(),
     };
     // 文件大小要连上之后才知道，所以辅助线程先按请求的数量起好；
     // 它们只在有任务可领时才真正建立连接，小文件不会多出任何连接。
@@ -354,6 +401,13 @@ pub fn download_with_resume(
         // 无论成败都打断还登记着的连接（成功时主连接已交还连接池、不在其中，剩下的只有辅助连接），
         // 理由同上传侧：别让卡在死连接上的收尾拖住一个已经完成的任务。
         aborts.abort_all();
+        if result.is_err() {
+            // 断点是按节拍落盘的，最后不到一个间隔的进度还只在内存里：以错误或取消结束时补写一次，
+            // 用户下次续传才不会白白重传这一小段。写不成不改变本次的结果，只记日志。
+            if let Err(error) = shared.persist_now() {
+                log::warn!("download_final_checkpoint_failed error={error}");
+            }
+        }
         result.map(|()| shared.verification.outcome())
     })
 }
@@ -579,6 +633,8 @@ fn lead_transfer(
     if let Some(fatal) = shared.plan.take_fatal() {
         return Err(fatal);
     }
+    // 全部数据已写完：校验和换成正式文件之前，把数据和断点都落盘。
+    shared.persist_now()?;
 
     let final_size = fs::metadata(&target.write_path)
         .map(|m| m.len())
@@ -978,7 +1034,7 @@ fn pump_pieces(
                 verify_written_chunk(write_path, chunk, offset, &shared.callbacks.on_activity)?;
             }
 
-            shared.complete_block(offset, chunk_len as u64, read_back)?;
+            shared.complete_block(offset, chunk_len as u64, read_back, local)?;
             piece.advance(chunk_len as u64);
             shared.report("downloading");
         }
@@ -1124,17 +1180,13 @@ fn read_remote_chunk<F: FnMut(u64)>(
     Ok(())
 }
 
-/// 把一块写到本地文件的指定位置并落盘。
+/// 把一块写到本地文件的指定位置。这里不刷盘：数据先留在系统缓存里，
+/// 等断点落盘之前统一刷一次（见 persist_progress）——「断点声称已下载的字节一定已经落盘」
+/// 这个保证不变，只是不再为每 1 MB 各付一次强制刷盘的代价。
 fn write_local_chunk(file: &mut File, offset: u64, data: &[u8]) -> Result<(), DownloadError> {
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| DownloadError::LocalIo(e.to_string()))?;
     file.write_all(data)
-        .map_err(|e| DownloadError::LocalIo(e.to_string()))?;
-    // 必须 sync_all（fsync）而非 flush：flush 对 std::fs::File 是空操作，
-    // 数据仍停留在 OS page cache。断点随后会把这些字节标记为已完成，
-    // 若此时掉电/崩溃，断点会指向尚未落盘的数据。逐块 fsync 相对网络传输开销可忽略，
-    // 换取「断点声称已下载即真正落盘」的持久性保证。
-    file.sync_all()
         .map_err(|e| DownloadError::LocalIo(e.to_string()))
 }
 
