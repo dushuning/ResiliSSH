@@ -25,11 +25,13 @@ const BLOCK_HASH_GRACE: Duration = Duration::from_secs(5);
 /// 单行回复的长度上限：正常只有 64 个十六进制字符加文件名，超过说明对面输出的不是哈希。
 const MAX_REPLY_BYTES: usize = 512;
 
-/// 选出服务器上可用的哈希命令并存进 `$H`：Linux 一般有 sha256sum，macOS/BSD 是 shasum，
-/// 精简系统可能只有 openssl。都没有时以非零状态退出，调用方据此退回读回比对。
+/// 选出服务器上可用的哈希命令并存进 `$H`：Linux 一般有 sha256sum；没有的话（macOS、BSD、
+/// 精简系统）优先用 openssl，最后才是 shasum。都没有时以非零状态退出，调用方据此退回读回比对。
+/// openssl 排在 shasum 前面是因为速度：shasum 是 Perl 脚本，同一台机器上实测比 openssl 慢三倍以上，
+/// 而整文件校验的耗时几乎全花在这条命令上。
 const PICK_HASH_TOOL: &str = "if command -v sha256sum >/dev/null 2>&1; then H='sha256sum'; \
-elif command -v shasum >/dev/null 2>&1; then H='shasum -a 256'; \
 elif command -v openssl >/dev/null 2>&1; then H='openssl dgst -sha256 -r'; \
+elif command -v shasum >/dev/null 2>&1; then H='shasum -a 256'; \
 else exit 3; fi";
 
 fn parse_hash(reply: &str) -> Option<[u8; 32]> {
@@ -88,26 +90,57 @@ fn read_line(
     }
 }
 
-/// 整个远端文件的 SHA-256。返回 None 表示这条路走不通（不能执行命令、没有工具、超时、被取消），
-/// 调用方应改用 SFTP 读回计算。`size` 只用于估算最长等待时间。
+/// 已经在服务器上开始计算、还没取回结果的整文件哈希。
+///
+/// 拆成「发起」和「取结果」两步，是为了让服务器算它那一份的同时，本机也在算自己的那一份：
+/// 两边各要把整个文件读一遍，先后进行的话校验时间是两者之和，同时进行就只是其中较长的一个。
+pub struct PendingFileHash {
+    channel: Channel,
+    deadline: Instant,
+    path: String,
+}
+
+/// 让服务器开始计算整个文件的 SHA-256，立即返回。服务器不允许执行命令时返回 None。
+/// `size` 只用于估算最长等待时间。
+pub fn start_remote_file_sha256(
+    session: &Session,
+    path: &str,
+    size: u64,
+) -> Option<PendingFileHash> {
+    let script = format!("{PICK_HASH_TOOL}; $H < {}", shell_quote(path));
+    Some(PendingFileHash {
+        channel: run_script(session, &script)?,
+        deadline: deadline_for(size),
+        path: path.to_string(),
+    })
+}
+
+impl PendingFileHash {
+    /// 取回结果。返回 None 表示这条路走不通（没有哈希工具、超时、被取消），调用方应改用 SFTP 读回计算。
+    pub fn finish(mut self, session: &Session, cancel: &AtomicBool) -> Option<[u8; 32]> {
+        // 等服务器读完文件期间连接上没有任何流量，需要 keepalive 保住 NAT / 防火墙上的连接。
+        let _keepalive = KeepaliveScope::new(session);
+        let hash = read_line(&mut self.channel, self.deadline, cancel, &|| {})
+            .as_deref()
+            .and_then(parse_hash);
+        if hash.is_none() {
+            log::info!(
+                "remote sha256 unavailable for {}, falling back to reading the file back",
+                self.path
+            );
+        }
+        hash
+    }
+}
+
+/// 整个远端文件的 SHA-256，发起后立刻等结果。不需要同时做别的事时用它。
 pub fn remote_file_sha256(
     session: &Session,
     path: &str,
     size: u64,
     cancel: &AtomicBool,
 ) -> Option<[u8; 32]> {
-    // 服务器读文件期间连接上没有任何流量，需要 keepalive 保住 NAT / 防火墙上的连接。
-    let _keepalive = KeepaliveScope::new(session);
-    let script = format!("{PICK_HASH_TOOL}; $H < {}", shell_quote(path));
-    let mut channel = run_script(session, &script)?;
-    let deadline = deadline_for(size);
-    let hash = read_line(&mut channel, deadline, cancel, &|| {})
-        .as_deref()
-        .and_then(parse_hash);
-    if hash.is_none() {
-        log::info!("remote sha256 unavailable for {path}, falling back to reading the file back");
-    }
-    hash
+    start_remote_file_sha256(session, path, size)?.finish(session, cancel)
 }
 
 /// 服务器处理 `size` 字节的文件最长等多久：按保守速度估算，再加固定余量。
@@ -181,10 +214,11 @@ impl BlockHasher {
     /// 启动常驻进程。服务器不允许执行命令时返回 None。没有哈希工具的情况要到第一次 `hash` 才会暴露
     /// （进程立即退出，读到 EOF），同样由调用方退回读回比对。
     pub fn start(session: &Session, path: &str) -> Option<Self> {
-        // 每行指令是「块序号 字节数」：dd 取出那一块，head 截到实际长度（最后一块不满、
-        // 或文件后面还有别的内容时都要截），再交给哈希工具。
+        // 每行指令是「起始块序号 块数 字节数」：dd 取出这几块，head 截到实际长度（最后一块不满、
+        // 或文件后面还有别的内容时都要截），再交给哈希工具。一次可以核对连续的好几块：
+        // 每条指令要在服务器上起三个进程，一轮写入逐块核对的话，进程启动的开销比哈希本身还大。
         let script = format!(
-            "{PICK_HASH_TOOL}; while read skip len; do dd if={} bs={CHUNK_SIZE} skip=\"$skip\" count=1 2>/dev/null \
+            "{PICK_HASH_TOOL}; while read skip count len; do dd if={} bs={CHUNK_SIZE} skip=\"$skip\" count=\"$count\" 2>/dev/null \
              | head -c \"$len\" | $H; done",
             shell_quote(path)
         );
@@ -193,48 +227,19 @@ impl BlockHasher {
         Some(Self { channel })
     }
 
-    /// 一次核对多块：请求连着发出去、回复连着收回来，总共约一个往返，而不是每块一个。
-    /// 每个 `(offset, len)` 的含义与 `hash` 相同。
-    pub fn hash_many(
-        &mut self,
-        blocks: &[(u64, u64)],
-        cancel: &AtomicBool,
-    ) -> Result<Vec<[u8; 32]>, String> {
-        let requests: String = blocks
-            .iter()
-            .map(|(offset, len)| {
-                debug_assert_eq!(
-                    offset % CHUNK_SIZE,
-                    0,
-                    "block hasher works on block-aligned offsets"
-                );
-                format!("{} {len}\n", offset / CHUNK_SIZE)
-            })
-            .collect();
-        self.channel
-            .write_all(requests.as_bytes())
-            .and_then(|()| self.channel.flush())
-            .map_err(|e| e.to_string())?;
-        let deadline = Instant::now() + BLOCK_HASH_GRACE;
-        blocks
-            .iter()
-            .map(|_| {
-                read_line(&mut self.channel, deadline, cancel, &|| {})
-                    .as_deref()
-                    .and_then(parse_hash)
-                    .ok_or_else(|| "remote block hasher gave no usable reply".to_string())
-            })
-            .collect()
-    }
-
-    /// 服务器上 `[offset, offset+len)` 这一块的 SHA-256；`offset` 必须是块大小的整数倍。
+    /// 服务器上 `[offset, offset+len)` 这一段的 SHA-256；`offset` 必须是块大小的整数倍，
+    /// `len` 可以跨多个块。
     pub fn hash(&mut self, offset: u64, len: u64, cancel: &AtomicBool) -> Result<[u8; 32], String> {
         debug_assert_eq!(
             offset % CHUNK_SIZE,
             0,
             "block hasher works on block-aligned offsets"
         );
-        let request = format!("{} {len}\n", offset / CHUNK_SIZE);
+        let request = format!(
+            "{} {} {len}\n",
+            offset / CHUNK_SIZE,
+            len.div_ceil(CHUNK_SIZE)
+        );
         self.channel
             .write_all(request.as_bytes())
             .and_then(|()| self.channel.flush())

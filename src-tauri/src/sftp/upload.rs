@@ -12,7 +12,9 @@ use super::plan::{
 };
 use super::pool;
 use super::preflight::{remote_free_bytes, shell_quote};
-use super::remote_hash::{remote_block_hashes, remote_copy, remote_file_sha256, BlockHasher};
+use super::remote_hash::{
+    remote_block_hashes, remote_copy, remote_file_sha256, start_remote_file_sha256, BlockHasher,
+};
 use super::transfer_common::{
     align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
     ensure_not_cancelled, hex_encode, increment_retry_count, sha256_bytes, sha256_local_file,
@@ -1364,9 +1366,9 @@ fn remote_block_hash(
     sha256_remote_handle_range(remote_file, offset, len, Some(on_activity))
 }
 
-/// 每写完一轮立即逐块核对远端内容；有一块不一致就报错，这一轮会被重新传。
-/// 优先让服务器一次算出这一轮所有块的哈希（请求连发、回复连收，总共约一个往返），
-/// 这条路走不通时逐块读回来算。
+/// 每写完一轮立即核对远端内容；不一致就报错，这一轮会被重新传。
+/// 优先让服务器把这一轮当成一整段算一个哈希（一条指令、一个往返）；这条路走不通，
+/// 或者它给出的结果与本地不一致时，再逐块读回来核对——既确认问题是否真的存在，也定位到具体的块。
 fn verify_written_run(
     remote_file: &mut RemoteFile,
     hasher: &mut Option<BlockHasher>,
@@ -1375,62 +1377,48 @@ fn verify_written_run(
     shared: &UploadShared<'_>,
     on_activity: &dyn Fn(),
 ) -> Result<(), UploadError> {
-    let blocks: Vec<(u64, &[u8])> = local_bytes
-        .chunks(CHUNK_SIZE as usize)
-        .enumerate()
-        .map(|(index, bytes)| (offset + index as u64 * CHUNK_SIZE, bytes))
-        .collect();
     on_activity();
-    let from_server = hasher.as_mut().and_then(|active| {
-        let ranges: Vec<(u64, u64)> = blocks
-            .iter()
-            .map(|(start, bytes)| (*start, bytes.len() as u64))
-            .collect();
-        match active.hash_many(&ranges, shared.cancel) {
-            Ok(hashes) => Some(hashes),
+    let mut hasher_disagreed = false;
+    if let Some(active) = hasher.as_mut() {
+        match active.hash(offset, local_bytes.len() as u64, shared.cancel) {
+            Ok(remote_hash) if remote_hash == sha256_bytes(local_bytes) => {
+                log::debug!(
+                    "run verified by the server offset={offset} len={}",
+                    local_bytes.len()
+                );
+                return Ok(());
+            }
+            // 下结论前按老办法读回来确认：免得因为这条捷径自身的问题（例如工具输出异常）把好数据判成坏的。
+            Ok(_) => hasher_disagreed = true,
             Err(e) => {
                 log::info!("remote block hasher unavailable ({e}), reading blocks back instead");
-                None
-            }
-        }
-    });
-    if from_server.is_none() {
-        *hasher = None;
-    }
-
-    for (index, (start, bytes)) in blocks.iter().enumerate() {
-        let len = bytes.len() as u64;
-        let local_hash = sha256_bytes(bytes);
-        let mut remote_hash = match &from_server {
-            Some(hashes) => hashes[index],
-            None => sha256_remote_handle_range(remote_file, *start, len, Some(on_activity))?,
-        };
-        if local_hash != remote_hash && from_server.is_some() {
-            // 服务器端算出来的不一致：下结论前先按老办法读回来确认一次，免得因为那条捷径自身的
-            // 问题（例如工具输出异常）把好数据判成坏的；确认是它的问题就不再用它。
-            remote_hash = sha256_remote_handle_range(remote_file, *start, len, Some(on_activity))?;
-            if local_hash == remote_hash {
-                log::warn!(
-                    "remote block hasher disagreed with read-back at offset {start}; disabling it"
-                );
                 *hasher = None;
             }
         }
+    }
+
+    for (index, bytes) in local_bytes.chunks(CHUNK_SIZE as usize).enumerate() {
+        let start = offset + index as u64 * CHUNK_SIZE;
+        let len = bytes.len() as u64;
+        let local_hash = sha256_bytes(bytes);
+        let remote_hash = sha256_remote_handle_range(remote_file, start, len, Some(on_activity))?;
         if local_hash != remote_hash {
             log::error!(
                 "chunk hash mismatch offset={start} len={len} local={} remote={}",
                 hex_encode(&local_hash),
                 hex_encode(&remote_hash)
             );
-            return Err(UploadError::ChunkVerifyMismatch {
-                offset: *start,
-                len,
-            });
+            return Err(UploadError::ChunkVerifyMismatch { offset: start, len });
         }
         log::debug!(
             "chunk verified offset={start} len={len} hash={}",
             hex_encode(&local_hash)
         );
+    }
+    if hasher_disagreed {
+        // 逐块读回全部一致：数据是好的，是服务器端的哈希结果不可信，之后不再用它。
+        log::warn!("remote block hasher disagreed with read-back at offset {offset}; disabling it");
+        *hasher = None;
     }
     Ok(())
 }
@@ -1681,28 +1669,36 @@ fn verify_upload_integrity(
     );
     ensure_not_cancelled(cancel_flag, checkpoint)?;
 
-    // 先问服务器：它算不了、又允许跳过读回时，本地这一遍哈希也就不必算了。
-    let server_hash = shared
+    // 先让服务器开始算，本机同时算自己的那一份：两边各要读一遍整个文件，同时进行只花较长的那一个的时间。
+    let pending = shared
         .exec
         .allowed(session)
-        .then(|| remote_file_sha256(session, remote_path, local_size, cancel_flag))
+        .then(|| start_remote_file_sha256(session, remote_path, local_size))
         .flatten();
-    if server_hash.is_none() && may_skip_read_back {
+    if pending.is_none() && may_skip_read_back {
         log::info!(
             "final_hash_skipped reason=chunk_verified_clean_run bytes={local_size} server_hash=unavailable"
         );
         return Ok(current_retry_count(checkpoint));
     }
+
+    let local_hash = sha256_local_file(session, local_path, cancel_flag, checkpoint)?;
+    let server_hash = pending.and_then(|pending| pending.finish(session, cancel_flag));
     log::info!(
-        "final_hash_start bytes={local_size} method={}",
+        "final_hash bytes={local_size} method={}",
         if server_hash.is_some() {
             "server"
         } else {
             "read_back"
         }
     );
-
-    let local_hash = sha256_local_file(session, local_path, cancel_flag, checkpoint)?;
+    // 服务器允许执行命令却没给出哈希（没有哈希工具）：与「不允许执行命令」同样对待。
+    if server_hash.is_none() && may_skip_read_back {
+        log::info!(
+            "final_hash_skipped reason=chunk_verified_clean_run bytes={local_size} server_hash=no_tool"
+        );
+        return Ok(current_retry_count(checkpoint));
+    }
     let sftp = session.sftp().map_err(UploadError::SftpProtocol)?;
     let remote_result = match server_hash {
         Some(hash) => Ok(hash),

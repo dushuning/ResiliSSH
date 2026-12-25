@@ -8,7 +8,7 @@ use super::plan::{
     DELTA_MIN_BYTES, MAX_CONNECTIONS,
 };
 use super::pool;
-use super::remote_hash::{remote_block_hashes, remote_file_sha256, BlockHasher};
+use super::remote_hash::{remote_block_hashes, start_remote_file_sha256, BlockHasher};
 use super::transfer_common::{
     align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
     ensure_not_cancelled, increment_retry_count, sha256_bytes, sha256_local_file,
@@ -1202,27 +1202,36 @@ fn verify_download_integrity(
 ) -> Result<u32, DownloadError> {
     let (cancel_flag, checkpoint) = (shared.cancel, shared.checkpoint);
     ensure_not_cancelled(cancel_flag, checkpoint)?;
-    // 先问服务器：它算不了、又允许跳过时，本地这一遍哈希也就不必算了。
-    let server_hash = shared
+    // 先让服务器开始算，本机同时算自己的那一份：两边各要读一遍整个文件，同时进行只花较长的那一个的时间。
+    let pending = shared
         .exec
         .allowed(session)
-        .then(|| remote_file_sha256(session, remote_path, remote_size, cancel_flag))
+        .then(|| start_remote_file_sha256(session, remote_path, remote_size))
         .flatten();
-    if server_hash.is_none() && may_skip_read_back {
+    if pending.is_none() && may_skip_read_back {
         log::info!(
             "final_hash_skipped reason=chunk_verified_clean_run bytes={remote_size} server_hash=unavailable"
         );
         return Ok(current_retry_count(checkpoint));
     }
+
+    let local_hash = sha256_local_file(session, local_path, cancel_flag, checkpoint)?;
+    let server_hash = pending.and_then(|pending| pending.finish(session, cancel_flag));
     log::info!(
-        "final_hash_start bytes={remote_size} method={}",
+        "final_hash bytes={remote_size} method={}",
         if server_hash.is_some() {
             "server"
         } else {
             "read_back"
         }
     );
-    let local_hash = sha256_local_file(session, local_path, cancel_flag, checkpoint)?;
+    // 服务器允许执行命令却没给出哈希（没有哈希工具）：与「不允许执行命令」同样对待。
+    if server_hash.is_none() && may_skip_read_back {
+        log::info!(
+            "final_hash_skipped reason=chunk_verified_clean_run bytes={remote_size} server_hash=no_tool"
+        );
+        return Ok(current_retry_count(checkpoint));
+    }
     let sftp = session.sftp().map_err(DownloadError::SftpProtocol)?;
     let remote_result = match server_hash {
         Some(hash) => Ok(hash),
