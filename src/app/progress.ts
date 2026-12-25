@@ -2,7 +2,6 @@
 import { t } from "../i18n";
 import { type BlockMapPhase } from "../ui/blockMap";
 import { icons } from "../ui/icons";
-import { clarifyTransferError } from "./backendText";
 import { SPEED_REFRESH_MS, SPEED_SAMPLE_WINDOW_MS, SPEED_STALE_MS, UI_STALL_WARN_MS } from "./constants";
 import { blockMap, hostInput, legendDoneLabel, legendResumed, legendRetry, localPathInput, mapCaption, mapLegend, miniTransfer, miniTransferFill, miniTransferLabel, miniTransferPct, miniTransferSpeed, navTransferLive, progressBadge, progressDetail, progressPercent, progressSpeed, progressWrap, queueChip, remotePathInput, runSummary, statusText, verifySummary } from "./dom";
 import { fileNameOf, floorPercent, formatBytes, formatEtaSeconds, formatProgressPercent } from "./format";
@@ -66,9 +65,13 @@ export function setBadge(
 }
 
 
+/**
+ * 只负责显示。以前会把所有错误再过一遍「按文案里的关键字猜原因」的改写：调用方已按错误码解释过的
+ * 消息会被第二次改写（本地文件不存在被说成「远端路径错误」），保存回执、复制日志这类与传输无关的
+ * 错误也会被套上传输的说法。需要解释的入口（开始传输、测试连接）自己调用 clarifyTransferError。
+ */
 export function setStatus(message: string, kind: "normal" | "error" | "retry" = "normal") {
-  const text = kind === "error" ? clarifyTransferError(message) : message;
-  statusText.textContent = text;
+  statusText.textContent = message;
   statusText.classList.remove("error", "retry");
   if (kind === "error") statusText.classList.add("error");
   if (kind === "retry") statusText.classList.add("retry");

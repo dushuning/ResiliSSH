@@ -479,8 +479,8 @@ transferBtn.addEventListener("click", async () => {
     setTransferring(false);
     // 后端拒绝启动时已经切到了进行中视图，退回编辑视图让用户看到错误并修改。
     if (state.currentView === "run") showTransferView("compose");
-    const failure = commandFailureOf(error);
-    setStatus(failure ? clarifyTransferError(describeError(error), failure) : describeError(error), "error");
+    // 开始传输是需要解释错误的入口：有错误码时按错误码，没有时（尚未迁移的命令）退回按文案识别。
+    setStatus(clarifyTransferError(describeError(error), commandFailureOf(error)), "error");
   } finally {
     state.startInFlight = false;
     // 所有出口（成功进入传输、确认框里取消、出错）都走这里：撤掉阶段提示、还原按钮文案，
