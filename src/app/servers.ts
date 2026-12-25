@@ -1,3 +1,6 @@
+import { invalidateSelectionRequest } from "./selectionRequest";
+import { matchesSearch } from "./selectionReview";
+import { hasServerDraft, rememberServerDraft, resolveServerDraft, updateDraftIndicator } from "./serverDraft";
 // 服务器配置：已保存服务器、~/.ssh/config 导入、表单与配置之间的同步。
 import { t } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
@@ -76,7 +79,7 @@ const LAST_SERVER_STORAGE_KEY = "resiliss-last-server";
  * 会让人以为之前保存的配置丢了。已经由断点恢复选中了服务器时不覆盖。
  */
 export async function restoreLastServer() {
-  if (profileSelect.value || state.savedProfiles.length === 0) return;
+  if (hasServerDraft() || profileSelect.value || state.savedProfiles.length === 0) return;
   const lastId = localStorage.getItem(LAST_SERVER_STORAGE_KEY);
   const profile =
     state.savedProfiles.find((p) => p.id === lastId) ??
@@ -88,6 +91,7 @@ export async function restoreLastServer() {
 
 
 export async function applyProfile(profile: ConnectionProfile) {
+  invalidateSelectionRequest();
   localStorage.setItem(LAST_SERVER_STORAGE_KEY, profile.id);
   hostInput.value = profile.host;
   portInput.value = String(profile.port);
@@ -116,15 +120,25 @@ export async function applyProfile(profile: ConnectionProfile) {
       keyPassphraseInput.value = cached.passphrase;
       updateConnectionSummary();
       setConnectionStatus("", "ok");
+      rememberServerDraft();
       return;
     }
     // 「不保存密码、需要输入」已由密码框下方的说明讲清楚，这里不再重复一遍。
     setConnectionStatus("", "normal");
+    rememberServerDraft();
     return;
   }
+  rememberServerDraft();
   // 用户主动选择服务器时才读钥匙串：此时弹出系统授权框是可预期的。
-  const secrets = await loadProfileSecrets(profile.id);
-  if (profileSelect.value !== profile.id) return; // 读取期间用户已切到别的服务器
+  const secrets = await loadProfileSecrets(profile.id).catch((error) => {
+    if (profileSelect.value === profile.id) {
+      setConnectionStatus(String(error), "error");
+    }
+    console.warn("profile_credentials_failed", { id: profile.id, error });
+    return null;
+  });
+  if (!secrets) return;
+  if (profileSelect.value !== profile.id || hasServerDraft()) return; // 读取期间切换或编辑，不覆盖新输入
   passwordInput.value = secrets.password ?? "";
   keyPassphraseInput.value = secrets.key_passphrase ?? "";
   updateConnectionSummary();
@@ -140,6 +154,7 @@ export async function applyProfile(profile: ConnectionProfile) {
   } else {
     setConnectionStatus("", "ok");
   }
+  rememberServerDraft();
 }
 
 
@@ -240,8 +255,17 @@ export function renderServerList() {
     serverList.replaceChildren(empty);
     return;
   }
+  const query = document.querySelector<HTMLInputElement>("#serverSearch")!.value;
+  const filtered = state.savedProfiles.filter((profile) => matchesSearch(query, [profile.name, profile.host, profile.username, String(profile.port)]));
+  if (filtered.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "list-empty";
+    empty.textContent = t("没有匹配的服务器");
+    serverList.replaceChildren(empty);
+    return;
+  }
   serverList.replaceChildren(
-    ...state.savedProfiles.map((profile) => {
+    ...filtered.map((profile) => {
       const item = document.createElement("button");
       item.type = "button";
       item.className = "server-item";
@@ -258,7 +282,8 @@ export function renderServerList() {
         (jump ? t(" · 经 {name}", { name: jump.name }) : "");
       item.append(name, meta);
       item.disabled = isBusy();
-      item.addEventListener("click", () => {
+      item.addEventListener("click", async () => {
+        if (!(await resolveServerDraft())) return;
         profileSelect.value = profile.id;
         void applyProfile(profile);
       });
@@ -279,9 +304,11 @@ export function highlightSelectedServer() {
 
 
 /** 新建：清空编辑表单并取消选中，避免用户在已有服务器上改着改着覆盖了它。 */
-export function startNewServer() {
+export async function startNewServer() {
+  if (!(await resolveServerDraft())) return;
   hostSelect.value = "";
   resetServerForm();
+  rememberServerDraft();
   profileNameInput.focus();
 }
 
@@ -291,6 +318,7 @@ export function startNewServer() {
  * 曾出现过上一台的私钥路径残留，保存后新服务器拿着别人的私钥去认证。
  */
 function resetServerForm() {
+  invalidateSelectionRequest();
   profileSelect.value = "";
   profileNameInput.value = "";
   hostInput.value = "";
@@ -363,7 +391,7 @@ export function renderOnboarding() {
 /** 导入后停在「服务器」页让用户确认再保存：ssh config 里没有密码等信息，可能还要补填。 */
 async function importFromOnboarding(alias: string) {
   showPage("servers");
-  startNewServer();
+  await startNewServer();
   hostSelect.value = alias;
   await applyHostSelection(alias);
   setConnectionStatus(t("已从 ~/.ssh/config 填入「{alias}」，确认无误后点「保存」", { alias }), "ok");
@@ -377,6 +405,7 @@ export async function applyHostSelection(alias: string) {
   if (!entry) return;
   // 导入即新建一台服务器：从空白表单开始，ssh config 没写的字段不能沿用之前选中的服务器。
   resetServerForm();
+  rememberServerDraft();
 
   if (entry.hostname) hostInput.value = entry.hostname;
   if (entry.user) usernameInput.value = entry.user;
@@ -389,6 +418,7 @@ export async function applyHostSelection(alias: string) {
   profileNameInput.value = alias;
   applyProxyJump(entry.proxy_jump);
   updateConnectionSummary();
+  updateDraftIndicator();
 }
 
 

@@ -1,25 +1,28 @@
+import { collectRunStats, finishSuccessfulRun, showResult } from "./result";
+export { finishSuccessfulRun, showResult } from "./result";
+import { beginTransferAttempt, taskEvents } from "./taskEvents";
+import { invalidateSelectionRequest } from "./selectionRequest";
 // 单个文件的上传/下载流程：启动、进度事件处理、完成与失败的收尾。
 import { t } from "../i18n";
 import { icons } from "../ui/icons";
 import { downloadDir } from "@tauri-apps/api/path";
 import { invoke } from "@tauri-apps/api/core";
 import { clarifyTransferError } from "./backendText";
-import { commandContextFor, describeCommandFailure, runPostCommand, showCommandResult, updateSaveCommandButton } from "./command";
+import { updateSaveCommandButton, updateTransferOptionsSummary } from "./command";
 import { connectionPayload, prepareConnection } from "./connection";
 import { TRANSFER_LOCK_SELECTORS } from "./constants";
-import { blockMap, browseRemoteBtn, cancelBtn, composeView, dropHint, dropZoneIcon, hostInput, pickFileBtn, forceOverwriteInput, languageHint, forceOverwriteLabel, localPathInput, localPathLabel, modeHint, pathHint, pickFolderBtn, postCommandInput, progressDetail, progressWrap, remotePathInput, remotePathLabel, resultBackBtn, resultCard, resultCommand, resultIcon, resultStats, resultSubtitle, resultTitle, resultView, runView, statusText, testConnBtn, transferBtn, localField, remoteField, verifySummary, viewLogBtn } from "./dom";
-import { asDir, fileNameOf, formatBytes, formatDuration, prefersReducedMotion } from "./format";
+import { blockMap, browseRemoteBtn, cancelBtn, composeView, dropHint, dropZoneIcon, hostInput, pickFileBtn, forceOverwriteInput, languageHint, forceOverwriteLabel, localPathInput, localPathLabel, modeHint, pathHint, pickFolderBtn, postCommandInput, progressDetail, progressWrap, remotePathInput, remotePathLabel, resultBackBtn, resultCard, resultView, runView, statusText, testConnBtn, transferBtn, localField, remoteField, viewLogBtn } from "./dom";
+import { asDir, fileNameOf, prefersReducedMotion } from "./format";
 import { loadHistory, refreshCheckpointFromDisk, restoreActiveCheckpoint } from "./history";
 import { isQueueSelection, updateBookmarkButton, updateResolvedPathHint } from "./paths";
 import { clearLastProbe, clearProbeDebounce, confirmDownloadAction, confirmUploadAction, probeRemoteDownload, probeRemoteUpload, showDownloadProbeResult, showProbeResult, updateTransferStatePanel } from "./probe";
 import { applyActiveTransferBadge, beginRunVisuals, hideProgressSpeed, hideTransferStatus, hideVerifySummary, markProgressActivity, recordSpeedSample, refreshLiveVisuals, refreshSpeedDisplay, resetSpeedTracker, setBadge, setProgressState, showLinkTrouble, showProgressSpeed, showTransferStatus, showVerifySummary, startProgressWatchdog, stopProgressWatchdog, syncMapLegend, updateProgress, updateProgressDetail } from "./progress";
 import { clearDockProgress } from "./dock";
-import { recordReceipt, syncReceiptVisibility } from "./receipt";
 import { updateRemoteBrowseModeUi } from "./remoteBrowse";
 import { clearSavedBatch } from "./savedBatch";
 import { readParallelConnections } from "./settings";
-import { isBusy, state } from "./state";
-import { ByteRange, DownloadCheckpoint, DownloadRetryEvent, ReceiptFile, ResultKind, RunStats, TransferDirection, TransferView, UploadCheckpoint, UploadRetryEvent, UploadStart } from "./types";
+import { isBusy, state, transitionTask } from "./state";
+import { ByteRange, DownloadCheckpoint, DownloadRetryEvent, TransferDirection, TransferFailure, TransferView, UploadCheckpoint, UploadRetryEvent, UploadStart } from "./types";
 
 export function isDownloadMode(): boolean {
   return state.transferDirection === "download";
@@ -61,11 +64,13 @@ export function setTransferFormLocked(locked: boolean) {
 export function syncBusyLock() {
   const busy = isBusy();
   transferBtn.disabled = busy;
+  document.querySelectorAll<HTMLButtonElement>(".selection-remove").forEach((button) => { button.disabled = busy; });
   testConnBtn.disabled = busy;
   setTransferFormLocked(busy);
   // setTransferFormLocked 会连方向单选一起放开，方向还要看当前视图。
   syncDirectionLock();
-  if (busy) return;
+  if (busy) { invalidateSelectionRequest(); return; }
+  state.taskConnection = null;
   // 解锁是「一律启用」，而这两个星标还取决于是否选了已保存的服务器、是否填了内容。
   updateBookmarkButton();
   updateSaveCommandButton();
@@ -76,7 +81,7 @@ export function syncBusyLock() {
 
 /** 取消按钮恢复为可用的「取消传输」：一次取消（单个文件或整个批量）了结后调用。 */
 export function resetCancelButton() {
-  state.cancelInFlight = false;
+  transitionTask({ type: "cancel", requested: false });
   cancelBtn.disabled = false;
   cancelBtn.textContent = t("取消传输");
 }
@@ -101,15 +106,18 @@ export function clearStartPhase() {
 }
 
 
-export function setTransferring(running: boolean) {
-  state.isTransferring = running;
+export function setTransferring(running: boolean, finishing = false) {
+  if (!running) taskEvents.retire();
+  transitionTask(running ? { type: "start" } : { type: "stop", finishing });
   // 批量中每个文件结束都会短暂置为 false，此时不清，免得 Dock 进度在文件之间闪烁；整批结束时由队列清除。
   if (!running && !state.activeQueue) clearDockProgress();
   syncBusyLock();
   if (running) {
+    state.noProgressRetries = 0;
+    state.bytesAtLastRetry = -1;
     // 上一次如果以「停止命令」收尾，按钮文案还停在那里。
     cancelBtn.textContent = t("取消传输");
-    state.isConnecting = true;
+    transitionTask({ type: "phase", phase: "connecting" });
     state.runDirection = state.transferDirection;
     clearProbeDebounce();
     clearLastProbe();
@@ -120,10 +128,6 @@ export function setTransferring(running: boolean) {
     startProgressWatchdog();
   } else {
     resetCancelButton();
-    state.isReconnecting = false;
-    state.isConnecting = false;
-    state.isChunkVerifying = false;
-    state.isFullVerifying = false;
     state.retryDelayMs = 0;
     state.retryScheduledAt = 0;
     stopProgressWatchdog();
@@ -190,6 +194,7 @@ export function updateTransferButtonLabel() {
 
 
 export function updateTransferDirectionUI() {
+  invalidateSelectionRequest();
   const download = isDownloadMode();
   // 字段顺序跟着传输方向走（从哪来 → 到哪去）：下载时远端文件在前、保存位置在后，填写时不用倒着想。
   if (download) localField.before(remoteField);
@@ -212,10 +217,11 @@ export function updateTransferDirectionUI() {
   pickFolderBtn.classList.toggle("hidden", download);
   // 「传完后执行」是把文件送到服务器之后的动作，下载用不上。
   document.querySelector("#commandField")!.classList.toggle("hidden", download);
-  forceOverwriteLabel.textContent = t("强制从头覆盖");
+  forceOverwriteLabel.textContent = t("忽略断点，重新传输");
   forceOverwriteInput.parentElement!.title = download
     ? t("忽略断点与本地已有文件，从头重新下载")
     : t("忽略断点与远端已有数据，从头重新上传");
+  updateTransferOptionsSummary();
   updateTransferButtonLabel();
   browseRemoteBtn.textContent = t("浏览…");
   updateRemoteBrowseModeUi();
@@ -254,6 +260,7 @@ export function isReliableMode(): boolean {
 
 
 export function updateModeHint() {
+  updateTransferOptionsSummary();
   modeHint.textContent = isReliableMode()
     ? t("每块写完立即校验，最稳")
     : t("只在传完后整体校验，速度更快");
@@ -280,7 +287,7 @@ export async function startDownloadFlow() {
   await prepareConnection();
   showStartPhase(t("正在检查远端文件…"));
   const outcome = await startOneDownload();
-  if (outcome !== "declined") clearSavedBatch();
+  if (outcome !== "declined") await clearSavedBatch();
   if (outcome === "identical") await finishIdenticalTransfer("download");
 }
 
@@ -290,7 +297,7 @@ export async function startOneDownload(): Promise<UploadStart> {
   const probe = await probeRemoteDownload();
   clearStartPhase();
   // 批量中用户在预检期间点了取消：这个文件不再启动，交回队列收尾。
-  if (state.queueCancelRequested) return "declined";
+  if (state.appClosing || state.queueCancelRequested) return "declined";
   // 本地磁盘不够时直接拦下，理由与上传相同。
   if (probe.action === "insufficient_space") {
     showDownloadProbeResult(probe);
@@ -305,7 +312,7 @@ export async function startOneDownload(): Promise<UploadStart> {
     return "identical";
   }
   const confirmed = await confirmDownloadAction(probe);
-  if (!confirmed) return "declined";
+  if (!confirmed || state.appClosing || state.queueCancelRequested) return "declined";
 
   const forceOverwrite =
     probe.action === "full_redownload" || forceOverwriteInput.checked;
@@ -316,12 +323,18 @@ export async function startOneDownload(): Promise<UploadStart> {
   setTransferring(true);
   state.retryCount = 0;
   resetSpeedTracker();
-  state.isConnecting = true;
+  transitionTask({ type: "phase", phase: "connecting" });
   setProgressState("uploading");
   applyActiveTransferBadge("download");
   showProgressSpeed(t("正在建立 SSH 连接…"));
 
-  await invoke("start_download", { request: transferPayload(forceOverwrite) });
+  const taskId = beginTransferAttempt("download");
+  try {
+    await invoke("start_download", { request: { ...transferPayload(forceOverwrite), task_id: taskId } });
+  } catch (error) {
+    taskEvents.retire(taskId);
+    throw error;
+  }
   return "started";
 }
 
@@ -332,7 +345,7 @@ export async function startUploadFlow() {
   const outcome = await startOneUpload();
   // 用户转去传别的文件了：之前没传完的批量不再提示继续（其中传到一半的文件仍有自己的断点）。
   // 在确认框里放弃则不算，那次传输并没有开始。
-  if (outcome !== "declined") clearSavedBatch();
+  if (outcome !== "declined") await clearSavedBatch();
   if (outcome === "identical") await finishIdenticalTransfer("upload");
 }
 
@@ -365,13 +378,13 @@ export async function startOneUpload(): Promise<UploadStart> {
   const probe = await probeRemoteUpload();
   clearStartPhase();
   // 批量中用户在预检期间点了取消：这个文件不再启动，交回队列收尾。
-  if (state.queueCancelRequested) return "declined";
+  if (state.appClosing || state.queueCancelRequested) return "declined";
   // 空间不足时直接拦下：传到 90% 才因磁盘满失败，比现在就报错糟糕得多。
   if (probe.action === "insufficient_space") {
     showProbeResult(probe);
     throw new Error(probe.message);
   }
-  // 勾了「强制从头覆盖」说明用户明确要重传，此时不走跳过逻辑。
+  // 勾了「忽略断点，重新传输」说明用户明确要重传，此时不走跳过逻辑。
   if (probe.action === "identical" && !forceOverwriteInput.checked) {
     showProbeResult(probe);
     state.runRemotePath = probe.resolved_remote_path;
@@ -380,7 +393,7 @@ export async function startOneUpload(): Promise<UploadStart> {
     return "identical";
   }
   const confirmed = await confirmUploadAction(probe);
-  if (!confirmed) return "declined";
+  if (!confirmed || state.appClosing || state.queueCancelRequested) return "declined";
 
   const forceOverwrite =
     probe.action === "full_reupload" || forceOverwriteInput.checked;
@@ -391,12 +404,18 @@ export async function startOneUpload(): Promise<UploadStart> {
   setTransferring(true);
   state.retryCount = 0;
   resetSpeedTracker();
-  state.isConnecting = true;
+  transitionTask({ type: "phase", phase: "connecting" });
   setProgressState("uploading");
   applyActiveTransferBadge("upload");
   showProgressSpeed(t("正在建立 SSH 连接…"));
 
-  await invoke("start_upload", { request: transferPayload(forceOverwrite) });
+  const taskId = beginTransferAttempt("upload");
+  try {
+    await invoke("start_upload", { request: { ...transferPayload(forceOverwrite), task_id: taskId } });
+  } catch (error) {
+    taskEvents.retire(taskId);
+    throw error;
+  }
   return "started";
 }
 
@@ -424,102 +443,27 @@ export function verificationModeText(): string {
 export const COMPLETE_REVEAL_MS = 1100;
 
 
-/** 必须在 setTransferring(false) / resetSpeedTracker 之前取，之后计数会被清零。 */
-export function collectRunStats(): RunStats {
-  return {
-    elapsedMs: state.runStartedAt > 0 ? Date.now() - state.runStartedAt : 0,
-    movedBytes: Math.max(0, state.progressTransferredBytes - (state.runStartBytes ?? state.progressTransferredBytes)),
-    retries: Math.max(state.retryCount, blockMap.retryCount),
-  };
-}
-
-
-/** 传输成功后的收尾：有命令就先执行命令，再按命令结果决定结果页是「完成」还是「警告」。 */
-export async function finishSuccessfulRun(
-  title: string,
-  message: string,
-  stats: RunStats,
-  remotePaths: string[],
-  files: ReceiptFile[] = [{ local: state.runLocalPath, remote: state.runRemotePath }],
-  verification = verifySummary.textContent || verificationModeText(),
-) {
-  // 走到这里说明文件都已送达且校验通过（命令失败不影响这一点），可以出具凭证。
-  recordReceipt(state.runDirection, files, stats, verification);
-  if (!state.runPostCommandTemplate) {
-    showCommandResult(null);
-    showResult("ok", title, message, stats);
-    return;
-  }
-  const { outcome, error } = await runPostCommand(state.runPostCommandTemplate, commandContextFor(remotePaths));
-  showCommandResult(outcome, error);
-  if (outcome?.exit_code === 0 && !outcome.cancelled && !outcome.timed_out) {
-    showResult("ok", title, t("{message}\n已执行命令，退出码 0", { message }), stats);
-  } else {
-    showResult("warn", t("{title}，但命令未成功", { title }), describeCommandFailure(outcome, error), stats);
-  }
-}
-
-
-/**
- * transferOk：本次的文件是否全部传输成功。「传完但命令失败」仍为 true（下一步是再传一个），
- * 「批量中部分文件失败」为 false（下一步是重试失败的文件）。两者都显示为警告，但后续操作不同。
- */
-export function showResult(
-  kind: ResultKind,
-  title: string,
-  subtitle: string,
-  stats: RunStats,
-  transferOk = kind === "ok" || kind === "warn",
-) {
-  resultCard.className = `result-card ${kind}`;
-  resultCard.dataset.transferOk = transferOk ? "1" : "";
-  syncReceiptVisibility(transferOk);
-  resultIcon.innerHTML =
-    kind === "ok" ? icons.check : kind === "paused" ? icons.pause : icons.alert;
-  resultTitle.textContent = title;
-  resultSubtitle.textContent = subtitle;
-  // 「传完但命令失败」时文件本身已校验通过，校验结论仍然有效，要保留。
-  if (kind !== "ok" && kind !== "warn") hideVerifySummary();
-  if (kind === "error" || kind === "paused") resultCommand.classList.add("hidden");
-
-  const avg = stats.elapsedMs > 0 ? stats.movedBytes / (stats.elapsedMs / 1000) : 0;
-  const rows: [string, string][] = [
-    [t("用时"), formatDuration(stats.elapsedMs)],
-    [t("本次传输"), formatBytes(stats.movedBytes)],
-    [stats.retries > 0 ? t("自动重连") : t("平均速度"), stats.retries > 0 ? t("{retries} 次", { retries: stats.retries }) : `${formatBytes(avg)}/s`],
-  ];
-  // 没有实际传输（如远端已是最新）时，用时、速度都没有意义。
-  resultStats.classList.toggle("hidden", stats.movedBytes === 0 && stats.retries === 0);
-  resultStats.replaceChildren(
-    ...rows.map(([label, value]) => {
-      const item = document.createElement("div");
-      const dt = document.createElement("dt");
-      dt.textContent = label;
-      const dd = document.createElement("dd");
-      dd.textContent = value;
-      item.append(dt, dd);
-      return item;
-    }),
-  );
-  showTransferView("result");
-}
-
-
 /**
  * 后端排定了一次重连（上传、下载共用）：记下退避时间供倒计时使用，在地图上标出断线位置，
  * 并切到「重连中」的呈现。
  */
+const NO_PROGRESS_RETRY_WARNING = 3;
+
 export function handleRetryEvent(event: UploadRetryEvent | DownloadRetryEvent) {
+  state.noProgressRetries = state.progressTransferredBytes <= state.bytesAtLastRetry ? state.noProgressRetries + 1 : 1;
+  state.bytesAtLastRetry = state.progressTransferredBytes;
   state.retryCount = event.retry_count;
   state.retryDelayMs = event.delay_ms;
   state.retryScheduledAt = Date.now();
-  state.isReconnecting = true;
-  state.isConnecting = false;
+  state.speedSamples = [];
+  transitionTask({ type: "phase", phase: "reconnecting" });
+
   blockMap.markRetry();
   syncMapLegend();
   updateProgressDetail(state.progressTransferredBytes, state.progressTotalBytes, state.retryCount);
   showLinkTrouble();
-  showTransferStatus(event.message, "retry");
+  const repeated = state.noProgressRetries >= NO_PROGRESS_RETRY_WARNING;
+  showTransferStatus(repeated ? `${event.message}\n${t("多次重连仍无进展，请检查磁盘空间、权限或网络；可取消后重新预检。")}` : event.message, "retry");
 }
 
 
@@ -532,23 +476,19 @@ export function handleProgressUpdate(
   direction: TransferDirection,
   verify_summary?: string | null,
   doneRanges?: ByteRange[],
+  failure?: TransferFailure,
 ) {
   state.retryCount = retry_count;
-
-  if (
-    status !== "completed" &&
-    status !== "cancelled" &&
-    status !== "failed" &&
-    status !== "cancelling"
-  ) {
-    state.isConnecting = false;
+  if (status === "permission_warning") {
+    state.runWarnings.add(t("内容传输成功后仍需检查文件权限：原文件权限未能保留。"));
+    return;
   }
 
   const uploading = direction === "upload";
 
   if (status === "stalled") {
     // 后端判定无响应后会主动断开并重连，所以从这一刻起就是「重连中」。
-    state.isReconnecting = true;
+    transitionTask({ type: "phase", phase: "reconnecting" });
     progressWrap.classList.add("stalled");
     updateProgressDetail(transferred, total, retry_count);
     showLinkTrouble();
@@ -565,8 +505,7 @@ export function handleProgressUpdate(
     const stats = collectRunStats();
     // 单文件完成后还有一段完成动画才进结果页（或开始执行命令），这期间仍算忙碌；
     // 必须在 setTransferring(false) 之前置位，否则表单会在动画期间被放开。
-    if (!inQueue) state.finishingRun = true;
-    setTransferring(false);
+    setTransferring(false, !inQueue);
     setProgressState("idle");
     resetSpeedTracker();
     setBadge(t("已完成"), "verifying");
@@ -591,7 +530,7 @@ export function handleProgressUpdate(
     void loadHistory();
     // 先让地图播完「全部变绿」的波纹再切结果页：这一刻是整个等待的回报，值得被看到。
     window.setTimeout(() => {
-      state.finishingRun = false;
+
       if (!state.isTransferring) {
         // 有传完后命令时，这里会同步进入「命令执行中」，下面的解锁判断仍是忙碌。
         const title = uploading ? t("上传完成") : t("下载完成");
@@ -650,32 +589,31 @@ export function handleProgressUpdate(
     blockMap.setPhase("failed");
     statusText.textContent = "";
     if (state.resolveQueueStep) {
-      state.resolveQueueStep({ status: "failed", message, stats });
+      state.resolveQueueStep({ status: "failed", message, stats, failure });
       return;
     }
     void refreshCheckpointFromDisk();
     void loadHistory();
-    showResult("error", uploading ? t("上传失败") : t("下载失败"), clarifyTransferError(message), stats);
+    showResult("error", uploading ? t("上传失败") : t("下载失败"), clarifyTransferError(message, failure), stats);
     return;
   }
 
-  if (status === "verifying") {
-    state.isChunkVerifying = false;
-    state.isFullVerifying = true;
+  if (status === "verifying" || status === "committing") {
+    transitionTask({ type: "phase", phase: status });
     markProgressActivity();
     setProgressState("verifying");
-    setBadge(t("校验中"), "verifying");
+    setBadge(status === "committing" ? t("提交中") : t("校验中"), "verifying");
     updateProgress(transferred, total, doneRanges);
     updateProgressDetail(transferred, total, retry_count);
-    showTransferStatus(t("正在校验文件完整性，请稍候…"));
-    showProgressSpeed(t("校验中"));
+    showTransferStatus(status === "committing" ? t("校验已通过，正在将临时文件提交到最终路径。") : t("100% 已传输，正在校验；最终文件尚未就绪。"));
+    showProgressSpeed(status === "committing" ? t("提交中") : t("校验中"));
     refreshLiveVisuals();
     return;
   }
 
   if (status === "chunk_verifying") {
     // 块读回校验对用户透明，外观与正常传输一致，仅刷新心跳避免误报 stall
-    state.isChunkVerifying = true;
+    transitionTask({ type: "phase", phase: "chunk_verifying" });
     markProgressActivity();
     applyActiveTransferBadge(direction);
     updateProgress(transferred, total, doneRanges);
@@ -685,17 +623,16 @@ export function handleProgressUpdate(
     return;
   }
 
-  state.isChunkVerifying = false;
-  state.isFullVerifying = false;
 
   if (status === "retrying") {
-    state.isReconnecting = true;
+    transitionTask({ type: "phase", phase: "reconnecting" });
     updateProgressDetail(transferred, total, retry_count);
     showLinkTrouble();
     showTransferStatus(message, "retry");
     return;
   }
 
+  transitionTask({ type: "phase", phase: "transferring" });
   applyActiveTransferBadge(direction);
   recordSpeedSample(transferred);
   updateProgress(transferred, total, doneRanges);

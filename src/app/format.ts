@@ -1,3 +1,4 @@
+import { commandErrorMessage } from "./ipcErrors";
 // 纯函数工具：字节、速度、时间、路径的格式化与解析，不依赖任何界面状态。
 import { locale, t } from "../i18n";
 
@@ -54,7 +55,7 @@ export function remoteDirOf(path: string): string {
 
 /** 只取错误信息本身：直接 String(new Error(x)) 会在界面上带出英文 "Error: " 前缀。 */
 export function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return commandErrorMessage(error);
 }
 
 

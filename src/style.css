@@ -2324,3 +2324,74 @@ input[type="radio"] {
     transition: none !important;
   }
 }
+
+/* 恢复保证独立于短暂进度提示，避免开始下一文件时被覆盖。 */
+.batch-recovery-status { margin: 0 28px; padding: 8px 10px; font-size: 12px; line-height: 1.5; color: var(--text-secondary); background: var(--bg-elevated); border-radius: var(--radius-s); }
+.batch-recovery-status.recovery-warning { color: var(--warn-text); background: var(--warn-soft); }
+.draft-status { margin: 0 0 12px; color: var(--warn-text); font-size: 12px; }
+
+/* 默认流程只保留来源和目的地，高级选项的生效摘要始终可见。 */
+.transfer-options { border-top: 1px solid var(--border-subtle); padding-top: 12px; }
+.transfer-options summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; }
+.transfer-options summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.transfer-options summary span { display: block; margin: 6px 0 0 16px; color: var(--text-secondary); overflow-wrap: anywhere; font-size: 12px; }
+.transfer-options[open] .options-row { margin-top: 16px; }
+.transfer-options #commandField { margin-top: 18px; }
+
+/* 清单保持有界高度，长路径换行，最小窗口也不会挤掉底部主操作。 */
+.selection-review { border-top: 1px solid var(--border-subtle); padding: 12px 0; }
+.selection-review summary { cursor: pointer; font-weight: 600; }
+.selection-review > input { margin-top: 8px; width: 100%; }
+.selection-rows { list-style: none; padding: 0; margin: 8px 0; max-height: 240px; overflow: auto; }
+.selection-rows li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; padding: 10px 0; border-bottom: 1px solid var(--border-subtle); }
+.selection-rows strong, .selection-rows li > span:first-of-type { overflow-wrap: anywhere; }
+.selection-rows li > span:first-of-type { grid-column: 1; color: var(--text-secondary); font-size: 12px; }
+.selection-rows .selection-meta { grid-column: 2; grid-row: 1; font-size: 12px; }
+.selection-conflict > .selection-meta { color: var(--text-secondary); font-weight: 600; }
+.selection-review-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; color: var(--text-secondary); font-size: 12px; }
+#serverSearch { width: 100%; min-width: 0; }
+
+.selection-rows .selection-remove { grid-column: 2; grid-row: 2; justify-self: end; }
+
+/* 名称是独立导航按钮，勾选框保留原生键盘行为。 */
+.remote-browse-name { border: 0; background: transparent; color: inherit; font: inherit; text-align: left; padding: 4px 0; cursor: pointer; }
+.remote-browse-item input[type="checkbox"] { flex: 0 0 auto; accent-color: var(--accent); }
+.remote-browse-list[aria-busy="true"] { opacity: 0.65; }
+
+/* 阶段是主信息，块图保留为按需展开的技术细节。 */
+.task-stages { display:flex; flex-wrap:wrap; gap:8px 18px; list-style:none; padding:0; margin:16px 0 8px; color:var(--text-secondary); }
+.task-stages .current { color:var(--accent); font-weight:600; }
+.task-stage-note { color:var(--text-secondary); font-size:13px; line-height:1.6; margin:0 0 14px; }
+.block-details summary { cursor:pointer; color:var(--text-secondary); padding:8px 0; }
+.block-details .map-frame { min-height:120px; height:160px; }
+.history-filters { display:flex; gap:10px; margin-bottom:12px; }
+.history-filters input { flex:1; min-width:0; }
+.history-filters select { width:auto; }
+.remote-breadcrumbs { display:flex; flex-wrap:wrap; gap:2px; max-height:72px; overflow:auto; }
+.remote-breadcrumbs button { max-width:100%; overflow:hidden; text-overflow:ellipsis; }
+.servers-layout.list-collapsed { grid-template-columns:minmax(0,1fr); }
+.servers-layout.list-collapsed .server-list-pane { display:none; }
+.server-editor { overflow:auto; max-width:740px; padding-bottom:8px; }
+.form-grid { grid-template-columns:76px minmax(0,1fr); }
+.host-port { grid-template-columns:minmax(0,1fr) auto 78px; }
+.page-header, .header-tools, .editor-actions { flex-wrap:wrap; }
+.server-editor input, .server-editor select { min-width:0; }
+@media (max-width:860px) {
+  .app-shell { grid-template-columns:160px minmax(0,1fr); }
+  .servers-layout { grid-template-columns:150px minmax(0,1fr); gap:14px; }
+  .page-body { padding-left:18px; padding-right:18px; }
+  .form-grid { grid-template-columns:minmax(0,1fr); gap:6px; }
+  .form-grid > label, .form-row-group > label { text-align:left; margin-top:4px; }
+  .server-editor .hint, .remember-row { padding-left:0; }
+  .editor-actions { gap:8px; }
+  .run-head { flex-wrap:wrap; }
+  .remote-browse-toolbar { flex-wrap:wrap; }
+}
+@media (max-height:680px) {
+  .page-header { padding-top:16px; padding-bottom:12px; }
+  .page-body { padding-top:12px; padding-bottom:12px; }
+  .field { margin-bottom:14px; }
+}
+
+.temporary-secret { z-index:102; }
+.temporary-secret .modal-actions { margin-top:18px; }

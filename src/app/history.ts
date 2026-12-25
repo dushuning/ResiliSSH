@@ -1,3 +1,5 @@
+import { filterHistory } from "./listFilters";
+import { hasServerDraft, rememberServerDraft } from "./serverDraft";
 // 传输历史与断点：列表渲染、一键复用、继续未完成的传输。
 import { t } from "../i18n";
 import { icons } from "../ui/icons";
@@ -111,15 +113,18 @@ export function renderPendingTransfers() {
 
 
 export function renderHistory() {
-  if (state.historyEntries.length === 0) {
+  const query = document.querySelector<HTMLInputElement>("#historySearch")?.value ?? "";
+  const filter = document.querySelector<HTMLSelectElement>("#historyFilter")?.value ?? "";
+  const entries = filterHistory(state.historyEntries, query, filter);
+  if (entries.length === 0) {
     const empty = document.createElement("div");
     empty.className = "list-empty";
-    empty.textContent = t("还没有传输记录");
+    empty.textContent = state.historyEntries.length ? t("没有匹配的传输记录") : t("还没有传输记录");
     historyList.replaceChildren(empty);
     return;
   }
   historyList.replaceChildren(
-    ...state.historyEntries.map((entry) => {
+    ...entries.map((entry) => {
       const direction: TransferDirection = entry.direction === "download" ? "download" : "upload";
       const row = document.createElement("div");
       row.className = "history-row";
@@ -201,10 +206,10 @@ async function reuseBatch(entry: UploadHistoryEntry) {
   const roots = entry.batch?.roots ?? [];
   if (entry.direction === "download") {
     localPathInput.value = entry.local_path;
-    await selectRemotePathsExpanded(roots);
+    await selectRemotePathsExpanded(roots, entry.batch?.excluded ?? []);
   } else {
     remotePathInput.value = entry.remote_path;
-    await selectLocalPathsExpanded(roots);
+    await selectLocalPathsExpanded(roots, entry.batch?.excluded ?? []);
   }
   updateResolvedPathHint();
 }
@@ -323,7 +328,7 @@ export async function restoreUploadCheckpoint() {
     return;
   }
 
-  if (isDownloadMode()) {
+  if (isDownloadMode() || hasServerDraft()) {
     updateTransferStatePanel();
     return;
   }
@@ -338,6 +343,8 @@ export async function restoreUploadCheckpoint() {
   if (checkpoint.key_path) keyPathInput.value = checkpoint.key_path;
   updateAuthFields();
   restoreCredentialsFromProfile(checkpoint.host, checkpoint.port, checkpoint.username);
+  // 自动回填属于恢复基线，不能被导航守卫误判成用户尚未保存的编辑。
+  rememberServerDraft();
   updateDropZoneState();
   updateResolvedPathHint();
   updateConnectionSummary();
@@ -360,7 +367,7 @@ export async function restoreDownloadCheckpoint() {
     return;
   }
 
-  if (!isDownloadMode()) {
+  if (!isDownloadMode() || hasServerDraft()) {
     updateTransferStatePanel();
     return;
   }
@@ -375,6 +382,8 @@ export async function restoreDownloadCheckpoint() {
   if (checkpoint.key_path) keyPathInput.value = checkpoint.key_path;
   updateAuthFields();
   restoreCredentialsFromProfile(checkpoint.host, checkpoint.port, checkpoint.username);
+  // 自动回填属于恢复基线，不能被导航守卫误判成用户尚未保存的编辑。
+  rememberServerDraft();
   updateDropZoneState();
   updateResolvedPathHint();
   updateConnectionSummary();

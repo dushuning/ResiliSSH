@@ -24,13 +24,6 @@ export const PARALLEL_CONNECTION_CHOICES = [1, 2, 4, 8] as const;
 
 export const DEFAULT_PARALLEL_CONNECTIONS = 4;
 
-/**
- * 未完成批量存进 localStorage 的大小上限（字符数）。一次选择最多 10 000 个文件（后端 MAX_EXPANDED_FILES），
- * 按每个文件约 150 个字符估算是 1.5 MB 左右；这个上限能容纳它，同时离 WebView 约 5 MB 的配额还有余量，
- * 不会挤占主题、常用命令等其他设置。路径特别长而超出时就不保存（见 saveBatch）。
- */
-export const BATCH_STORAGE_MAX_CHARS = 2_000_000;
-
 /** SSH 默认端口：端口留空时使用，显示地址时等于它就省略不写。 */
 export const DEFAULT_SSH_PORT = 22;
 

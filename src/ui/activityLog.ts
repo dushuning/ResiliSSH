@@ -1,3 +1,4 @@
+import { redactDiagnostic } from "./diagnostics";
 /**
  * 「日志」页：展示后端推送的活动日志（连接、认证、指纹、网络、权限、传输、校验）。
  * 只依赖传入的 DOM 节点，不感知其他页面；main.ts 负责把事件接进来。
@@ -68,6 +69,7 @@ export interface ActivityLogControls {
 export class ActivityLogView {
   private entries: ActivityEntry[] = [];
   private lastId = 0;
+  private since = 0;
   private filter: LogFilter = "all";
   private visible = false;
   private unreadErrors = 0;
@@ -131,6 +133,9 @@ export class ActivityLogView {
     else this.jumpButton.classList.remove("hidden");
   }
 
+  /** 时间范围同时作用于显示和复制，避免复制出界面已隐藏的旧任务。 */
+  setSince(since: number) { this.since = since; this.render(); }
+
   setFilter(filter: LogFilter) {
     this.filter = filter;
     this.render();
@@ -153,18 +158,18 @@ export class ActivityLogView {
   }
 
   /** 复制当前筛选结果，格式便于直接贴到聊天或工单里求助。 */
-  toText(): string {
+  toText(sensitive: string[] = []): string {
     return this.entries
       .filter((e) => this.matches(e))
       .map(
         (e) =>
-          `${formatClock(e.ts_ms)} [${LEVEL_LABEL[e.level]}][${CATEGORY_LABEL[e.category]}] ${e.message}`,
+          `${formatClock(e.ts_ms)} [${LEVEL_LABEL[e.level]}][${CATEGORY_LABEL[e.category]}] ${redactDiagnostic(e.message, e.category, sensitive)}`,
       )
       .join("\n");
   }
 
   private matches(entry: ActivityEntry): boolean {
-    return LEVEL_RANK[entry.level] >= FILTER_MIN_RANK[this.filter];
+    return entry.ts_ms >= this.since && LEVEL_RANK[entry.level] >= FILTER_MIN_RANK[this.filter];
   }
 
   private notifyCounts() {
@@ -264,7 +269,8 @@ export async function copyText(text: string): Promise<void> {
     area.style.opacity = "0";
     document.body.append(area);
     area.select();
-    document.execCommand("copy");
+    const copied = document.execCommand("copy");
     area.remove();
+    if (!copied) throw new Error(t("复制失败"));
   }
 }

@@ -60,7 +60,7 @@ export function setBadge(
   text: string,
   kind: "idle" | "uploading" | "retrying" | "verifying" | "stalled" = "idle",
 ) {
-  progressBadge.textContent = text;
+  if (progressBadge.textContent !== text) progressBadge.textContent = text;
   progressBadge.className = "badge";
   if (kind !== "idle") progressBadge.classList.add(kind);
 }
@@ -128,6 +128,7 @@ export function resolveMapPhase(): BlockMapPhase {
  * 侧边栏迷你进度让用户切到其他页面时仍能看到传输状态，不必守在传输页。
  */
 export function refreshLiveVisuals() {
+  renderTaskStages();
   const phase = state.isTransferring ? resolveMapPhase() : null;
   if (phase) blockMap.setPhase(phase);
 
@@ -291,6 +292,7 @@ export function updateProgress(transferred: number, total: number, doneRanges?: 
   state.progressTransferredBytes = transferred;
   if (state.runStartBytes === null) state.runStartBytes = transferred;
   progressPercent.textContent = formatProgressPercent(transferred, total) || "0%";
+  progressPercent.setAttribute("aria-valuenow", String(total > 0 ? Math.min(100, Math.floor(transferred / total * 100)) : 0));
   updateDockProgress(transferred, total);
   blockMap.update(transferred, total, doneRanges);
   const perCell = blockMap.blocksPerCell;
@@ -318,10 +320,6 @@ export function syncMapLegend() {
 export function resetSpeedTracker() {
   state.lastProgressEventAt = 0;
   state.speedSamples = [];
-  state.isReconnecting = false;
-  state.isConnecting = false;
-  state.isChunkVerifying = false;
-  state.isFullVerifying = false;
   state.retryDelayMs = 0;
   state.retryScheduledAt = 0;
   hideProgressSpeed();
@@ -332,15 +330,12 @@ export function resetSpeedTracker() {
 
 export function markProgressActivity() {
   state.lastProgressEventAt = Date.now();
-  state.isConnecting = false;
-  state.isChunkVerifying = false;
   state.retryDelayMs = 0;
   state.retryScheduledAt = 0;
   const wasStalled = progressWrap.classList.contains("stalled");
   const wasReconnecting = state.isReconnecting;
   progressWrap.classList.remove("stalled");
   progressSpeed.classList.remove("stale");
-  state.isReconnecting = false;
   if (state.isTransferring && (wasStalled || wasReconnecting)) {
     applyActiveTransferBadge(isDownloadMode() ? "download" : "upload");
     // 速度要攒够两个采样才算得出来；这之前先明确告诉用户已经接上了，而不是让「重连中」的旧文案多留一拍。
@@ -397,6 +392,7 @@ export function refreshSpeedDisplay() {
   }
 
   if (state.speedSamples.length < 2) {
+    showProgressSpeed(t("剩余时间估算中…"));
     return;
   }
 
@@ -446,7 +442,7 @@ export function refreshStallUi() {
   // 这段沉默是正常的，不能当成「无响应」；改为显示已校验多久，让用户看到它在走。
   if (state.isFullVerifying) {
     const secs = Math.floor((Date.now() - state.lastProgressEventAt) / MS_PER_SECOND);
-    showProgressSpeed(`${t("校验中")} (${t("已等待 {secs}s", { secs })})`);
+    showProgressSpeed(`${state.task.kind === "transfer" && state.task.phase === "committing" ? t("提交中") : t("校验中")} (${t("已等待 {secs}s", { secs })})`);
     return;
   }
 
@@ -478,3 +474,28 @@ export function stopProgressWatchdog() {
   }
 }
 
+
+/** 阶段只根据任务语义显示；字节到 100% 并不表示校验和提交已经完成。 */
+export function renderTaskStages() {
+  const task = state.task;
+  const phase = task.kind === "transfer" ? task.phase : task.kind;
+  const index = phase === "connecting" ? 0 : ["transferring", "chunk_verifying", "reconnecting"].includes(phase) ? 1 : phase === "verifying" ? 2 : phase === "committing" ? 3 : 4;
+  const labels = [t("连接"), t("传输"), t("校验"), t("提交"), state.runPostCommandTemplate ? t("命令") : t("完成")];
+  const stages = document.querySelector<HTMLOListElement>("#taskStages");
+  if (stages) stages.replaceChildren(...labels.map((label, i) => {
+    const item = document.createElement("li");
+    item.textContent = `${i + 1}. ${label}`;
+    item.classList.toggle("current", i === index);
+    if (i === index) item.setAttribute("aria-current", "step");
+    return item;
+  }));
+  const note = document.querySelector<HTMLElement>("#taskStageNote");
+  if (note) {
+    const text = phase === "verifying" ? t("100% 已传输，正在校验；最终文件尚未就绪。")
+      : phase === "committing" ? t("校验已通过，正在将临时文件提交到最终路径。")
+      : phase === "command" ? t("文件已校验并提交；正在执行后续命令。")
+      : phase === "reconnecting" ? t("正在重连，剩余时间待重新估算。")
+      : phase === "finishing" ? t("文件已校验并提交。") : t("百分比表示当前文件已传输的字节。完成时间还包含校验与提交。");
+    if (note.textContent !== text) note.textContent = text;
+  }
+}

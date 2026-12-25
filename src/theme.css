@@ -24,10 +24,10 @@
   --border-subtle: #e8e8ec;
   --text-primary: #1d1d1f;
   --text-secondary: #4a4a4f;
-  --text-tertiary: #8a8a8f;
+  --text-tertiary: #68686e;
 
-  /* 应用图标的青 → 蓝渐变，两端都压暗到白字可读的程度。 */
-  --brand-gradient: linear-gradient(135deg, #0c8ea6 0%, #0a61d8 100%);
+  /* 动作色使用稳定的实色，确保所有按钮白字的背景对比度一致。 */
+  --brand-gradient: #0964cb;
   --shadow-primary: 0 1px 2px rgba(10, 97, 216, 0.28);
   --accent: #0a6cde;
   --accent-hover: #0b78f0;
@@ -82,9 +82,9 @@
   --border-subtle: #353538;
   --text-primary: #f2f2f4;
   --text-secondary: #c7c7cc;
-  --text-tertiary: #8e8e93;
+  --text-tertiary: #a0a0a6;
 
-  --brand-gradient: linear-gradient(135deg, #129db3 0%, #2b7cf0 100%);
+  --brand-gradient: #176bce;
   --shadow-primary: 0 1px 2px rgba(0, 0, 0, 0.4);
   --accent: #2f8cff;
   --accent-hover: #4d9dff;

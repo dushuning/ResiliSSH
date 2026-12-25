@@ -1,3 +1,4 @@
+import type { TaskEventIdentity } from "./taskEvents";
 // 前后端共享的数据结构（与 Rust 端 serde 结构对应）及界面内部类型。
 import type { ByteRange } from "../ui/blockMap";
 
@@ -81,6 +82,7 @@ export interface BatchSummary {
   failed_count: number;
   /** 当初选择的路径，复用时重新展开；选择过多时为空，表示不能一键复用。 */
   roots: string[];
+  excluded?: string[];
 }
 
 
@@ -131,7 +133,15 @@ export interface RemoteUploadProbe {
 }
 
 
-export interface UploadProgressEvent {
+/** 引擎语义不依赖错误文案；兼容旧事件时此对象可缺省。 */
+export interface TransferFailure {
+  code: string;
+  retryable: boolean;
+  action: string;
+}
+
+export interface UploadProgressEvent extends TaskEventIdentity {
+  failure?: TransferFailure;
   /** 已传字节总数（已完成的区间 + 正在传的块里已传的部分）：用于百分比、速度和剩余时间，不是文件偏移。 */
   uploaded_bytes: number;
   total_bytes: number;
@@ -144,7 +154,7 @@ export interface UploadProgressEvent {
 }
 
 
-export interface UploadRetryEvent {
+export interface UploadRetryEvent extends TaskEventIdentity {
   delay_ms: number;
   message: string;
   retry_count: number;
@@ -191,7 +201,8 @@ export interface RemoteDownloadProbe {
 }
 
 
-export interface DownloadProgressEvent {
+export interface DownloadProgressEvent extends TaskEventIdentity {
+  failure?: TransferFailure;
   /** 含义与 UploadProgressEvent.uploaded_bytes 相同。 */
   downloaded_bytes: number;
   total_bytes: number;
@@ -203,7 +214,7 @@ export interface DownloadProgressEvent {
 }
 
 
-export interface DownloadRetryEvent {
+export interface DownloadRetryEvent extends TaskEventIdentity {
   delay_ms: number;
   message: string;
   retry_count: number;
@@ -288,6 +299,7 @@ export interface QueueItem {
 
 /** 单个文件传输的终态，由 handleProgressUpdate 交回给队列调度。 */
 export interface RunStepResult {
+  failure?: TransferFailure;
   status: "completed" | "failed" | "cancelled";
   message: string;
   stats: RunStats;

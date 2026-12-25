@@ -1,0 +1,25 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+
+const types = readFileSync(new URL('../../src/app/types.ts', import.meta.url), 'utf8');
+const source = ts.createSourceFile('types.ts', types, ts.ScriptTarget.Latest, true);
+const rustSources = ['lib.rs','sftp/browse.rs','sftp/failure.rs'].map(path => readFileSync(new URL(`../../src-tauri/src/${path}`, import.meta.url), 'utf8')).join('\n');
+const names = ['UploadProgressEvent','DownloadProgressEvent','UploadRetryEvent','DownloadRetryEvent','RemoteDirEntry','RemoteDirListing','TransferFailure'];
+// Compare both sides of the actual wire contract, so renaming or changing field optionality cannot silently drift.
+for (const name of names) test(`Rust/TypeScript wire fields agree: ${name}`, () => {
+  const node = source.statements.find(n => ts.isInterfaceDeclaration(n) && n.name.text === name);
+  const rust = rustSources.match(new RegExp(`struct ${name} \\{([\\s\\S]*?)\\n\\}`))?.[1];
+  assert.ok(node && rust, 'both wire definitions must exist');
+  const rustFields = [...rust.matchAll(/^\s*(?:pub )?(\w+): (.+),$/gm)].map(([,name,type]) => ({name,type,optional:type.startsWith('Option<')}));
+  const tsFields = node.members.map(m => ({ name:m.name.getText(source), type:m.type.getText(source), optional:!!m.questionToken }));
+  assert.deepEqual(tsFields.map(f=>f.name).sort(), rustFields.map(f=>f.name).sort());
+  for (const field of rustFields) {
+    const target = tsFields.find(f=>f.name === field.name);
+    assert.equal(target.optional || target.type.includes('null'), field.optional, field.name);
+    const primitive = field.type.replace(/^Option<(.*)>$/, '$1');
+    const expected = /^(u64|u32|i64)$/.test(primitive) ? 'number' : primitive === 'bool' ? 'boolean' : ['String', "&'static str"].includes(primitive) ? 'string' : null;
+    if (expected) assert.ok(target.type.includes(expected), `${name}.${field.name}`);
+  }
+});

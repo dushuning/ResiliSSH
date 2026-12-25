@@ -1,3 +1,5 @@
+import { reduceTask, type TaskState, type TaskAction } from "./taskState";
+import type { ConnectionPayload } from "./connection";
 // 运行时可变状态的唯一来源：各模块通过 state.xxx 读写，避免模块间各自持有副本。
 import { ActiveQueue, ConnectionProfile, DownloadCheckpoint, PageId, RemoteDirListing, RemoteDownloadProbe, RemoteUploadProbe, RunReceipt, RunStepResult, TransferDirection, TransferView, UploadCheckpoint, UploadHistoryEntry } from "./types";
 
@@ -6,19 +8,29 @@ import { ActiveQueue, ConnectionProfile, DownloadCheckpoint, PageId, RemoteDirLi
  * （ES 模块不能对导入的变量重新赋值，所以不能把 let 直接 export 给别的模块改。）
  */
 export const state = {
-  isTransferring: false,
-  cancelInFlight: false,
-  isReconnecting: false,
+  /** 关闭确认后禁止启动后续文件或命令，避免取消与预检返回竞争。 */
+  appClosing: false,
+  serverSaving: false,
+  /** 整次任务使用不可变连接快照，不再依赖编辑表单的后续状态。 */
+  taskConnection: null as ConnectionPayload | null,
+  task: { kind: "idle" } as TaskState,
+  get isTransferring(): boolean { return this.task.kind === "transfer"; },
+  get cancelInFlight(): boolean { return (this.task.kind === "transfer" || this.task.kind === "command") && this.task.cancelRequested; },
+  get isReconnecting(): boolean { return this.task.kind === "transfer" && this.task.phase === "reconnecting"; },
   /** 传输已发起但尚未收到首条进度：与 stall 等待区分，避免误判为卡死 */
-  isConnecting: false,
+  get isConnecting(): boolean { return this.task.kind === "transfer" && this.task.phase === "connecting"; },
   /** 块读回校验进行中：对用户透明，仅用于抑制误报 stall */
-  isChunkVerifying: false,
+  get isChunkVerifying(): boolean { return this.task.kind === "transfer" && this.task.phase === "chunk_verifying"; },
   /** 全文件 SHA-256 校验进行中 */
-  isFullVerifying: false,
+  get isFullVerifying(): boolean { return this.task.kind === "transfer" && (this.task.phase === "verifying" || this.task.phase === "committing"); },
   retryDelayMs: 0,
   retryScheduledAt: 0,
   transferDirection: "upload" as TransferDirection,
   retryCount: 0,
+  noProgressRetries: 0,
+  bytesAtLastRetry: -1,
+  runWarnings: new Set<string>(),
+  activityStartedAt: 0,
   historyEntries: [] as UploadHistoryEntry[],
   savedProfiles: [] as ConnectionProfile[],
   activeUploadCheckpoint: null as UploadCheckpoint | null,
@@ -46,7 +58,7 @@ export const state = {
   /** 传输开始时锁定的「传完后执行」命令：传输中输入框已锁定，这里只是避免读到之后的改动。 */
   runPostCommandTemplate: "",
   /** 传完后命令执行中：此时传输已结束（isTransferring=false），但界面仍停留在进行中视图。 */
-  commandRunning: false,
+  get commandRunning(): boolean { return this.task.kind === "command"; },
   /**
    * 待上传的本地文件。单文件时与 localPathInput 一致；多选/多拖入时其余文件也在这里。
    * localPathInput 始终保存第一个文件，原有的单文件逻辑（预检、路径预览）无需感知队列。
@@ -61,7 +73,9 @@ export const state = {
   downloadRelDirs: new Map<string, string>(),
   /** 当初选择的路径（拖入的文件夹、勾选的文件等），批量历史据此一键复用。 */
   uploadRoots: [] as string[],
+  uploadExcluded: new Set<string>(),
   downloadRoots: [] as string[],
+  downloadExcluded: new Set<string>(),
   downloadSizes: new Map<string, number>(),
   /** 队列执行中的状态；为 null 表示当前是普通单文件传输。 */
   activeQueue: null as ActiveQueue | null,
@@ -86,7 +100,7 @@ export const state = {
   /** 开始流程当前显示在页脚的阶段提示（连接中、检查中）；只清除自己写的这一句，不误删之后出现的错误信息。 */
   startPhaseText: "",
   /** 单文件传完到结果页（或传完后命令）之间有一段完成动画，这期间同样不能改表单或另起传输。 */
-  finishingRun: false,
+  get finishingRun(): boolean { return this.task.kind === "finishing"; },
 };
 
 
@@ -96,10 +110,19 @@ export const state = {
  */
 export function isBusy(): boolean {
   return (
+    state.appClosing ||
+    state.serverSaving ||
     state.isTransferring ||
     state.commandRunning ||
     state.activeQueue !== null ||
     state.startInFlight ||
     state.finishingRun
   );
+}
+
+/** 所有生命周期写入经过同一入口；日志只包含阶段，不记录连接和凭据。 */
+export function transitionTask(action: TaskAction) {
+  const previous = state.task;
+  state.task = reduceTask(previous, action);
+  if (previous.kind !== state.task.kind) console.info("task_transition", { from: previous.kind, to: state.task.kind, action: action.type });
 }

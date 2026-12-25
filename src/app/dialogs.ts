@@ -1,3 +1,4 @@
+import { activateModal, deactivateModal } from "../ui/modalFocus";
 // 应用内确认对话框：替代 window.confirm，样式统一且可 await。
 import { t } from "../i18n";
 import { CONFIRM_ANIM_MS } from "./constants";
@@ -10,10 +11,13 @@ export function openConfirmDialog() {
   confirmOk.disabled = false;
   confirmCancel.disabled = false;
   confirmOverlay.classList.remove("hidden", "is-visible");
+  activateModal(confirmOverlay, confirmOverlay.dataset.tone === "danger" ? confirmCancel : confirmOk);
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
       confirmOverlay.classList.add("is-visible");
-      confirmOk.focus();
+      if (!state.confirmClosing && state.confirmResolver) {
+        (confirmOverlay.dataset.tone === "danger" ? confirmCancel : confirmOk).focus();
+      }
     });
   });
 }
@@ -87,7 +91,7 @@ export function closeConfirm(result: ConfirmChoice) {
   // state.confirmResolver——那时它可能已经属于下一个确认框。
   const resolve = state.confirmResolver;
   state.confirmResolver = null;
-  const settle = () => resolve?.(result);
+  const settle = () => { deactivateModal(confirmOverlay); resolve?.(result); };
   const timer = window.setTimeout(() => {
     state.confirmPendingClose = null;
     confirmOverlay.classList.add("hidden");

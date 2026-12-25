@@ -1,10 +1,12 @@
+import { resolveServerDraft } from "./serverDraft";
 // 侧边栏页面切换。
 import { activityLog, miniTransfer } from "./dom";
 import { state } from "./state";
 import { PageId } from "./types";
 
 /** 页面切换只改显隐，不重建 DOM：传输进行中切走再切回，进度与地图状态都保持原样。 */
-export function showPage(page: PageId) {
+export async function showPage(page: PageId) {
+  if (state.currentPage === "servers" && page !== "servers" && !(await resolveServerDraft())) return;
   state.currentPage = page;
   document.querySelectorAll<HTMLElement>(".page").forEach((el) => {
     el.classList.toggle("hidden", el.dataset.page !== page);

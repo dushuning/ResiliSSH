@@ -1,8 +1,11 @@
+import { excludeSelectionEntries, withoutSelectionPath } from "./selectionModel";
+import { beginSelectionRequest, invalidateSelectionRequest } from "./selectionRequest";
+import { renderSelectionReview } from "./selectionReview";
 // 本地文件/文件夹选择、拖放、远端目录收藏与最近使用，以及多选时的队列判定。
 import { t } from "../i18n";
 import { icons } from "../ui/icons";
 import { type PopoverItem } from "../ui/popover";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { connectionPayload, prepareConnection } from "./connection";
@@ -44,7 +47,9 @@ export function reportExpansionWarnings(expanded: ExpandedPaths) {
 }
 
 
-export function setSelectedUploads(paths: string[], entries: LocalEntry[] = []) {
+export function setSelectedUploads(paths: string[], entries: LocalEntry[] = [], excluded: string[] = []) {
+  state.uploadExcluded = new Set(excluded);
+  invalidateSelectionRequest();
   state.selectedUploads = paths.filter(Boolean);
   state.uploadRelDirs = new Map(entries.filter((e) => e.rel_dir).map((e) => [e.path, e.rel_dir]));
   state.uploadSizes = new Map(entries.map((e) => [e.path, e.size]));
@@ -58,21 +63,29 @@ export function setSelectedUploads(paths: string[], entries: LocalEntry[] = []) 
 
 
 /** 拖入或选择的路径可能包含文件夹，交给后端递归展开后再作为待上传列表。 */
-export async function selectLocalPathsExpanded(paths: string[]) {
-  if (paths.length === 0) return;
+export async function selectLocalPathsExpanded(paths: string[], excluded: string[] = []) {
+  if (paths.length === 0 || isBusy()) return;
+  const isCurrent = beginSelectionRequest();
   try {
     const expanded = await invoke<ExpandedPaths>("expand_local_paths", { paths });
-    if (expanded.entries.length === 0) {
+    if (!isCurrent() || isBusy() || isDownloadMode()) return;
+    const entries = excludeSelectionEntries(expanded.entries, excluded);
+    if (entries.length === 0) {
+      setSelectedUploads([], [], excluded);
+      state.uploadRoots = [...paths];
       setStatus(t("所选文件夹里没有可上传的文件"), "error");
       return;
     }
     setSelectedUploads(
-      expanded.entries.map((e) => e.path),
-      expanded.entries,
+      entries.map((e) => e.path),
+      entries,
+      excluded,
     );
     state.uploadRoots = [...paths];
     reportExpansionWarnings(expanded);
   } catch (error) {
+    if (!isCurrent()) return;
+    console.warn("selection_expand_failed", { direction: state.transferDirection, error });
     setStatus(describeError(error), "error");
   }
 }
@@ -88,24 +101,33 @@ export async function expandRemotePaths(paths: string[]): Promise<ExpandedPaths>
 
 
 /** 复用批量下载历史：重新展开当初勾选的远端路径作为待下载列表。 */
-export async function selectRemotePathsExpanded(paths: string[]) {
-  if (paths.length === 0) return;
+export async function selectRemotePathsExpanded(paths: string[], excluded: string[] = []) {
+  if (paths.length === 0 || isBusy()) return;
+  const isCurrent = beginSelectionRequest();
   try {
     const expanded = await expandRemotePaths(paths);
-    if (expanded.entries.length === 0) {
+    if (!isCurrent() || isBusy() || !isDownloadMode()) return;
+    const entries = excludeSelectionEntries(expanded.entries, excluded);
+    if (entries.length === 0) {
+      setSelectedDownloads([], [], excluded);
+      state.downloadRoots = [...paths];
       setStatus(t("所选文件夹里没有可下载的文件"), "error");
       return;
     }
-    setSelectedDownloads(expanded.entries.map((e) => e.path), expanded.entries);
+    setSelectedDownloads(entries.map((e) => e.path), entries, excluded);
     state.downloadRoots = [...paths];
     reportExpansionWarnings(expanded);
   } catch (error) {
+    if (!isCurrent()) return;
+    console.warn("selection_expand_failed", { direction: state.transferDirection, error });
     setStatus(describeError(error), "error");
   }
 }
 
 
-export function setSelectedDownloads(paths: string[], entries: LocalEntry[] = []) {
+export function setSelectedDownloads(paths: string[], entries: LocalEntry[] = [], excluded: string[] = []) {
+  state.downloadExcluded = new Set(excluded);
+  invalidateSelectionRequest();
   state.selectedDownloads = paths.filter(Boolean);
   state.downloadRelDirs = new Map(entries.filter((e) => e.rel_dir).map((e) => [e.path, e.rel_dir]));
   state.downloadSizes = new Map(entries.map((e) => [e.path, e.size]));
@@ -217,6 +239,7 @@ export function updateDropZoneState() {
   if (!isDownloadMode() && state.selectedUploads[0] !== path) {
     state.selectedUploads = path ? [path] : [];
     state.uploadRoots = path ? [path] : [];
+    state.uploadExcluded.clear();
     state.uploadRelDirs = new Map();
     state.uploadSizes = new Map();
   }
@@ -310,9 +333,11 @@ export function updateResolvedPathHint() {
     const remote = remotePathInput.value.trim();
     state.selectedDownloads = remote ? [remote] : [];
     state.downloadRoots = remote ? [remote] : [];
+    state.downloadExcluded.clear();
     state.downloadRelDirs = new Map();
     state.downloadSizes = new Map();
   }
+  renderSelectionReview();
   if (isQueueSelection() && isDownloadMode()) {
     const dir = localPathInput.value.trim();
     const totalSize = [...state.downloadSizes.values()].reduce((sum, size) => sum + size, 0);
@@ -354,6 +379,7 @@ export function updateResolvedPathHint() {
 
 
 export function setupDragDrop() {
+  if (!isTauri()) return; // 浏览器预览仍需完成其余 UI 初始化。
   void getCurrentWebview().onDragDropEvent((event) => {
     // 拖入文件是整个窗口范围的：在别的页面拖进来也直接带到传输页，但传输中不打断。
     // 批量的文件间隙、传完后命令执行期间同样算「传输中」：此时换掉选择会让后续文件传错。
@@ -377,9 +403,11 @@ export function setupDragDrop() {
 
 /** 上传可多选文件（排队依次传）；下载选择的是本地保存目录，只能单选。 */
 export async function pickLocalPaths() {
+  if (isBusy()) return;
+  const isCurrent = beginSelectionRequest();
   const download = isDownloadMode();
   const selected = await open({ multiple: !download, directory: download });
-  if (selected === null) return;
+  if (selected === null || !isCurrent() || isBusy() || download !== isDownloadMode()) return;
   if (download) {
     localPathInput.value = asDir(selected as string);
     updateDropZoneState();
@@ -395,8 +423,43 @@ export async function pickLocalPaths() {
 
 /** macOS 的打开面板不能同时选文件和文件夹，所以文件夹单独一个入口；拖入时两者都支持。 */
 export async function pickLocalFolders() {
+  if (isBusy()) return;
+  const isCurrent = beginSelectionRequest();
   const selected = await open({ multiple: true, directory: true });
-  if (selected === null) return;
+  if (selected === null || !isCurrent() || isBusy() || isDownloadMode()) return;
   await selectLocalPathsExpanded(Array.isArray(selected) ? selected : [selected]);
 }
 
+
+/** 待传清单操作不删本地或远端文件；启动/预检后拒绝修改，避免 UI 与队列快照分叉。 */
+export function removeSelectedPath(path: string): boolean {
+  if (isBusy()) return false;
+  const download = isDownloadMode();
+  const next = withoutSelectionPath(
+    download ? state.selectedDownloads : state.selectedUploads,
+    download ? state.downloadRelDirs : state.uploadRelDirs,
+    download ? state.downloadSizes : state.uploadSizes,
+    download ? state.downloadExcluded : state.uploadExcluded,
+    path,
+  );
+  if (!next) return false;
+  invalidateSelectionRequest();
+  if (download) {
+    state.selectedDownloads = next.paths;
+    state.downloadRelDirs = next.directories;
+    state.downloadSizes = next.sizes;
+    state.downloadExcluded = next.excluded;
+    remotePathInput.value = next.paths[0] ?? "";
+  } else {
+    state.selectedUploads = next.paths;
+    state.uploadRelDirs = next.directories;
+    state.uploadSizes = next.sizes;
+    state.uploadExcluded = next.excluded;
+    localPathInput.value = next.paths[0] ?? "";
+  }
+  clearProbeResult();
+  updateDropZoneState();
+  updateResolvedPathHint();
+  console.info("selection_item_removed", { direction: state.transferDirection, remaining: next.paths.length });
+  return true;
+}

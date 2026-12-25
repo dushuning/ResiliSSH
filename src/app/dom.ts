@@ -244,6 +244,10 @@ export const remoteBrowseTitle = document.querySelector<HTMLDivElement>("#remote
 
 export const remoteBrowsePath = document.querySelector<HTMLInputElement>("#remoteBrowsePath")!;
 
+export const remoteBrowseRefreshBtn = document.querySelector<HTMLButtonElement>("#remoteBrowseRefreshBtn")!;
+
+export const remoteBrowseCopyPathBtn = document.querySelector<HTMLButtonElement>("#remoteBrowseCopyPathBtn")!;
+
 export const remoteBrowseGoBtn = document.querySelector<HTMLButtonElement>("#remoteBrowseGoBtn")!;
 
 export const remoteBrowseStatus = document.querySelector<HTMLDivElement>("#remoteBrowseStatus")!;

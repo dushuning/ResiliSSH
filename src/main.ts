@@ -1,3 +1,9 @@
+import { retryPostCommand } from "./app/result";
+import { commandFailureOf } from "./app/ipcErrors";
+import { transferEventRouter, taskEvents, commandEvents, type TaskEventIdentity } from "./app/taskEvents";
+import { invalidateSelectionRequest } from "./app/selectionRequest";
+import { setupSelectionReview } from "./app/selectionReview";
+import { configureServerDraftSave, rememberServerDraft, resolveServerDraft, serverDraftProfileId, updateDraftIndicator } from "./app/serverDraft";
 import "./theme.css";
 import "./style.css";
 import { language, setLanguagePreference, t, type LanguagePreference } from "./i18n";
@@ -12,20 +18,20 @@ import { appendConsoleLine, commandStorageKey, openCommandMenu, toggleSavedComma
 import { connectionPayload, forgetJumpSecrets, prepareConnection, rememberForSession, setConnectionStatus, updateAuthFields, updateAuthHintVisibility, updateConnectionSummary } from "./app/connection";
 import { COPY_FEEDBACK_MS, DEFAULT_SSH_PORT, PAGE_ORDER } from "./app/constants";
 import { closeConfirm, showConfirm } from "./app/dialogs";
-import { activityLog, appVersion, useServerBtn, authTypeSelect, blockMap, bookmarkBtn, browseRemoteBtn, cancelBtn, changeFileBtn, clearCheckpointBtn, commandMenu, commandMenuBtn, confirmCancel, confirmOk, confirmOverlay, copyLogBtn, copyReceiptBtn, deleteProfileBtn, editServerBtn, forceOverwriteInput, hostInput, hostSelect, jumpProfileSelect, keyPassphraseInput, keyPathInput, languageHint, localPathInput, miniTransfer, newServerBtn, passwordInput, pathMenu, pathMenuBtn, pickFolderBtn, portInput, postCommandInput, profileNameInput, profileSelect, rememberSecretsInput, remoteBrowseCancelNewDirBtn, remoteBrowseCloseBtn, remoteBrowseCreateDirBtn, remoteBrowseGoBtn, remoteBrowseList, remoteBrowseNewDirBtn, remoteBrowseNewDirName, remoteBrowseOverlay, remoteBrowsePath, remoteBrowseSelectDirBtn, remoteBrowseUpBtn, remotePathInput, resultBackBtn, resultCard, saveCommandBtn, saveProfileBtn, saveReceiptBtn, statusText, testConnBtn, transferBtn, usernameInput, viewLogBtn } from "./app/dom";
+import { activityLog, appVersion, useServerBtn, authTypeSelect, blockMap, bookmarkBtn, browseRemoteBtn, cancelBtn, changeFileBtn, clearCheckpointBtn, commandMenu, commandMenuBtn, confirmCancel, confirmOk, confirmOverlay, copyLogBtn, copyReceiptBtn, deleteProfileBtn, editServerBtn, forceOverwriteInput, hostInput, hostSelect, jumpProfileSelect, keyPassphraseInput, keyPathInput, languageHint, localPathInput, miniTransfer, newServerBtn, passwordInput, pathMenu, pathMenuBtn, pickFolderBtn, portInput, postCommandInput, profileNameInput, profileSelect, rememberSecretsInput, remoteBrowseCancelNewDirBtn, remoteBrowseCloseBtn, remoteBrowseCreateDirBtn, remoteBrowseCopyPathBtn, remoteBrowseGoBtn, remoteBrowseRefreshBtn, remoteBrowseNewDirBtn, remoteBrowseNewDirName, remoteBrowseOverlay, remoteBrowsePath, remoteBrowseSelectDirBtn, remoteBrowseUpBtn, remotePathInput, resultBackBtn, resultCard, saveCommandBtn, saveProfileBtn, saveReceiptBtn, statusText, testConnBtn, transferBtn, usernameInput, viewLogBtn } from "./app/dom";
 import { describeError, fileNameOf, floorPercent, formatBytes } from "./app/format";
-import { clearCheckpointFor, loadHistory, refreshCheckpointFromDisk, restoreActiveCheckpoint, resumePendingTransfer } from "./app/history";
+import { clearCheckpointFor, renderHistory, loadHistory, refreshCheckpointFromDisk, restoreActiveCheckpoint, resumePendingTransfer } from "./app/history";
 import { showPage } from "./app/nav";
-import { isQueueSelection, openPathMenu, pickLocalFolders, pickLocalPaths, setupDragDrop, toggleBookmark, updateDropZoneState, updateResolvedPathHint } from "./app/paths";
+import { isQueueSelection, removeSelectedPath, openPathMenu, pickLocalFolders, pickLocalPaths, setupDragDrop, toggleBookmark, updateDropZoneState, updateResolvedPathHint } from "./app/paths";
 import { clearLastProbe, clearProbeResult, invalidateProbeOnEdit, runBackgroundProbe, updateTransferStatePanel } from "./app/probe";
 import { setBadge, setProgressState, setStatus, showTransferStatus, syncMapLegend } from "./app/progress";
 import { offerSavedBatchOnLaunch, startQueueFlow } from "./app/queue";
 import { clearSavedBatch } from "./app/savedBatch";
-import { applyRemoteBrowseSelection, applyRemoteDownloadPicks, closeRemoteBrowseOverlay, createRemoteBrowseDir, hideRemoteBrowseNewDirForm, loadRemoteBrowseDir, openRemoteBrowseDialog, remoteBrowsePicked, showRemoteBrowseNewDirForm, updateRemoteBrowseModeUi } from "./app/remoteBrowse";
-import { applyHostSelection, applyProfile, defaultProfileName, restoreLastServer, loadHosts, loadProfiles, setJumpSelection, startNewServer } from "./app/servers";
+import { applyRemoteBrowseSelection, applyRemoteDownloadPicks, closeRemoteBrowseOverlay, createRemoteBrowseDir, hideRemoteBrowseNewDirForm, loadRemoteBrowseDir, openRemoteBrowseDialog, remoteBrowsePicked, setRemoteBrowseStatus, showRemoteBrowseNewDirForm, updateRemoteBrowseModeUi } from "./app/remoteBrowse";
+import { applyHostSelection, applyProfile, defaultProfileName, restoreLastServer, renderServerList, loadHosts, loadProfiles, setJumpSelection, startNewServer } from "./app/servers";
 import { applyParallelConnections, applyThemePreference, initLanguagePreference, initParallelConnections, initThemePreference } from "./app/settings";
 import { copyReceipt, saveReceipt } from "./app/receipt";
-import { isBusy, state } from "./app/state";
+import { isBusy, state, transitionTask } from "./app/state";
 import { clearStartPhase, getTransferredBytes, handleProgressUpdate, handleRetryEvent, isDownloadMode, setTransferring, showStartPhase, showTransferView, startDownloadFlow, startUploadFlow, syncBusyLock, updateModeHint, updateTransferButtonLabel, updateTransferDirectionUI } from "./app/transfer";
 import { ConnectionProfile, DownloadCheckpoint, DownloadProgressEvent, DownloadRetryEvent, PageId, ThemePreference, TransferDirection, UploadCheckpoint, UploadProgressEvent, UploadRetryEvent } from "./app/types";
 
@@ -61,6 +67,9 @@ saveReceiptBtn.addEventListener("click", () => void saveReceipt());
 
 profileSelect.addEventListener("change", async () => {
   const id = profileSelect.value;
+  profileSelect.value = serverDraftProfileId();
+  if (!(await resolveServerDraft())) return;
+  profileSelect.value = id;
   if (!id) {
     setJumpSelection(null);
     updateConnectionSummary();
@@ -71,14 +80,18 @@ profileSelect.addEventListener("change", async () => {
 });
 
 
-saveProfileBtn.addEventListener("click", async () => {
+/** 保存供按钮与离开草稿确认复用，失败时留在原页保留输入。 */
+async function saveServerDraft(): Promise<boolean> {
+  if (state.serverSaving || state.appClosing) return false;
   const name = profileNameInput.value.trim() || defaultProfileName();
   if (!name) {
     setConnectionStatus(t("请先填写连接名称，或选择 SSH Config Host"), "error");
     profileNameInput.focus();
-    return;
+    return false;
   }
 
+  state.serverSaving = true;
+  syncBusyLock();
   try {
     const saved = await invoke<ConnectionProfile>("save_connection_profile", {
       request: {
@@ -111,11 +124,19 @@ saveProfileBtn.addEventListener("click", async () => {
         : keyPassphraseInput.value
           ? t("，私钥口令已保存")
           : "";
+    rememberServerDraft();
     setConnectionStatus(t("已保存为「{name}」{stored}", { name: saved.name, stored }), "ok");
+    return true;
   } catch (error) {
     setConnectionStatus(describeError(error), "error");
+    return false;
+  } finally {
+    state.serverSaving = false;
+    syncBusyLock();
   }
-});
+}
+configureServerDraftSave(saveServerDraft);
+saveProfileBtn.addEventListener("click", () => void saveServerDraft());
 
 
 deleteProfileBtn.addEventListener("click", async () => {
@@ -138,6 +159,7 @@ deleteProfileBtn.addEventListener("click", async () => {
     profileSelect.value = "";
     profileNameInput.value = "";
     await loadProfiles();
+    rememberServerDraft();
     setConnectionStatus(t("连接配置已删除"), "ok");
   } catch (error) {
     setConnectionStatus(describeError(error), "error");
@@ -145,8 +167,9 @@ deleteProfileBtn.addEventListener("click", async () => {
 });
 
 
-hostSelect.addEventListener("change", () => {
-  void applyHostSelection(hostSelect.value);
+hostSelect.addEventListener("change", async () => {
+  const alias = hostSelect.value;
+  if (await resolveServerDraft()) await applyHostSelection(alias);
 });
 
 
@@ -237,6 +260,23 @@ remoteBrowseOverlay.addEventListener("click", (event) => {
 });
 
 
+remoteBrowseRefreshBtn.addEventListener("click", () => {
+  if (state.remoteBrowseCurrent) void loadRemoteBrowseDir(state.remoteBrowseCurrent.path);
+});
+
+remoteBrowseCopyPathBtn.addEventListener("click", async () => {
+  const path = state.remoteBrowseCurrent?.path;
+  if (!path) return;
+  try {
+    await copyText(path);
+    setRemoteBrowseStatus(t("路径已复制"));
+  } catch (error) {
+    console.warn("remote_browse_copy_failed", { error });
+    setRemoteBrowseStatus(describeError(error), "error");
+  }
+});
+
+
 remoteBrowseGoBtn.addEventListener("click", () => {
   void loadRemoteBrowseDir(remoteBrowsePath.value);
 });
@@ -260,8 +300,8 @@ remoteBrowseUpBtn.addEventListener("click", () => {
 remoteBrowseSelectDirBtn.addEventListener("click", () => {
   if (isDownloadMode()) {
     // 保持列表中的显示顺序，下载顺序与用户看到的一致。
-    const picked = [...remoteBrowseList.querySelectorAll<HTMLElement>(".remote-browse-item.selected")]
-      .map((row) => row.dataset.path ?? "")
+    const picked = (state.remoteBrowseCurrent?.entries ?? [])
+      .map((entry) => entry.path)
       .filter((path) => remoteBrowsePicked.has(path));
     void applyRemoteDownloadPicks(picked);
     return;
@@ -309,7 +349,7 @@ testConnBtn.addEventListener("click", async () => {
     });
     setConnectionStatus(message, "ok");
   } catch (error) {
-    setConnectionStatus(clarifyTransferError(describeError(error)), "error");
+    setConnectionStatus(clarifyTransferError(describeError(error), commandFailureOf(error)), "error");
   } finally {
     if (!isBusy()) testConnBtn.disabled = false;
   }
@@ -334,6 +374,7 @@ changeFileBtn.addEventListener("click", () => void pickLocalPaths());
 
 
 forceOverwriteInput.addEventListener("change", () => {
+  updateSaveCommandButton();
   if (state.lastProbe) updateTransferStatePanel();
 });
 
@@ -369,6 +410,7 @@ document.querySelectorAll<HTMLInputElement>('input[name="parallelConnections"]')
 
 
 localPathInput.addEventListener("input", () => {
+  invalidateSelectionRequest();
   updateDropZoneState();
   updateResolvedPathHint();
   invalidateProbeOnEdit();
@@ -393,7 +435,8 @@ postCommandInput.addEventListener("input", () => {
   updateSaveCommandButton();
 });
 
-void listen<{ line: string }>("command-output", (event) => {
+void listen<TaskEventIdentity & { line: string }>("command-output", (event) => {
+  if (!commandEvents.accept(event.payload, "command")) return;
   if (state.commandRunning) appendConsoleLine(event.payload.line);
 });
 
@@ -404,6 +447,7 @@ pathMenuBtn.addEventListener("click", () => {
 
 
 remotePathInput.addEventListener("input", () => {
+  invalidateSelectionRequest();
   updateResolvedPathHint();
   invalidateProbeOnEdit();
 });
@@ -414,6 +458,8 @@ remotePathInput.addEventListener("blur", () => void runBackgroundProbe());
 
 transferBtn.addEventListener("click", async () => {
   if (isBusy()) return;
+  state.activityStartedAt = Date.now();
+  state.runWarnings.clear();
   state.startInFlight = true;
   syncBusyLock();
   // 从这一刻到进入进行中视图之间要确认主机指纹、做一次完整的预检连接，弱网下可达数秒：
@@ -433,7 +479,8 @@ transferBtn.addEventListener("click", async () => {
     setTransferring(false);
     // 后端拒绝启动时已经切到了进行中视图，退回编辑视图让用户看到错误并修改。
     if (state.currentView === "run") showTransferView("compose");
-    setStatus(describeError(error), "error");
+    const failure = commandFailureOf(error);
+    setStatus(failure ? clarifyTransferError(describeError(error), failure) : describeError(error), "error");
   } finally {
     state.startInFlight = false;
     // 所有出口（成功进入传输、确认框里取消、出错）都走这里：撤掉阶段提示、还原按钮文案，
@@ -446,7 +493,7 @@ transferBtn.addEventListener("click", async () => {
 
 
 
-resultBackBtn.addEventListener("click", () => {
+resultBackBtn.addEventListener("click", async () => {
   // 成功后「再传一个」：保留服务器和目标目录，只清掉上一个文件，方便连续传多个文件。
   if (resultCard.dataset.transferOk === "1") {
     if (isDownloadMode()) remotePathInput.value = remotePathInput.value.replace(/[^/]*$/, "");
@@ -457,7 +504,7 @@ resultBackBtn.addEventListener("click", () => {
   } else {
     // 在没传完的结果页上选择「返回修改」而不是「重试 / 继续传输」：用户不打算接着传这个批量了，
     // 下次启动不再提示。剩余文件仍留在选择里，再点开始会重新保存。
-    clearSavedBatch();
+    await clearSavedBatch();
   }
   statusText.textContent = "";
   showTransferView("compose");
@@ -480,7 +527,12 @@ copyLogBtn.addEventListener("click", async () => {
   const label = copyLogBtn.lastChild;
   let feedback = t("已复制");
   try {
-    await copyText(activityLog.toText());
+    await copyText(activityLog.toText([
+      hostInput.value, usernameInput.value, localPathInput.value, remotePathInput.value,
+      passwordInput.value, keyPassphraseInput.value, keyPathInput.value, postCommandInput.value,
+      ...state.savedProfiles.flatMap((p) => [p.host, p.username, p.name, p.key_path ?? ""]),
+      ...state.historyEntries.flatMap((e) => [e.host, e.username, e.local_path, e.remote_path]),
+    ]));
   } catch (error) {
     // 剪贴板写入可能被系统拒绝；日志页没有状态栏，就在按钮上如实说明没复制成功。
     console.warn("copy log failed", error);
@@ -559,7 +611,15 @@ cancelBtn.addEventListener("click", () => {
   if (state.commandRunning) {
     cancelBtn.disabled = true;
     cancelBtn.textContent = t("停止中…");
-    void invoke("cancel_remote_command").catch(() => {});
+    transitionTask({ type: "cancel", requested: true });
+    void invoke("cancel_remote_command").catch((error) => {
+      if (!state.commandRunning) return;
+      transitionTask({ type: "cancel", requested: false });
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = t("停止命令");
+      setStatus(describeError(error), "error");
+      console.warn("command_cancel_failed", { error });
+    });
     return;
   }
   if (state.cancelInFlight) return;
@@ -574,12 +634,12 @@ cancelBtn.addEventListener("click", () => {
   // 队列会在启动下一个文件前停下。
   if (!state.isTransferring) return;
 
-  state.cancelInFlight = true;
+  transitionTask({ type: "cancel", requested: true });
   setStatus(t("正在取消…"));
 
   const cmd = state.runDirection === "download" ? "cancel_download" : "cancel_upload";
   void invoke(cmd).catch((error) => {
-    state.cancelInFlight = false;
+    transitionTask({ type: "cancel", requested: false });
     // 取消没发出去：当前文件仍在传，批量也照常继续，把按钮还给用户重试。
     state.queueCancelRequested = false;
     if (state.isTransferring) {
@@ -596,26 +656,35 @@ clearCheckpointBtn.addEventListener("click", () => {
 });
 
 
+// 连点关闭只共享一次确认；后端空闲不代表前端队列/预检已经结束。
+let closeRequested = false;
 void listen("transfer-close-requested", async () => {
-  const ok = await showConfirm(
-    t("传输进行中"),
-    t("关闭窗口将取消当前传输。已传输的部分会保留为断点，下次打开可以接着传。"),
-    // 取消按钮不复用「继续传输」：那个词在结果页指「接着传」（英文 Resume），这里的意思是「别关窗口」。
-    { ok: t("关闭并取消传输"), cancel: t("不关闭"), tone: "danger" },
-  );
-  if (!ok) return;
-
+  if (closeRequested) return;
+  closeRequested = true;
   try {
+    if (isBusy()) {
+      const body = state.commandRunning
+        ? t("关闭将断开命令连接，但远端命令可能仍在运行。请核对服务器上的结果，不要直接重复执行。")
+        : t("关闭将停止当前任务。已保存的断点可在下次继续；批量恢复以界面显示的恢复状态为准。");
+      if (!(await showConfirm(t("任务进行中"), body, {
+        ok: t("停止并关闭"), cancel: t("不关闭"), tone: "danger",
+      }))) return;
+    }
+    if (!(await resolveServerDraft())) return;
+    state.appClosing = true;
+    state.queueCancelRequested = true;
+    syncBusyLock();
     await invoke("prepare_app_close");
     await getCurrentWindow().close();
   } catch (error) {
-    // 事件回调里的拒绝没有人接：不处理的话用户点了「确定」却什么都没发生，也不知道为什么。
-    // 传输中页脚状态行是隐藏的，用 showTransferStatus 让它重新可见。
+    state.appClosing = false;
+    syncBusyLock();
     console.warn("close after confirm failed", error);
     showTransferStatus(describeError(error), "error");
+  } finally {
+    closeRequested = false;
   }
 });
-
 
 /**
  * 启动顺序有依赖：恢复断点时要按 host/user 匹配已保存的服务器，所以先加载服务器列表；
@@ -638,7 +707,13 @@ async function startupSequence() {
 async function offerResumeOnLaunch() {
   if (isBusy()) return;
   // 批量优先：它包含了那个传到一半的文件，问过批量就不必再为单个文件问一遍。
-  if (await offerSavedBatchOnLaunch()) return;
+  try {
+    if (await offerSavedBatchOnLaunch()) return;
+  } catch (error) {
+    console.error("batch_restore_failed", { error });
+    setStatus(t("批量恢复记录无法读取，原记录已保留") + ": " + describeError(error), "error");
+    return;
+  }
   const pending: [TransferDirection, UploadCheckpoint | DownloadCheckpoint][] = [];
   if (state.activeUploadCheckpoint) pending.push(["upload", state.activeUploadCheckpoint]);
   if (state.activeDownloadCheckpoint) pending.push(["download", state.activeDownloadCheckpoint]);
@@ -668,11 +743,14 @@ async function offerResumeOnLaunch() {
 
 async function syncTransferStateOnStartup() {
   try {
-    const running = await invoke<{ upload_running: boolean; download_running: boolean }>(
+    const running = await invoke<{ upload_running: boolean; download_running: boolean; upload_task_id: string | null; download_task_id: string | null }>(
       "get_transfer_running",
     );
     if (running.upload_running || running.download_running) {
       state.transferDirection = running.download_running ? "download" : "upload";
+      const taskId = running.download_running ? running.download_task_id : running.upload_task_id;
+      if (!taskId) throw new Error("Running transfer has no task identity");
+      taskEvents.activate(taskId, state.transferDirection);
       const radio = document.querySelector<HTMLInputElement>(
         `input[name="transferDirection"][value="${state.transferDirection}"]`,
       );
@@ -688,13 +766,15 @@ async function syncTransferStateOnStartup() {
     }
   } catch {
     // 忽略启动同步失败
+  } finally {
+    transferEventRouter.finishRestore();
   }
 }
 
 
 void listen<UploadProgressEvent>("upload-progress", (event) => {
   const payload = event.payload;
-  handleProgressUpdate(
+  transferEventRouter.dispatch(payload, "upload", () => handleProgressUpdate(
     payload.uploaded_bytes,
     payload.total_bytes,
     payload.status,
@@ -703,13 +783,14 @@ void listen<UploadProgressEvent>("upload-progress", (event) => {
     "upload",
     payload.verify_summary,
     payload.done_ranges,
-  );
+    payload.failure,
+  ));
 });
 
 
 void listen<DownloadProgressEvent>("download-progress", (event) => {
   const payload = event.payload;
-  handleProgressUpdate(
+  transferEventRouter.dispatch(payload, "download", () => handleProgressUpdate(
     payload.downloaded_bytes,
     payload.total_bytes,
     payload.status,
@@ -718,13 +799,18 @@ void listen<DownloadProgressEvent>("download-progress", (event) => {
     "download",
     payload.verify_summary,
     payload.done_ranges,
-  );
+    payload.failure,
+  ));
 });
 
 
-void listen<UploadRetryEvent>("upload-retry", (event) => handleRetryEvent(event.payload));
+void listen<UploadRetryEvent>("upload-retry", (event) => {
+  transferEventRouter.dispatch(event.payload, "upload", () => handleRetryEvent(event.payload));
+});
 
-void listen<DownloadRetryEvent>("download-retry", (event) => handleRetryEvent(event.payload));
+void listen<DownloadRetryEvent>("download-retry", (event) => {
+  transferEventRouter.dispatch(event.payload, "download", () => handleRetryEvent(event.payload));
+});
 
 
 setupDragDrop();
@@ -767,3 +853,29 @@ updateAuthHintVisibility();
 
 updateRemoteBrowseModeUi();
 
+
+// 草稿仅留在内存，密码不写入浏览器存储。
+rememberServerDraft();
+for (const event of ["input", "change"]) {
+  document.querySelector("#serverEditor")!.addEventListener(event, updateDraftIndicator);
+}
+
+document.querySelector("#serverEditor")!.addEventListener("submit", (event) => event.preventDefault());
+
+setupSelectionReview(removeSelectedPath);
+document.querySelector("#serverSearch")!.addEventListener("input", renderServerList);
+
+
+// 紧凑窗口允许把列表收起，把空间留给完整表单；不改变选中服务器或编辑草稿。
+const serverListToggle = document.querySelector<HTMLButtonElement>("#toggleServerListBtn")!;
+serverListToggle.addEventListener("click", () => {
+  const collapsed = document.querySelector(".servers-layout")!.classList.toggle("list-collapsed");
+  serverListToggle.setAttribute("aria-expanded", String(!collapsed));
+});
+document.querySelector("#historySearch")!.addEventListener("input", renderHistory);
+document.querySelector("#historyFilter")!.addEventListener("change", renderHistory);
+document.querySelector<HTMLInputElement>("#logCurrentRun")!.addEventListener("change", (event) => {
+  activityLog.setSince((event.target as HTMLInputElement).checked ? state.activityStartedAt || Date.now() : 0);
+});
+
+document.querySelector("#retryCommandBtn")!.addEventListener("click", () => void retryPostCommand());

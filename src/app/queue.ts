@@ -1,3 +1,4 @@
+import { commandFailureOf } from "./ipcErrors";
 // 批量传输：把多个文件逐个交给单文件流程执行，并汇总结果。
 import { t } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
@@ -13,7 +14,7 @@ import { setSelectedDownloads, setSelectedUploads, updateResolvedPathHint } from
 import { clearDockProgress } from "./dock";
 import { loadHistory, refreshCheckpointFromDisk } from "./history";
 import { beginRunVisuals, hideProgressSpeed, hideVerifySummary, setBadge, setStatus, showProgressSpeed, updateQueueChip } from "./progress";
-import { LoadedBatch, SavedFileStatus, clearSavedBatch, loadSavedBatch, saveBatch, saveBatchStatuses } from "./savedBatch";
+import { LoadedBatch, SavedFileStatus, clearSavedBatch, loadSavedBatch, saveBatch, saveBatchStatuses, showBatchRecoveryStatus } from "./savedBatch";
 import { applyProfile, currentProfile, profileById } from "./servers";
 import { isBusy, state } from "./state";
 import { clearStartPhase, finishSuccessfulRun, isReliableMode, resetCancelButton, setTransferDirection, setTransferring, showResult, showStartPhase, showTransferView, startOneDownload, startOneUpload, syncBusyLock, updateModeHint, verificationModeText } from "./transfer";
@@ -45,6 +46,7 @@ export async function startQueueFlow() {
   const sources = download ? [...state.selectedDownloads] : [...state.selectedUploads];
   const relDirs = new Map(download ? state.downloadRelDirs : state.uploadRelDirs);
   const roots = [...(download ? state.downloadRoots : state.uploadRoots)];
+  const excluded = [...(download ? state.downloadExcluded : state.uploadExcluded)];
   const sizes = new Map(download ? state.downloadSizes : state.uploadSizes);
   const queue = {
     items: sources.map<QueueItem>((source) => {
@@ -69,13 +71,13 @@ export async function startQueueFlow() {
     return;
   }
   // 用户确认要传了才保存：应用中途退出（崩溃、关机、关窗口）后，下次启动能接着传剩下的文件。
-  const persisted = persistBatchStart(direction, baseDir, roots, template, sources.map((path) => ({
+  let persisted = await persistBatchStart(direction, baseDir, roots, excluded, template, sources.map((path) => ({
     path,
     rel_dir: relDirs.get(path) ?? "",
     size: sizes.get(path) ?? 0,
   })));
-  const persistProgress = () => {
-    if (persisted) saveBatchStatuses(queue.items.map(savedStatusOf));
+  const persistProgress = async () => {
+    if (persisted) persisted = await saveBatchStatuses(queue.items.map(savedStatusOf));
   };
   // 设置后，逐个文件的预检不再弹确认框（见 confirmUploadAction / confirmDownloadAction）。
   state.activeQueue = queue;
@@ -106,7 +108,7 @@ export async function startQueueFlow() {
       if (i > 0) {
         queue.doneBytes += sizes.get(queue.items[i - 1].source) ?? 0;
         // 同样放在循环开头：上一个文件无论以哪种方式结束，结果都会在下一个开始前落盘。
-        persistProgress();
+        await persistProgress();
       }
       queue.index = i;
       // 预检期间沿用上一个文件的画面，但要说明现在在做什么、轮到第几个。
@@ -131,7 +133,7 @@ export async function startQueueFlow() {
         state.resolveQueueStep = null;
         setTransferring(false);
         item.status = "failed";
-        item.message = clarifyTransferError(describeError(error));
+        item.message = clarifyTransferError(describeError(error), commandFailureOf(error));
         continue;
       }
       if (started === "declined") {
@@ -158,7 +160,7 @@ export async function startQueueFlow() {
         item.status = "done";
       } else if (result.status === "failed") {
         item.status = "failed";
-        item.message = clarifyTransferError(result.message);
+        item.message = clarifyTransferError(result.message, result.failure);
       } else {
         item.status = "cancelled";
         item.message = t("已取消，断点已保留");
@@ -171,7 +173,7 @@ export async function startQueueFlow() {
     state.activeQueue = null;
     state.queueCancelRequested = false;
     // 最后一个文件的结果，以及取消时「哪些还没传」，都要在这里补记。
-    persistProgress();
+    await persistProgress();
     // 文件间隙里点的取消不经过 setTransferring，按钮的「取消中…」要在这里复位。
     resetCancelButton();
     // 最后一个文件若是「已相同、跳过」，预检提示还留在进行中视图里；之后执行传完后命令时不该再显示它。
@@ -180,7 +182,7 @@ export async function startQueueFlow() {
     queueChip.classList.add("hidden");
     baseInput.value = baseDir;
   }
-  await finishQueue(queue.items, template, queueStartedAt, direction, { relDirs, sizes, roots, baseDir });
+  await finishQueue(queue.items, template, queueStartedAt, direction, { relDirs, sizes, roots, excluded, baseDir });
 }
 
 
@@ -202,22 +204,27 @@ function unfinishedFiles(batch: LoadedBatch): LocalEntry[] {
  * 只有选了已保存的服务器才保存：恢复时要靠它从钥匙串取凭据，而密码和口令绝不写进 localStorage，
  * 未保存的服务器下次启动时没有凭据可用。
  */
-function persistBatchStart(
+async function persistBatchStart(
   direction: TransferDirection,
   baseDir: string,
   roots: string[],
+  excluded: string[],
   postCommand: string,
   files: LocalEntry[],
-): boolean {
+): Promise<boolean> {
   const profile = currentProfile();
   if (!profile) {
-    clearSavedBatch();
+    await clearSavedBatch();
+    showBatchRecoveryStatus(false);
     return false;
   }
   const { host, port, username } = connectionPayload();
   // 「重试失败的文件」「继续传输」以及启动时的恢复，传的都是上一轮剩下的文件：
   // 把之前已完成的个数带上，提示里的「共多少个」才是用户当初选的总数。
-  const prior = loadSavedBatch();
+  const prior = await loadSavedBatch().catch((error) => {
+    console.warn("batch_previous_read_failed", { error });
+    return null;
+  });
   let completedBefore = 0;
   if (prior && prior.direction === direction && prior.server.profileId === profile.id && prior.baseDir === baseDir) {
     const remaining = new Set(unfinishedFiles(prior).map((file) => file.path));
@@ -231,6 +238,7 @@ function persistBatchStart(
       server: { profileId: profile.id, host, port, username },
       baseDir,
       roots,
+      excluded,
       postCommand,
       reliable: isReliableMode(),
       files,
@@ -291,10 +299,10 @@ async function restoreSavedBatch(batch: LoadedBatch, profile: ConnectionProfile)
   if (download) {
     // 先填保存目录：setSelectedDownloads 会据此判断是否需要补上结尾的 /。
     localPathInput.value = batch.baseDir;
-    setSelectedDownloads(paths, remaining);
+    setSelectedDownloads(paths, remaining, batch.excluded ?? []);
     state.downloadRoots = batch.roots;
   } else {
-    setSelectedUploads(paths, remaining);
+    setSelectedUploads(paths, remaining, batch.excluded ?? []);
     remotePathInput.value = batch.baseDir;
     state.uploadRoots = batch.roots;
   }
@@ -310,18 +318,18 @@ async function restoreSavedBatch(batch: LoadedBatch, profile: ConnectionProfile)
  */
 export async function offerSavedBatchOnLaunch(): Promise<boolean> {
   if (isBusy()) return false;
-  const batch = loadSavedBatch();
+  const batch = await loadSavedBatch();
   if (!batch) return false;
   const remaining = unfinishedFiles(batch).length;
   if (remaining === 0) {
-    clearSavedBatch();
+    await clearSavedBatch();
     return false;
   }
   const profile = profileById(batch.server.profileId);
   const blocker = await savedBatchBlocker(batch, profile);
   if (blocker || !profile) {
     console.warn("saved batch cannot be continued", { direction: batch.direction, remaining, reason: blocker });
-    clearSavedBatch();
+    await clearSavedBatch();
     if (blocker) setStatus(blocker, "retry");
     return false;
   }
@@ -342,7 +350,7 @@ export async function offerSavedBatchOnLaunch(): Promise<boolean> {
   if (choice === "dismissed") return true;
   if (choice === "cancel") {
     console.info("saved batch discarded by user", { direction: batch.direction, remaining });
-    clearSavedBatch();
+    await clearSavedBatch();
     return true;
   }
   await restoreSavedBatch(batch, profile);
@@ -385,7 +393,7 @@ async function confirmBatch(items: QueueItem[], download: boolean): Promise<bool
       : t("将上传 {total} 个文件：新建 {fresh} 个，替换远端已有的 {existing} 个（新文件校验通过后才替换，此前旧文件保持不变）。", { total, fresh, existing });
   }
   body += "\n\n" + (force
-    ? t("已勾选「强制从头覆盖」：所有文件都会从头重新传输，不续传。")
+    ? t("已勾选「忽略断点，重新传输」：所有文件都会从头重新传输，不续传。")
     : t("与目标端完全相同的文件会自动跳过。"));
   return showConfirm(download ? t("批量下载") : t("批量上传"), body, { ok: t("开始") });
 }
@@ -430,7 +438,7 @@ function batchLabel(items: QueueItem[], relDirs: Map<string, string>): string {
 async function recordBatchHistory(
   items: QueueItem[],
   direction: TransferDirection,
-  selection: { relDirs: Map<string, string>; sizes: Map<string, number>; roots: string[]; baseDir: string },
+  selection: { relDirs: Map<string, string>; sizes: Map<string, number>; roots: string[]; excluded: string[]; baseDir: string },
   stats: RunStats,
   cancelled: boolean,
 ) {
@@ -461,6 +469,7 @@ async function recordBatchHistory(
           done_count: done.length,
           failed_count: failed.length,
           roots: selection.roots,
+          excluded: selection.excluded,
         },
       },
     });
@@ -476,7 +485,7 @@ export async function finishQueue(
   template: string,
   startedAt: number,
   direction: TransferDirection,
-  selection: { relDirs: Map<string, string>; sizes: Map<string, number>; roots: string[]; baseDir: string },
+  selection: { relDirs: Map<string, string>; sizes: Map<string, number>; roots: string[]; excluded: string[]; baseDir: string },
 ) {
   const download = direction === "download";
   const done = items.filter((i) => i.status === "done");
@@ -508,13 +517,18 @@ export async function finishQueue(
   }
   // 「当初选择的路径」保持原样，即使选择里只剩没成功的文件：重试产生的历史记录要靠它复用，
   // 换成剩余文件的列表会丢掉相对目录，之后复用时 dist/js/a.js 就被摊平到目标根目录了。
-  if (download) state.downloadRoots = selection.roots;
-  else state.uploadRoots = selection.roots;
+  if (download) {
+    state.downloadRoots = selection.roots;
+    state.downloadExcluded = new Set(selection.excluded);
+  } else {
+    state.uploadRoots = selection.roots;
+    state.uploadExcluded = new Set(selection.excluded);
+  }
 
   if (done.length === total) {
     // 全部送达：没有剩余工作，下次启动不该再提示继续。没全部成功时留着——
     // 用户在结果页上直接退出应用的话，下次启动还能接着传。
-    clearSavedBatch();
+    await clearSavedBatch();
     state.runPostCommandTemplate = template;
     await finishSuccessfulRun(
       download

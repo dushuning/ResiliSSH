@@ -96,8 +96,8 @@ export function analyzeProbeState(
       title: download ? t("本地已是最新") : t("远端已是最新"),
       detail: probe.message,
       hint: download
-        ? t("开始后将直接完成，不会重新下载；如需重下请勾选「强制从头覆盖」")
-        : t("开始后将直接完成，不会重新上传；如需重传请勾选「强制从头覆盖」"),
+        ? t("开始后将直接完成，不会重新下载；如需重下请勾选「忽略断点，重新传输」")
+        : t("开始后将直接完成，不会重新上传；如需重传请勾选「忽略断点，重新传输」"),
       showClear: false,
     };
   }

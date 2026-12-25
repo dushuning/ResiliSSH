@@ -59,6 +59,7 @@ export function appTemplate(appName: string): string {
           </div>
         </header>
 
+        <div id="batchRecoveryStatus" class="batch-recovery-status hidden" role="status"></div>
         <div class="page-body">
           <!-- 编辑视图：填写本次传输 -->
           <div class="view" id="composeView">
@@ -117,6 +118,17 @@ export function appTemplate(appName: string): string {
               <p id="resolvedPathHint" class="resolved-path hidden"></p>
             </div>
 
+            <details id="selectionReview" class="selection-review hidden">
+              <summary id="selectionReviewTitle"></summary>
+              <p class="hint">${t("清单展示所选文件及目录结构；实际目标、覆盖与跳过将在开始时检查。")} ${t("移除仅影响待传清单，不会删除文件。")}</p>
+              <p id="selectionConflict" class="recovery-warning hidden" role="status"></p>
+              <input id="selectionSearch" type="search" aria-label="${t("搜索待传文件")}" placeholder="${t("搜索文件名或路径")}" />
+              <ul id="selectionRows" class="selection-rows"></ul>
+              <div class="selection-review-footer"><span id="selectionReviewCount" role="status"></span><button id="selectionShowMore" class="btn btn-secondary btn-small" type="button">${t("显示更多")}</button></div>
+            </details>
+
+            <details class="transfer-options">
+              <summary>${t("传输选项")}<span id="transferOptionsSummary"></span></summary>
             <div class="options-row">
               <div class="segmented segmented-small" role="radiogroup" aria-label="${t("传输模式")}">
                 <label><input type="radio" name="transferMode" value="reliable" checked /><span>${t("弱网可靠")}</span></label>
@@ -125,7 +137,7 @@ export function appTemplate(appName: string): string {
               <span class="options-hint" id="modeHint"></span>
               <label class="checkbox">
                 <input type="checkbox" id="forceOverwrite" />
-                <span id="forceOverwriteLabel">${t("强制从头覆盖")}</span>
+                <span id="forceOverwriteLabel">${t("忽略断点，重新传输")}</span>
               </label>
             </div>
 
@@ -146,6 +158,8 @@ export function appTemplate(appName: string): string {
               </div>
             </div>
 
+            </details>
+
             <!-- 预检结论 / 断点状态放在表单之后：它时有时无，放在中间会让下面的字段上下跳。 -->
             <div id="transferStatePanel" class="state-panel hidden">
               <div class="state-panel-main">
@@ -163,8 +177,11 @@ export function appTemplate(appName: string): string {
               <div class="run-head" id="progressToolbar">
                 <span class="queue-chip hidden" id="queueChip"></span>
                 <div class="run-summary" id="runSummary"></div>
-                <span id="progressBadge" class="badge">${t("等待开始")}</span>
+                <span id="progressBadge" class="badge" role="status" aria-live="polite">${t("等待开始")}</span>
               </div>
+              <ol class="task-stages" id="taskStages" aria-label="${t("任务阶段")}"></ol>
+              <p class="task-stage-note" id="taskStageNote" role="status"></p>
+              <details class="block-details"><summary>${t("查看分块详情")}</summary>
               <div class="map-frame">
                 <canvas class="block-map" id="blockMap" aria-label="${t("分块传输进度")}"></canvas>
               </div>
@@ -176,6 +193,7 @@ export function appTemplate(appName: string): string {
                 <span class="is-reserved" id="legendRetry"><i class="swatch swatch-retry"></i>${t("断线重连处")}</span>
                 <span class="map-caption" id="mapCaption"></span>
               </div>
+              </details>
               <div class="command-console hidden" id="commandConsole">
                 <div class="command-console-head">
                   ${icons.terminal}<span class="command-console-cmd" id="commandConsoleCmd"></span>
@@ -183,7 +201,7 @@ export function appTemplate(appName: string): string {
                 <pre class="command-console-output" id="commandOutput"></pre>
               </div>
               <div class="run-stats" id="progressStats">
-                <div class="run-percent" id="progressPercent">0%</div>
+                <div class="run-percent" id="progressPercent" role="progressbar" aria-label="${t("当前文件传输进度")}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">0%</div>
                 <div class="run-stats-side">
                   <div class="progress-detail" id="progressDetail"></div>
                   <div class="progress-speed-line" id="progressSpeed"></div>
@@ -208,6 +226,7 @@ export function appTemplate(appName: string): string {
               <div class="result-command hidden" id="resultCommand">
                 <div class="result-command-line" id="resultCommandLine"></div>
                 <pre class="result-command-output" id="resultCommandOutput"></pre>
+                <button class="btn btn-secondary hidden" id="retryCommandBtn" type="button">${t("仅重试命令")}</button>
               </div>
             </div>
           </div>
@@ -228,10 +247,12 @@ export function appTemplate(appName: string): string {
       <section class="page hidden" id="page-servers" data-page="servers">
         <header class="page-header" data-tauri-drag-region>
           <h1>${t("服务器")}</h1>
+          <button class="btn btn-plain btn-small" id="toggleServerListBtn" type="button" aria-expanded="true" aria-controls="serverListPane">${t("服务器列表")}</button>
           <button class="btn btn-secondary btn-small" id="newServerBtn" type="button">${icons.plus}${t("新建")}</button>
         </header>
         <div class="page-body servers-layout">
-          <div class="server-list-pane">
+          <div class="server-list-pane" id="serverListPane">
+            <input id="serverSearch" type="search" aria-label="${t("搜索服务器")}" placeholder="${t("搜索名称、主机或用户")}" />
             <div class="server-list" id="serverList" role="listbox" aria-label="${t("已保存的服务器")}"></div>
             <div class="import-box">
               <label for="hostSelect">${t("从 ~/.ssh/config 导入")}</label>
@@ -241,7 +262,8 @@ export function appTemplate(appName: string): string {
             </div>
           </div>
 
-          <form class="server-editor" id="serverEditor" autocomplete="off" onsubmit="return false">
+          <form class="server-editor" id="serverEditor" autocomplete="off">
+            <p id="serverDraftStatus" class="draft-status hidden" role="status"></p>
             <div class="form-grid">
               <label for="profileName">${t("名称")}</label>
               <input id="profileName" placeholder="${t("例如 甘肃服务器")}" />
@@ -315,6 +337,12 @@ export function appTemplate(appName: string): string {
           </section>
           <section class="history-section history-section-grow">
             <h2>${t("最近传输")}</h2>
+            <div class="history-filters">
+              <input id="historySearch" type="search" aria-label="${t("搜索历史")}" placeholder="${t("搜索服务器或文件路径")}" />
+              <select id="historyFilter" aria-label="${t("传输状态")}">
+                <option value="">${t("全部")}</option><option value="completed">${t("完成")}</option><option value="failed">${t("失败")}</option><option value="partial">${t("部分成功")}</option><option value="cancelled">${t("已取消")}</option>
+              </select>
+            </div>
             <div class="history-list" id="historyList"></div>
           </section>
         </div>
@@ -335,6 +363,8 @@ export function appTemplate(appName: string): string {
           </div>
         </header>
         <div class="page-body logs-layout">
+          <label class="checkbox"><input id="logCurrentRun" type="checkbox" />${t("仅本次传输期间")}</label>
+          <p class="hint">${t("复制日志会隐藏已知身份、路径和命令输出；分享前请检查剩余内容。")}</p>
           <div class="log-list" id="logList" role="log" aria-live="polite" aria-label="${t("活动日志")}"></div>
           <button class="log-jump hidden" id="logJumpBtn" type="button">${t("↓ 有新日志")}</button>
         </div>
@@ -422,6 +452,8 @@ export function appTemplate(appName: string): string {
         <button class="btn btn-secondary btn-icon" id="remoteBrowseUpBtn" type="button" title="${t("上级目录")}" aria-label="${t("上级目录")}">${icons.arrowUp}</button>
         <input id="remoteBrowsePath" type="text" spellcheck="false" />
         <button class="btn btn-secondary" id="remoteBrowseGoBtn" type="button">${t("前往")}</button>
+        <button class="btn btn-secondary btn-icon" id="remoteBrowseRefreshBtn" type="button" title="${t("刷新目录")}" aria-label="${t("刷新目录")}">${icons.refresh}</button>
+        <button class="btn btn-secondary btn-icon" id="remoteBrowseCopyPathBtn" type="button" title="${t("复制路径")}" aria-label="${t("复制路径")}">${icons.copy}</button>
       </div>
       <div class="remote-browse-status" id="remoteBrowseStatus"></div>
       <div class="remote-browse-hint-row">
@@ -431,6 +463,7 @@ export function appTemplate(appName: string): string {
           <span>${t("显示隐藏文件")}</span>
         </label>
       </div>
+      <nav id="remoteBrowseBreadcrumbs" class="remote-breadcrumbs" aria-label="${t("目录导航")}"></nav>
       <div class="remote-browse-list" id="remoteBrowseList"></div>
       <div class="input-row remote-browse-new-dir hidden" id="remoteBrowseNewDirRow">
         <input id="remoteBrowseNewDirName" type="text" placeholder="${t("新目录名称")}" spellcheck="false" />

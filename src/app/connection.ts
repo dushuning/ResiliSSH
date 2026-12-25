@@ -1,3 +1,5 @@
+import { requestTemporaryPassword } from "../ui/temporarySecret";
+import { state } from "./state";
 // 当前连接参数的读取与校验：表单 → 后端连接参数、钥匙串密码的会话缓存、连接状态展示。
 import { t } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
@@ -66,8 +68,9 @@ export function updateConnectionSummary() {
     summaryText = readiness.summary;
   }
   connectionSummary.textContent = summaryText;
-  connectionSummary.title = summaryText;
-  connectionSummary.classList.toggle("ok", readiness.ready);
+  connectionSummary.title = readiness.ready ? t("连接配置已填写，实际连接状态以测试或传输结果为准") : summaryText;
+  // 配置齐全不等于在线；连接测试结果在服务器页单独展示。
+  connectionSummary.classList.remove("ok");
   connectionSummary.classList.toggle("warn", !readiness.ready);
   updateAuthHintVisibility();
   highlightSelectedServer();
@@ -214,6 +217,7 @@ const MAX_JUMP_HOPS = 3;
 
 
 export function connectionPayload(): ConnectionPayload {
+  if (state.taskConnection) return state.taskConnection;
   return {
     host: hostInput.value.trim(),
     port: Number(portInput.value) || DEFAULT_SSH_PORT,
@@ -261,11 +265,9 @@ async function ensureJumpCredentialsLoaded() {
     }
     const secrets = jumpSecrets.get(hop.id) ?? sessionSecrets.get(hop.id);
     if (needsPassword && !secrets?.password) {
-      throw new Error(
-        hop.remember_secrets
-          ? t("跳板机「{name}」没有保存密码，请到「服务器」页填写并保存", { name: hop.name })
-          : t("跳板机「{name}」设置为不保存密码，请先在「服务器」页选中它并输入密码", { name: hop.name }),
-      );
+      const password = await requestTemporaryPassword(`${hop.username}@${hop.host}:${hop.port}`);
+      if (!password) throw new Error(t("已取消连接"));
+      jumpSecrets.set(hop.id, { password, passphrase: secrets?.passphrase ?? "" });
     }
     hop = profileById(hop.jump_profile_id);
   }
@@ -288,11 +290,7 @@ export function setConnectionStatus(message: string, kind: "normal" | "error" | 
 
 
 export async function loadProfileSecrets(id: string): Promise<ProfileSecrets> {
-  try {
-    return await invoke<ProfileSecrets>("get_profile_secrets", { id });
-  } catch {
-    return { password: null, key_passphrase: null };
-  }
+  return invoke<ProfileSecrets>("get_profile_secrets", { id });
 }
 
 
@@ -317,8 +315,15 @@ export async function ensureCredentialsLoaded() {
 /** 所有会发起 SSH 连接的入口统一走这里：补凭据 → 校验表单 → 确认主机指纹。 */
 export async function prepareConnection() {
   await ensureCredentialsLoaded();
+  if (authTypeSelect.value === "password" && !passwordInput.value && hostInput.value.trim() && usernameInput.value.trim()) {
+    const password = await requestTemporaryPassword(`${usernameInput.value.trim()}@${hostInput.value.trim()}:${portInput.value}`);
+    if (!password || state.appClosing) throw new Error(t("已取消连接"));
+    passwordInput.value = password;
+    rememberForSession();
+  }
   validateConnectionBeforeTransfer();
   await ensureJumpCredentialsLoaded();
   await ensureHostTrusted();
+  if (state.startInFlight && !state.appClosing) state.taskConnection = connectionPayload();
 }
 

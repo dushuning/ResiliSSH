@@ -1,3 +1,4 @@
+import type { TransferFailure } from "./types";
 // 后端错误文案的本地化补充：把常见的原始错误改写成用户能看懂、知道下一步怎么做的提示。
 import { t } from "../i18n";
 import { authTypeSelect, passwordInput, remotePathInput } from "./dom";
@@ -26,7 +27,22 @@ export function matchesBackend(message: string, fragments: readonly string[]): b
 }
 
 
-export function clarifyTransferError(message: string): string {
+export function clarifyTransferError(message: string, failure?: TransferFailure): string {
+  // 新事件只按错误码解释，不能因路径或服务器文案包含关键字而改写错误类型。
+  if (failure) {
+    if (failure.code === "authentication_rejected") {
+      return t("SSH 认证失败，密码或私钥可能不正确。\n{message}", { message });
+    }
+    const hint = failure.code === "remote_permission_denied"
+      ? t("请检查远端目录的写入权限和服务器访问策略。")
+      : failure.code === "remote_not_found"
+        ? t("请检查远端文件或上级目录是否存在。")
+        : failure.code === "remote_storage_full"
+          ? t("请释放远端磁盘空间或调整配额后重试。")
+          : "";
+    return hint ? `${message}\n${hint}` : message;
+  }
+
   if (matchesBackend(message, BACKEND_TEXT.remotePath)) {
     return message;
   }
