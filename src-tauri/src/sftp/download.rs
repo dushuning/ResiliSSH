@@ -11,8 +11,8 @@ use super::remote_hash::{remote_block_hashes, remote_file_sha256, BlockHasher};
 use super::transfer_common::{
     align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
     ensure_not_cancelled, increment_retry_count, sha256_bytes, sha256_local_file,
-    sha256_remote_file, should_skip_full_file_hash, sleep_backoff, staging_path,
-    TransferCheckpoint, TransferError, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
+    sha256_remote_file, should_skip_full_file_hash, sleep_backoff, staging_path, ProgressCallback,
+    RetryCallback, TransferCheckpoint, TransferError, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
 };
 use crate::checkpoint::CheckpointStatus;
 use crate::download_checkpoint::{save_download_checkpoint, DownloadCheckpoint};
@@ -28,8 +28,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub struct DownloadCallbacks {
-    pub on_progress: Box<dyn Fn(u64, u64, &str, u32) + Send + Sync>,
-    pub on_retry: Box<dyn Fn(u32, u64, &str) + Send + Sync>,
+    pub on_progress: ProgressCallback,
+    pub on_retry: RetryCallback,
     /// 块读回校验等长时间无字节进度时刷新 stall 心跳，避免误判断连
     pub on_activity: Box<dyn Fn() + Send + Sync>,
 }

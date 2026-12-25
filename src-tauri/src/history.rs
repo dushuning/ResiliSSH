@@ -62,7 +62,7 @@ fn save_store(store: &HistoryStore) -> Result<(), String> {
 pub fn list_history() -> Result<Vec<UploadHistoryEntry>, String> {
     let store = load_store()?;
     let mut entries = store.entries;
-    entries.sort_by(|a, b| b.finished_at.cmp(&a.finished_at));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.finished_at));
     Ok(entries)
 }
 
@@ -74,6 +74,10 @@ pub fn append_history(entry: UploadHistoryEntry) -> Result<(), String> {
     save_store(&store)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "上传与下载的收尾逻辑合并为一条通用工作线程时改为传结构体；届时此标注会因不再触发而报错，提醒删除"
+)]
 pub fn record_upload_result(
     local_path: &str,
     remote_path: &str,
@@ -111,6 +115,10 @@ pub fn record_upload_result(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "上传与下载的收尾逻辑合并为一条通用工作线程时改为传结构体；届时此标注会因不再触发而报错，提醒删除"
+)]
 pub fn record_download_result(
     local_path: &str,
     remote_path: &str,

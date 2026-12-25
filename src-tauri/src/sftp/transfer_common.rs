@@ -163,6 +163,12 @@ pub fn effective_verified_bytes<C: TransferCheckpoint>(cp: &C) -> u64 {
     align_down(cp.transferred_bytes())
 }
 
+/// 进度回调：已传字节数、总字节数、阶段名、累计重试次数。上传和下载共用同一个签名，
+/// 这样两个方向的调用方（图形界面、命令行）可以用同一套代码接进度。
+pub type ProgressCallback = Box<dyn Fn(u64, u64, &str, u32) + Send + Sync>;
+/// 重试回调：第几次重试、多少毫秒后重连、失败原因。
+pub type RetryCallback = Box<dyn Fn(u32, u64, &str) + Send + Sync>;
+
 /// 弱网可靠模式下每块都已读回比对过，全部块校验通过时整文件哈希只是重复劳动，可以跳过。
 /// 前提是「每一块」都读回过：先用快速模式传了一部分、再切到可靠模式续传时，前面那部分
 /// 从未校验，必须照常做整文件哈希——所以看的是断点里的记录，而不只是当前的模式。

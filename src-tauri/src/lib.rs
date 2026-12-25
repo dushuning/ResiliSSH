@@ -958,6 +958,10 @@ fn list_upload_history() -> Result<Vec<history::UploadHistoryEntry>, String> {
 
 /// 上传预检中优先于续传/覆盖判断的两种结论：远端已是同一个文件（无需上传），
 /// 或远端空间不足（传到一半才失败不如现在就告诉用户）。都不成立时返回 None 走原流程。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "两个方向的预检合并时改为传结构体；届时此标注会因不再触发而报错，提醒删除"
+)]
 fn upload_preflight(
     session: &ssh2::Session,
     sftp: &ssh2::Sftp,

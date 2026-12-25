@@ -15,8 +15,8 @@ use super::remote_hash::{remote_block_hashes, remote_copy, remote_file_sha256, B
 use super::transfer_common::{
     align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
     ensure_not_cancelled, hex_encode, increment_retry_count, sha256_bytes, sha256_local_file,
-    sha256_remote_file, should_skip_full_file_hash, sleep_backoff, TransferCheckpoint,
-    TransferError, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
+    sha256_remote_file, should_skip_full_file_hash, sleep_backoff, ProgressCallback, RetryCallback,
+    TransferCheckpoint, TransferError, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
 };
 pub use super::transfer_common::{is_staging_file, staging_path};
 use crate::checkpoint::{save_checkpoint, CheckpointStatus, UploadCheckpoint};
@@ -66,8 +66,8 @@ fn round_secs_for(rtt: Duration) -> f64 {
 }
 
 pub struct UploadCallbacks {
-    pub on_progress: Box<dyn Fn(u64, u64, &str, u32) + Send + Sync>,
-    pub on_retry: Box<dyn Fn(u32, u64, &str) + Send + Sync>,
+    pub on_progress: ProgressCallback,
+    pub on_retry: RetryCallback,
     /// 块读回校验等长时间无字节进度时刷新 stall 心跳，避免误判断连
     pub on_activity: Box<dyn Fn() + Send + Sync>,
 }

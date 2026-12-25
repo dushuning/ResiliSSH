@@ -123,7 +123,7 @@ fn non_empty(value: Option<String>) -> Option<String> {
 pub fn list_profiles() -> Result<Vec<ConnectionProfile>, String> {
     let store = load_store()?;
     let mut profiles = store.profiles;
-    profiles.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    profiles.sort_by_key(|profile| std::cmp::Reverse(profile.created_at));
     Ok(profiles)
 }
 

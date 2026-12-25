@@ -45,10 +45,21 @@ jobs:
         run: npm run build
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+
+      # 格式与静态检查放在测试之前：失败得快，也避免未格式化的代码再次积累成几百处差异。
+      - name: Check Rust formatting
+        working-directory: src-tauri
+        run: cargo fmt --check
+
+      - name: Lint Rust (clippy)
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Unit tests
         working-directory: src-tauri
