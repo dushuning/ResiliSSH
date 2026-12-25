@@ -8,15 +8,15 @@ Fixes are released for the latest version only. Please check that the problem st
 
 ## Reporting a vulnerability
 
-**Please do not open a public issue.**
+Open an issue on the repository. This project has no private reporting channel.
 
-Use GitHub's private reporting: on the repository page go to **Security → Report a vulnerability**. The report is visible only to the maintainers.
+If publishing the details would put users at risk before a fix is out, describe the problem in general terms in the issue (what is affected, how serious) and leave out the steps to exploit it; say that you have more details, and a way to pass them on privately will be arranged there.
 
 Helpful to include:
 
 - the app version and macOS version;
 - what an attacker needs (a malicious server, a file with a crafted name, local access, a network position…);
-- steps to reproduce, or a proof of concept;
+- steps to reproduce, or a proof of concept (see above about what to hold back);
 - what the impact is.
 
 This is a volunteer project. You can expect an acknowledgement within a week, and an honest answer about whether and when it will be fixed. You will be credited in the release notes unless you prefer otherwise.

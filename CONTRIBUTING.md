@@ -5,7 +5,7 @@ Thanks for helping. Bug reports, fixes, translations and documentation are all w
 ## Before you start
 
 - **Larger changes: open an issue first.** ResiliSSH has a deliberately narrow scope — getting files to a server reliably and proving they arrived intact. [ROADMAP.md](./ROADMAP.md) lists what is planned and what is explicitly out of scope (file manager, terminal, deployment orchestration, two-way sync). An issue saves you from writing something that cannot be merged.
-- **Security problems: do not open a public issue.** See [SECURITY.md](./SECURITY.md).
+- **Security problems:** see [SECURITY.md](./SECURITY.md) for what to include and what to hold back.
 - **Bug reports** are most useful with: the app version, macOS version, what the server is (OpenSSH version, SFTP-only or not, jump host or not), and the log from the app's Log page ("Copy log"). Copying hides known identities, paths and command output; please still look it over before posting.
 
 ## Setup

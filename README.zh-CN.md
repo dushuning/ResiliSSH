@@ -197,7 +197,7 @@ cd src-tauri && cargo test --workspace
 
 **多语言**采用 gettext 风格，以中文原文作为 key：`t("开始上传")` → `src/i18n/en.ts`。新增语言只需在 `en.ts` 旁边加一份字典；后端文案在 `src-tauri/core/src/i18n.rs` 中用 `tr!(中文, English)`。
 
-欢迎贡献——开发与提交说明见 [CONTRIBUTING.md](./CONTRIBUTING.md)（英文），较大的改动请先开 issue 讨论。安全问题请按 [SECURITY.md](./SECURITY.md) 私下报告。发展方向见 [ROADMAP.md](./ROADMAP.md)，版本历史见 [CHANGELOG.md](./CHANGELOG.md)。
+欢迎贡献——开发与提交说明见 [CONTRIBUTING.md](./CONTRIBUTING.md)（英文），较大的改动请先开 issue 讨论。安全问题的报告方式见 [SECURITY.md](./SECURITY.md)。发展方向见 [ROADMAP.md](./ROADMAP.md)，版本历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## 许可证
 
