@@ -330,6 +330,9 @@ pub fn format_remote_sftp_error(message: &str, remote_path: &str) -> String {
 }
 
 /// 递归创建远端父目录（类似 mkdir -p），仅创建路径中缺失的目录。
+/// 新建远端目录的权限：所有者可写，其他人可读可进入，与 `mkdir` 在常见 umask 下的结果一致。
+const REMOTE_DIR_MODE: i32 = 0o755;
+
 fn ensure_remote_parent_directories(sftp: &Sftp, remote_file: &str) -> Result<(), UploadError> {
     let path = Path::new(remote_file.trim());
     let Some(parent) = path.parent() else {
@@ -337,6 +340,11 @@ fn ensure_remote_parent_directories(sftp: &Sftp, remote_file: &str) -> Result<()
     };
     let parent_str = parent.to_str().unwrap_or("/");
     if parent_str.is_empty() || parent_str == "/" {
+        return Ok(());
+    }
+
+    // 绝大多数上传的父目录早已存在：先问最深的一级，一个往返就能确认，不必从根开始逐级 stat。
+    if sftp.stat(parent).is_ok() {
         return Ok(());
     }
 
@@ -354,18 +362,29 @@ fn ensure_remote_parent_directories(sftp: &Sftp, remote_file: &str) -> Result<()
             part.to_string()
         };
         let dir = Path::new(&current);
-        if sftp.stat(dir).is_ok() {
-            continue;
+        match sftp.stat(dir) {
+            Ok(_) => continue,
+            Err(e) if is_sftp_not_found(&e) => {}
+            // 「查不到」和「不存在」是两回事：网络抖动时的 stat 失败若当成不存在去 mkdir，
+            // 得到的错误会被归到路径问题上。原样带着协议状态码返回，由重试策略判断。
+            Err(e) => {
+                log::warn!("stat remote directory failed dir={current} error={e}");
+                return Err(UploadError::SftpProtocol(e));
+            }
         }
-        sftp.mkdir(dir, 0o755).map_err(|e| {
-            UploadError::Sftp(format_remote_sftp_error(
-                &crate::tr!(
-                    format!("创建远端目录「{current}」失败: {e}"),
-                    format!("Failed to create remote directory \"{current}\": {e}")
-                ),
-                remote_file,
-            ))
-        })?;
+        if let Err(e) = sftp.mkdir(dir, REMOTE_DIR_MODE) {
+            // 同一批的另一条连接、或别的客户端可能刚好先建好了它：OpenSSH 对此只回一个笼统的
+            // 失败码，分不出来，所以再看一眼，目录已经在了就不算失败。
+            if sftp.stat(dir).is_ok_and(|stat| stat.is_dir()) {
+                continue;
+            }
+            // 保留协议状态码（权限不足会停下，断线会重连），而不是拼成文案后再靠关键字猜：
+            // 那样目录名里带 auth、permission 之类的词时，一次网络抖动会被判成永久错误。
+            log::warn!(
+                "create remote directory failed dir={current} target={remote_file} error={e}"
+            );
+            return Err(UploadError::SftpProtocol(e));
+        }
     }
     Ok(())
 }

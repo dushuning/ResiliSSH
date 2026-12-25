@@ -124,6 +124,26 @@ pub fn checkpoint_dir() -> PathBuf {
         .unwrap_or_else(app_data_dir)
 }
 
+/// 读取一份断点文件；不存在时返回 None（没有未完成的任务）。
+/// 读不出来或解析不了时带着路径记一条日志再返回错误：调用方大多把错误当作「没有断点」处理
+/// （于是整份重传），不在这里留痕的话，用户看到的只是进度莫名归零，日志里却什么都查不到。
+pub fn read_checkpoint_file<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, String> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            log::warn!("checkpoint_unreadable path={} error={e}", path.display());
+            return Err(e.to_string());
+        }
+    };
+    serde_json::from_str(&content).map(Some).map_err(|e| {
+        log::warn!("checkpoint_unparsable path={} error={e}", path.display());
+        e.to_string()
+    })
+}
+
 /// 读取一份 JSON 存储；文件不存在时返回默认值（首次运行）。
 /// 文件存在却解析不了（被外部改坏、磁盘故障）时，把它改名留作备份再按空数据继续：
 /// 否则这份存储会永远读不出来——历史再也记不上，服务器列表的所有操作都报错，用户只能自己去删文件。
@@ -172,6 +192,23 @@ pub fn new_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_reader_separates_missing_from_damaged() {
+        let dir = std::env::temp_dir().join(format!("resiliss-checkpoint-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("checkpoint.json");
+        // 不存在：正常情况，没有未完成的任务。
+        assert_eq!(read_checkpoint_file::<serde_json::Value>(&path), Ok(None));
+        fs::write(&path, br#"{"value":1}"#).unwrap();
+        assert!(read_checkpoint_file::<serde_json::Value>(&path)
+            .unwrap()
+            .is_some());
+        // 损坏：必须是错误而不是 None，调用方才有机会区分「没有断点」和「断点读不出来」。
+        fs::write(&path, b"{ not json").unwrap();
+        assert!(read_checkpoint_file::<serde_json::Value>(&path).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn atomic_replace_keeps_complete_json_and_cleans_temporary_files() {

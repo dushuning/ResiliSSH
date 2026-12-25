@@ -980,6 +980,34 @@ fn e2e_remote_command_survives_a_quiet_period() {
     assert_eq!(outcome.output_tail, vec!["完成 a b.jar".to_string()]);
 }
 
+/// 连接阶段就点了停止：命令不能再发给服务器。以前会先执行、再在读输出的第一圈发现取消，
+/// 界面显示「已停止」而命令其实已经跑了。
+#[test]
+fn e2e_command_cancelled_before_exec_never_runs() {
+    let _guard = serial();
+    let Some(env) = env("command-cancel-early") else {
+        return;
+    };
+    let marker = env.work.join("remote/should-not-exist");
+    let result = crate::sftp::run_remote_command(
+        &env.config,
+        &format!("touch '{}'", marker.display()),
+        &crate::sftp::CommandContext::default(),
+        // 模拟「握手还没完成用户就点了停止」：标记在连接建立之前已经置位。
+        &AtomicBool::new(true),
+        &Arc::new(Mutex::new(None)),
+        |_| {},
+    );
+    assert!(
+        result.is_err(),
+        "a command stopped before exec must not report an outcome"
+    );
+    assert!(
+        !marker.exists(),
+        "the command must not have run on the server"
+    );
+}
+
 /// 记录一次上传过程中出现过的进度状态，并可在指定进度处执行一个动作（只执行一次）。
 fn observing_upload(
     env: &Env,

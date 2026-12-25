@@ -93,6 +93,15 @@ fn wrap_for_exec(command: &str) -> String {
     format!("sh -c {} 2>&1", shell_quote(command))
 }
 
+/// 命令在发给服务器之前就被停止时的说明：明确告诉用户服务器上什么都没有发生。
+fn stopped_before_start() -> String {
+    crate::tr!(
+        "已在执行前停止，命令没有在服务器上运行",
+        "Stopped before it started; the command did not run on the server"
+    )
+    .into()
+}
+
 pub fn run_remote_command(
     config: &ConnectionConfig,
     template: &str,
@@ -118,6 +127,14 @@ pub fn run_remote_command(
     // 等命令输出时连接可能安静很久，需要 keepalive 维持 NAT / 防火墙上的连接；
     // 它带来的「读取提前超时」由下面的循环自己计时来消化。
     super::client::enable_keepalive(&session);
+
+    // 建立连接的那几秒里无从打断（socket 还没登记），用户此时点的「停止」只置了标记。
+    // 必须在把命令发给服务器之前兑现：否则界面报告「已停止」，重启脚本却已经在服务器上跑起来了。
+    // 作为错误返回而不是「已取消」的结果，因为后者的含义是「远端进程可能仍在运行」，这里是确定没有运行。
+    if cancel.load(Ordering::Relaxed) {
+        log::info!("remote command cancelled before exec; nothing was sent to the server");
+        return Err(stopped_before_start());
+    }
 
     let mut channel = session.channel_session().map_err(|e| {
         crate::tr!(

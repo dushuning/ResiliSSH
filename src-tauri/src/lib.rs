@@ -2189,9 +2189,18 @@ fn start_download(
     request: StartDownloadRequest,
 ) -> Result<(), CommandError> {
     let events = TaskEvents::new(request.task_id.clone())?;
-    // 先快速检查、立即放锁：续传前要连服务器核对远端文件（弱网下可能几十秒），
-    // 若全程持锁，关窗检查、取消等需要同一把锁的命令都会被卡住。
-    if runtime.lock().map_err(|e| e.to_string())?.is_running {
+    // 与上传一样全程持锁：从「检查是否在运行」到「写断点、登记工作线程」之间只有本地磁盘操作
+    // （联网核对已挪到传输线程里），不会卡住关窗检查和取消。中途放锁的话，两次并发的开始请求里
+    // 后到的那个会在锁外清掉先到者刚写好的断点，然后才被拒绝。
+    let mut state = runtime.lock().map_err(|e| e.to_string())?;
+    if app.state::<CloseGate>().requested.load(Ordering::Relaxed) {
+        return Err(crate::tr!(
+            "应用正在关闭，不能启动新任务",
+            "The app is closing; new tasks cannot start"
+        )
+        .into());
+    }
+    if state.is_running {
         return Err(crate::tr!("已有下载任务在进行中", "A download is already in progress").into());
     }
 
@@ -2327,20 +2336,6 @@ fn start_download(
             .map(|cp| cp.done_ranges.clone())
             .unwrap_or_default(),
     }));
-
-    // 联网核对期间锁是放开的，写断点、登记 worker 前必须重新持锁并复查，
-    // 防止两次并发的开始请求覆盖彼此的断点文件。
-    let mut state = runtime.lock().map_err(|e| e.to_string())?;
-    if app.state::<CloseGate>().requested.load(Ordering::Relaxed) {
-        return Err(crate::tr!(
-            "应用正在关闭，不能启动新任务",
-            "The app is closing; new tasks cannot start"
-        )
-        .into());
-    }
-    if state.is_running {
-        return Err(crate::tr!("已有下载任务在进行中", "A download is already in progress").into());
-    }
 
     // 不续传时旧断点即将被覆盖，它的本地临时文件再也续不上了，直接删掉。
     if let Some(cp) = existing_checkpoint

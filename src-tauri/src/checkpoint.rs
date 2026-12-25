@@ -103,13 +103,7 @@ pub fn save_checkpoint(checkpoint: &UploadCheckpoint) -> Result<(), String> {
 }
 
 pub fn load_checkpoint() -> Result<Option<UploadCheckpoint>, String> {
-    let path = checkpoint_path();
-    if !path.exists() {
-        return Ok(None);
-    }
-    let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let checkpoint: UploadCheckpoint = serde_json::from_str(&content).map_err(|e| e.to_string())?;
-    Ok(Some(checkpoint))
+    crate::storage::read_checkpoint_file(&checkpoint_path())
 }
 
 pub fn clear_checkpoint() -> Result<(), String> {

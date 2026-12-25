@@ -51,14 +51,7 @@ pub fn save_download_checkpoint(checkpoint: &DownloadCheckpoint) -> Result<(), S
 }
 
 pub fn load_download_checkpoint() -> Result<Option<DownloadCheckpoint>, String> {
-    let path = checkpoint_path();
-    if !path.exists() {
-        return Ok(None);
-    }
-    let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let checkpoint: DownloadCheckpoint =
-        serde_json::from_str(&content).map_err(|e| e.to_string())?;
-    Ok(Some(checkpoint))
+    crate::storage::read_checkpoint_file(&checkpoint_path())
 }
 
 pub fn clear_download_checkpoint() -> Result<(), String> {
