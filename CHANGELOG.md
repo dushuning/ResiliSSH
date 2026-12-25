@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-25
+
 ### Fixed
 - Quitting with ⌘Q (or the Quit menu item) now goes through the same steps as closing the window: it asks first when a task is running, offers to save an unsaved server edit, and waits for transfers to stop and write their last checkpoint. It used to end the process on the spot. Quitting from the Dock icon's menu, or by shutting down, still ends it immediately — checkpoints are written atomically and survive, at most the last second of progress is sent again.
 - A damaged data file (saved servers, history) no longer just looks like an empty list: the Log page shows an error saying which file was damaged and where the original was kept.
@@ -215,7 +217,8 @@
 - macOS（Apple Silicon / Intel）
 - 构建：`npm run app` → `ResiliSSH.app` / `.dmg`
 
-[Unreleased]: https://github.com/dushuning/ResiliSSH/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/dushuning/ResiliSSH/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/dushuning/ResiliSSH/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/dushuning/ResiliSSH/compare/v1.2.0...v2.0.0
 [1.2.0]: https://github.com/dushuning/ResiliSSH/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/dushuning/ResiliSSH/compare/v1.0.0...v1.1.0
