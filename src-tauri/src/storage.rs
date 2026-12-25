@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -12,6 +13,21 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// 各自读到旧内容再写回的话，后写的会把先写的那条更新悄悄盖掉。
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
+/// 应用数据只给当前用户读写：里面有服务器地址、用户名、路径和传输历史，钥匙串迁移失败时
+/// 还可能暂留明文密码。默认位置的上级目录本身是私有的，但 `RESILISS_DATA_DIR` 可以指到任何地方，
+/// 所以权限由自己保证，不依赖上级目录。
+const PRIVATE_FILE_MODE: u32 = 0o600;
+const PRIVATE_DIR_MODE: u32 = 0o700;
+
+/// 逐级创建目录，新建的每一级都只允许当前用户访问；已存在的目录不改动（可能是用户指定的位置）。
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(PRIVATE_DIR_MODE)
+        .create(dir)
+        .map_err(|e| e.to_string())
+}
+
 /// 同时持有线程锁与进程间文件锁，GUI 和 CLI 的读改写不能相互覆盖。
 pub struct StoreGuard {
     _thread: MutexGuard<'static, ()>,
@@ -20,8 +36,9 @@ pub struct StoreGuard {
 
 /// 锁文件不能 rename 或删除，否则另一个进程会锁住不同 inode。
 fn open_store_lock(dir: &Path) -> Result<fs::File, String> {
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    create_private_dir(dir)?;
     let file = fs::OpenOptions::new()
+        .mode(PRIVATE_FILE_MODE)
         .create(true)
         .truncate(false)
         .read(true)
@@ -56,7 +73,7 @@ pub fn lock_store() -> Result<StoreGuard, String> {
 /// rename 在同一文件系统内是原子操作，保证目标要么是旧内容要么是完整新内容。
 pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        create_private_dir(parent)?;
     }
     // 临时文件与目标同目录，确保 rename 不跨文件系统（跨文件系统 rename 非原子）。
     let file_name = path
@@ -72,6 +89,7 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), String> {
     ));
     let result = (|| {
         let mut f = fs::OpenOptions::new()
+            .mode(PRIVATE_FILE_MODE)
             .write(true)
             .create_new(true)
             .open(&tmp)
@@ -219,6 +237,11 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["value"], "new");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        // 新建的文件和目录只对当前用户开放，替换已有文件后同样如此。
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), PRIVATE_FILE_MODE);
+        assert_eq!(mode(&dir), PRIVATE_DIR_MODE);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -208,7 +208,10 @@ impl TransferCheckpoint for UploadCheckpoint {
 }
 
 /// 本地文件的大小与修改时间，用来发现「传输途中文件被改写」。
-fn local_fingerprint(path: &Path) -> Result<(u64, Option<std::time::SystemTime>), UploadError> {
+/// 本地文件的指纹（大小 + 修改时间），用来发现文件在传输途中被改写。
+type LocalFingerprint = (u64, Option<std::time::SystemTime>);
+
+fn local_fingerprint(path: &Path) -> Result<LocalFingerprint, UploadError> {
     let meta = std::fs::metadata(path).map_err(|e| UploadError::LocalIo(e.to_string()))?;
     Ok((meta.len(), meta.modified().ok()))
 }
@@ -702,7 +705,7 @@ fn lead_loop(
     shared: &UploadShared<'_>,
     resolved_remote_path: &str,
     staged: bool,
-    started_fingerprint: (u64, Option<std::time::SystemTime>),
+    started_fingerprint: LocalFingerprint,
     force_overwrite: &AtomicBool,
 ) -> Result<(), UploadError> {
     let (checkpoint, callbacks, local_size) =
@@ -862,6 +865,7 @@ fn lead_loop(
                         shared.local_path,
                         &write_path_for(&final_path),
                         local_size,
+                        started_fingerprint,
                         shared.cancel,
                         checkpoint,
                     )?;
@@ -1536,6 +1540,7 @@ fn verify_upload_integrity(
     local_path: &Path,
     remote_path: &str,
     local_size: u64,
+    started_fingerprint: LocalFingerprint,
     cancel_flag: &AtomicBool,
     checkpoint: &Mutex<UploadCheckpoint>,
 ) -> Result<u32, UploadError> {
@@ -1586,6 +1591,12 @@ fn verify_upload_integrity(
             let _ = save_checkpoint(&cp);
         }
         log::warn!("remote file deleted after hash mismatch: {remote_path}");
+        // 大文件算哈希要几十秒，本地文件若恰在这段时间被改写，两边不一致的原因是「源文件变了」
+        // 而不是「传输损坏」。进度同样作废，但要把真实原因告诉用户，否则会去怀疑网络或服务器。
+        if local_fingerprint(local_path)? != started_fingerprint {
+            log::error!("local file changed while hashing: {}", local_path.display());
+            return Err(UploadError::LocalFileChanged);
+        }
         return Err(UploadError::HashMismatch);
     }
 

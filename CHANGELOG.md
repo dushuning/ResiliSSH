@@ -13,7 +13,17 @@
 - Persist complete batch recovery snapshots atomically, migrate legacy records only after success, and display recovery save failures.
 - Serialize shared store updates across GUI and CLI processes, sync atomic writes, and distinguish Keychain access errors from missing credentials.
 
+- After a failed close (tasks still stopping), Start works again for single-file transfers instead of silently doing nothing until the app is restarted. Cancelling a batch at the moment a file finishes no longer lets the batch continue with the next file.
+- A post-transfer command stopped while the connection was still being set up is no longer sent to the server.
+- A network hiccup while creating remote folders is retried instead of being reported as a permanent path error; existing parent folders are confirmed in one round trip.
+- Clearing a checkpoint locks the form until the server-side cleanup has finished; the remote browser no longer opens on top of a transfer that started while it was connecting; on launch, a checkpoint for an unsaved server is no longer paired with the address of the last used saved server.
+- If the local file is modified while its final hash is being computed, the failure is reported as "local file changed" rather than as a verification mismatch.
+- Unreadable or damaged checkpoint files are logged with their path instead of being silently treated as "no checkpoint".
+- Application data files are created readable by the current user only (0600, folders 0700).
+- The "Reuse" button on history rows can be reached with the keyboard.
+
 ### Changed
+- Rust code is formatted with rustfmt and lint-clean under clippy; CI enforces both.
 - Replace independent transfer/command booleans with a discriminated task lifecycle. Progress events now expose connecting, transfer, verification, commit and command phases, including an explicit 100% but not yet ready state.
 - Add guarded command-only retry after an explicit remote-state warning; preserve the original connection snapshot and redact command output from copied diagnostics.
 - Add temporary in-memory credential prompts for the selected server and jump hosts when saved credentials are unavailable; credentials are cleared after use and never written by this flow.
