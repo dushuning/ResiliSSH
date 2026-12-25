@@ -9,7 +9,7 @@ import { showConfirm } from "./dialogs";
 import { authTypeSelect, historyList, historyStatus, hostInput, keyPathInput, localPathInput, navHistoryBadge, pendingList, pendingSection, portInput, profileSelect, remotePathInput, statusText, transferBtn, usernameInput } from "./dom";
 import { describeError, fileNameOf, formatBytes, formatTime } from "./format";
 import { showPage } from "./nav";
-import { selectLocalPathsExpanded, selectRemotePathsExpanded, updateDropZoneState, updateResolvedPathHint } from "./paths";
+import { checkpointForForm, checkpointMatchesForm, selectLocalPathsExpanded, selectRemotePathsExpanded, updateDropZoneState, updateResolvedPathHint } from "./paths";
 import { clearProbeResult, scheduleBackgroundProbe, updateTransferStatePanel } from "./probe";
 import { setProgressState, setStatus } from "./progress";
 import { applyProfile, findProfileFor, restoreCredentialsFromProfile, setJumpSelection } from "./servers";
@@ -64,15 +64,15 @@ export function makeButton(label: string, className: string, onClick: () => void
  * 用户关掉应用再打开时很难发现「还能接着传」。
  */
 export function renderPendingTransfers() {
-  const items: { direction: TransferDirection; cp: UploadCheckpoint | DownloadCheckpoint }[] = [];
-  // 正在传的那个方向不算「未完成」：它的断点就是当前任务本身，列出来只会让人以为有遗留任务。
+  // 正在传的那个任务不算「未完成」：它的断点就是当前任务本身，列出来只会让人以为有遗留任务。
+  // 传输期间表单是锁定的，内容就是这个任务，所以「与表单对应」即「正在传」。
   const running = state.isTransferring ? state.runDirection : null;
-  if (state.activeUploadCheckpoint && running !== "upload") {
-    items.push({ direction: "upload", cp: state.activeUploadCheckpoint });
-  }
-  if (state.activeDownloadCheckpoint && running !== "download") {
-    items.push({ direction: "download", cp: state.activeDownloadCheckpoint });
-  }
+  const isRunningTask = (direction: TransferDirection, cp: UploadCheckpoint | DownloadCheckpoint) =>
+    running === direction && checkpointMatchesForm(cp, direction === "download");
+  const items: { direction: TransferDirection; cp: UploadCheckpoint | DownloadCheckpoint }[] = [
+    ...state.pendingUploads.map((cp) => ({ direction: "upload" as const, cp })),
+    ...state.pendingDownloads.map((cp) => ({ direction: "download" as const, cp })),
+  ].filter(({ direction, cp }) => cp.status !== "completed" && !isRunningTask(direction, cp));
 
   navHistoryBadge.textContent = String(items.length);
   navHistoryBadge.classList.toggle("hidden", items.length === 0);
@@ -101,8 +101,8 @@ export function renderPendingTransfers() {
       const actions = document.createElement("div");
       actions.className = "pending-actions";
       actions.append(
-        makeButton(t("清除"), "btn btn-plain btn-small", () => void clearCheckpointFor(direction)),
-        makeButton(t("继续"), "btn btn-primary btn-small", () => void resumePendingTransfer(direction)),
+        makeButton(t("清除"), "btn btn-plain btn-small", () => void clearCheckpointFor(direction, cp)),
+        makeButton(t("继续"), "btn btn-primary btn-small", () => void resumePendingTransfer(direction, cp)),
       );
 
       row.append(entryIcon(direction), entryMain(name, target), actions, progress);
@@ -215,7 +215,7 @@ async function reuseBatch(entry: UploadHistoryEntry) {
 }
 
 
-export async function resumePendingTransfer(direction: TransferDirection) {
+export async function resumePendingTransfer(direction: TransferDirection, cp: UploadCheckpoint | DownloadCheckpoint) {
   reportHistoryFeedback("");
   if (isBusy()) {
     reportHistoryFeedback(t("传输进行中，完成后再操作"), "error");
@@ -224,9 +224,10 @@ export async function resumePendingTransfer(direction: TransferDirection) {
   setTransferDirection(direction);
   showTransferView("compose");
   showPage("transfer");
-  // restore* 会把断点里的路径和服务器回填到表单，用户确认后点开始即可续传。
-  if (direction === "download") await restoreDownloadCheckpoint();
-  else await restoreUploadCheckpoint();
+  // 把这份断点的路径和服务器回填到表单，用户确认后点开始即可续传。
+  // 表单里有未保存的服务器编辑时不覆盖（与启动恢复一致），用户自己核对后再开始。
+  if (!hasServerDraft()) applyCheckpointToForm(cp);
+  updateTransferStatePanel();
   transferBtn.focus();
 }
 
@@ -249,7 +250,7 @@ function reportHistoryFeedback(message: string, kind: FeedbackKind = "normal") {
 }
 
 
-export async function clearCheckpointFor(direction: TransferDirection) {
+export async function clearCheckpointFor(direction: TransferDirection, cp: UploadCheckpoint | DownloadCheckpoint) {
   const download = direction === "download";
   reportHistoryFeedback("");
   // 忙碌时断点属于正在进行（或即将继续）的任务，清掉它会让续传从头开始；后端同样会拒绝。
@@ -275,8 +276,8 @@ export async function clearCheckpointFor(direction: TransferDirection) {
   syncBusyLock();
   try {
     if (download) {
-      await invoke("clear_saved_download_checkpoint");
-      state.activeDownloadCheckpoint = null;
+      await invoke("clear_saved_download_checkpoint", { id: cp.id });
+      state.pendingDownloads = state.pendingDownloads.filter((item) => item.id !== cp.id);
       updateTransferStatePanel();
       reportHistoryFeedback(t("断点记录已清除"));
       return;
@@ -289,8 +290,8 @@ export async function clearCheckpointFor(direction: TransferDirection) {
     } catch (error) {
       console.warn("clear checkpoint without connection", error);
     }
-    const outcome = await invoke<{ leftover: string | null }>("clear_saved_checkpoint", { request: connection });
-    state.activeUploadCheckpoint = null;
+    const outcome = await invoke<{ leftover: string | null }>("clear_saved_checkpoint", { request: connection, id: cp.id });
+    state.pendingUploads = state.pendingUploads.filter((item) => item.id !== cp.id);
     updateTransferStatePanel();
     reportHistoryFeedback(
       outcome.leftover
@@ -315,35 +316,22 @@ export async function loadHistory() {
 }
 
 
+/** 从磁盘重新读取所有未完成的传输。 */
+async function loadPendingCheckpoints() {
+  const saved = await invoke<{ uploads: UploadCheckpoint[]; downloads: DownloadCheckpoint[] }>("list_saved_checkpoints");
+  state.pendingUploads = saved.uploads;
+  state.pendingDownloads = saved.downloads;
+}
+
+
 export async function refreshCheckpointFromDisk() {
-  state.activeUploadCheckpoint = await invoke<UploadCheckpoint | null>("get_saved_checkpoint");
-  if (!state.activeUploadCheckpoint || state.activeUploadCheckpoint.status === "completed") {
-    state.activeUploadCheckpoint = null;
-  }
-  state.activeDownloadCheckpoint = await invoke<DownloadCheckpoint | null>(
-    "get_saved_download_checkpoint",
-  );
-  if (!state.activeDownloadCheckpoint || state.activeDownloadCheckpoint.status === "completed") {
-    state.activeDownloadCheckpoint = null;
-  }
+  await loadPendingCheckpoints();
   updateTransferStatePanel();
 }
 
 
-export async function restoreUploadCheckpoint() {
-  state.activeUploadCheckpoint = await invoke<UploadCheckpoint | null>("get_saved_checkpoint");
-  if (!state.activeUploadCheckpoint || state.activeUploadCheckpoint.status === "completed") {
-    state.activeUploadCheckpoint = null;
-    if (!isDownloadMode()) updateTransferStatePanel();
-    return;
-  }
-
-  if (isDownloadMode() || hasServerDraft()) {
-    updateTransferStatePanel();
-    return;
-  }
-
-  const checkpoint = state.activeUploadCheckpoint;
+/** 把一份断点的服务器和两端路径回填到表单。上传、下载的字段相同，只是含义对调，不需要两份代码。 */
+function applyCheckpointToForm(checkpoint: UploadCheckpoint | DownloadCheckpoint) {
   localPathInput.value = checkpoint.local_path;
   remotePathInput.value = checkpoint.remote_path;
   hostInput.value = checkpoint.host;
@@ -363,50 +351,30 @@ export async function restoreUploadCheckpoint() {
 
   // 断点状态由传输页顶部的状态面板统一呈现，页脚不再重复一遍。
   statusText.textContent = "";
+}
+
+
+/**
+ * 传输被取消后调用：重新读取断点，并把「当前表单这个任务」的断点回填到表单
+ * （断点里的路径是连接后解析出的完整路径，比用户填的目录更准确）。
+ * 只认与表单对应的那一份：这个任务若没留下断点（一个字节都没传成），不能拿别的任务来改写表单。
+ */
+export async function restoreCheckpointForForm() {
+  await loadPendingCheckpoints();
+  const checkpoint = checkpointForForm(isDownloadMode());
+  if (checkpoint && !hasServerDraft()) applyCheckpointToForm(checkpoint);
   updateTransferStatePanel();
 }
 
 
-export async function restoreDownloadCheckpoint() {
-  state.activeDownloadCheckpoint = await invoke<DownloadCheckpoint | null>(
-    "get_saved_download_checkpoint",
-  );
-  if (!state.activeDownloadCheckpoint || state.activeDownloadCheckpoint.status === "completed") {
-    state.activeDownloadCheckpoint = null;
-    if (isDownloadMode()) updateTransferStatePanel();
-    return;
-  }
-
-  if (!isDownloadMode() || hasServerDraft()) {
-    updateTransferStatePanel();
-    return;
-  }
-
-  const checkpoint = state.activeDownloadCheckpoint;
-  localPathInput.value = checkpoint.local_path;
-  remotePathInput.value = checkpoint.remote_path;
-  hostInput.value = checkpoint.host;
-  portInput.value = String(checkpoint.port);
-  usernameInput.value = checkpoint.username;
-  authTypeSelect.value = checkpoint.auth_kind === "private_key" ? "key" : "password";
-  if (checkpoint.key_path) keyPathInput.value = checkpoint.key_path;
-  updateAuthFields();
-  restoreCredentialsFromProfile(checkpoint.host, checkpoint.port, checkpoint.username);
-  // 自动回填属于恢复基线，不能被导航守卫误判成用户尚未保存的编辑。
-  rememberServerDraft();
-  updateDropZoneState();
-  updateResolvedPathHint();
-  updateConnectionSummary();
-
-  setProgressState("idle");
-
-  statusText.textContent = "";
-  updateTransferStatePanel();
-}
-
-
+/**
+ * 重新读取未完成的传输，并把当前方向上最近的那一个回填到表单（仅启动时）。
+ * 表单里有未保存的服务器编辑时只刷新列表，不覆盖用户正在改的内容。
+ */
 export async function restoreActiveCheckpoint() {
-  await restoreUploadCheckpoint();
-  await restoreDownloadCheckpoint();
+  await loadPendingCheckpoints();
+  const latest = isDownloadMode() ? state.pendingDownloads[0] : state.pendingUploads[0];
+  if (latest && !hasServerDraft()) applyCheckpointToForm(latest);
+  updateTransferStatePanel();
 }
 

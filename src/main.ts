@@ -32,7 +32,7 @@ import { applyHostSelection, applyProfile, defaultProfileName, restoreLastServer
 import { applyParallelConnections, applyThemePreference, initLanguagePreference, initParallelConnections, initThemePreference } from "./app/settings";
 import { copyReceipt, saveReceipt } from "./app/receipt";
 import { isBusy, state, transitionTask } from "./app/state";
-import { clearStartPhase, getTransferredBytes, handleProgressUpdate, handleRetryEvent, isDownloadMode, setTransferring, showStartPhase, showTransferView, startDownloadFlow, startUploadFlow, syncBusyLock, updateModeHint, updateTransferButtonLabel, updateTransferDirectionUI } from "./app/transfer";
+import { clearStartPhase, getActiveCheckpoint, getTransferredBytes, handleProgressUpdate, handleRetryEvent, isDownloadMode, setTransferring, showStartPhase, showTransferView, startDownloadFlow, startUploadFlow, syncBusyLock, updateModeHint, updateTransferButtonLabel, updateTransferDirectionUI } from "./app/transfer";
 import { ConnectionProfile, DownloadCheckpoint, DownloadProgressEvent, DownloadRetryEvent, PageId, ThemePreference, TransferDirection, UploadCheckpoint, UploadProgressEvent, UploadRetryEvent } from "./app/types";
 
 // 先告诉后端界面语言：之后后端生成的错误信息、活动日志都按这个语言输出。
@@ -655,7 +655,9 @@ cancelBtn.addEventListener("click", () => {
 
 
 clearCheckpointBtn.addEventListener("click", () => {
-  void clearCheckpointFor(state.transferDirection);
+  // 状态面板展示的就是「与当前表单对应」的那份断点，清除的也是它，而不是该方向上别的任务。
+  const checkpoint = getActiveCheckpoint();
+  if (checkpoint) void clearCheckpointFor(state.transferDirection, checkpoint);
 });
 
 
@@ -719,16 +721,20 @@ async function offerResumeOnLaunch() {
     setStatus(t("批量恢复记录无法读取，原记录已保留") + ": " + describeError(error), "error");
     return;
   }
-  const pending: [TransferDirection, UploadCheckpoint | DownloadCheckpoint][] = [];
-  if (state.activeUploadCheckpoint) pending.push(["upload", state.activeUploadCheckpoint]);
-  if (state.activeDownloadCheckpoint) pending.push(["download", state.activeDownloadCheckpoint]);
+  const pending: [TransferDirection, UploadCheckpoint | DownloadCheckpoint][] = [
+    ...state.pendingUploads.map((cp): [TransferDirection, UploadCheckpoint] => ["upload", cp]),
+    ...state.pendingDownloads.map((cp): [TransferDirection, DownloadCheckpoint] => ["download", cp]),
+  ];
   if (pending.length === 0) return;
 
   const [direction, cp] = pending[0];
   const transferred = getTransferredBytes(cp);
   const name = fileNameOf(direction === "download" ? cp.remote_path : cp.local_path);
   const percent = floorPercent(transferred, cp.file_size);
-  const more = pending.length > 1 ? t("\n\n另有 1 个未完成的传输，可在「历史」页查看。") : "";
+  // 只问最近的一个；其余的留在历史页，不在启动时连着弹好几次。
+  const more = pending.length > 1
+    ? t("\n\n另有 {count} 个未完成的传输，可在「历史」页查看。", { count: pending.length - 1 })
+    : "";
   const resume = await showConfirm(
     t("有未完成的传输"),
     t("「{name}」已{verb} {percent}%（{done} / {total}）。\n要现在继续吗？", {
@@ -741,7 +747,7 @@ async function offerResumeOnLaunch() {
     { ok: t("继续传输"), cancel: t("稍后") },
   );
   if (!resume) return;
-  await resumePendingTransfer(direction);
+  await resumePendingTransfer(direction, cp);
   transferBtn.click();
 }
 

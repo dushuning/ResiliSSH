@@ -1,12 +1,12 @@
 use crate::checkpoint::{AuthKind, CheckpointStatus};
+use crate::checkpoint_store::{self, StoredCheckpoint};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
-
-const CHECKPOINT_FILE: &str = "download-checkpoint.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadCheckpoint {
+    /// 这份断点的标识，也是它的文件名（见 checkpoint_store）。旧版本的单一断点和命令行工具的断点为空。
+    #[serde(default)]
+    pub id: String,
     pub local_path: String,
     pub remote_path: String,
     pub host: String,
@@ -39,25 +39,37 @@ pub struct DownloadCheckpoint {
     pub done_ranges: crate::sftp::RangeSet,
 }
 
-pub fn checkpoint_path() -> PathBuf {
-    crate::storage::checkpoint_dir().join(CHECKPOINT_FILE)
+impl StoredCheckpoint for DownloadCheckpoint {
+    const LEGACY_FILE: &'static str = "download-checkpoint.json";
+    const TASK_DIR: &'static str = "download-tasks";
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn set_id(&mut self, id: String) {
+        self.id = id;
+    }
 }
 
 pub fn save_download_checkpoint(checkpoint: &DownloadCheckpoint) -> Result<(), String> {
-    let path = checkpoint_path();
-    let json = serde_json::to_string_pretty(checkpoint).map_err(|e| e.to_string())?;
-    // 原子写：断点每块都要落盘，若写到一半崩溃会丢失全部续传进度。
-    crate::storage::atomic_write(&path, json.as_bytes())
+    checkpoint_store::save(checkpoint)
 }
 
+/// 所有未清除的下载断点，最近更新的在前。图形界面每个任务一份。
+pub fn list_download_checkpoints() -> Vec<DownloadCheckpoint> {
+    checkpoint_store::list()
+}
+
+/// 删除指定的断点文件。
+pub fn remove_download_checkpoint(id: &str) -> Result<(), String> {
+    checkpoint_store::remove::<DownloadCheckpoint>(id)
+}
+
+/// 单槽位读取：命令行工具给每个任务一个独立的断点目录，目录里只有这一份。
 pub fn load_download_checkpoint() -> Result<Option<DownloadCheckpoint>, String> {
-    crate::storage::read_checkpoint_file(&checkpoint_path())
+    checkpoint_store::load_legacy()
 }
 
+/// 单槽位清除，与 `load_download_checkpoint` 配对。
 pub fn clear_download_checkpoint() -> Result<(), String> {
-    let path = checkpoint_path();
-    if path.exists() {
-        fs::remove_file(path).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    remove_download_checkpoint("")
 }

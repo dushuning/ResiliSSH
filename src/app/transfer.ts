@@ -13,8 +13,8 @@ import { connectionPayload, prepareConnection } from "./connection";
 import { TRANSFER_LOCK_SELECTORS } from "./constants";
 import { blockMap, browseRemoteBtn, cancelBtn, composeView, dropHint, dropZoneIcon, hostInput, pickFileBtn, forceOverwriteInput, languageHint, forceOverwriteLabel, localPathInput, localPathLabel, modeHint, pathHint, pickFolderBtn, postCommandInput, progressDetail, progressWrap, remotePathInput, remotePathLabel, resultBackBtn, resultCard, resultView, runView, statusText, testConnBtn, transferBtn, localField, remoteField, viewLogBtn } from "./dom";
 import { asDir, fileNameOf, prefersReducedMotion } from "./format";
-import { loadHistory, refreshCheckpointFromDisk, restoreActiveCheckpoint } from "./history";
-import { isQueueSelection, updateBookmarkButton, updateResolvedPathHint } from "./paths";
+import { loadHistory, refreshCheckpointFromDisk, restoreCheckpointForForm } from "./history";
+import { checkpointForForm, forgetCheckpointForForm, isQueueSelection, updateBookmarkButton, updateResolvedPathHint } from "./paths";
 import { clearLastProbe, clearProbeDebounce, confirmDownloadAction, confirmUploadAction, probeRemoteDownload, probeRemoteUpload, showDownloadProbeResult, showProbeResult, updateTransferStatePanel } from "./probe";
 import { applyActiveTransferBadge, beginRunVisuals, hideProgressSpeed, hideTransferStatus, hideVerifySummary, markProgressActivity, recordSpeedSample, refreshLiveVisuals, refreshSpeedDisplay, resetSpeedTracker, setBadge, setProgressState, showLinkTrouble, showProgressSpeed, showTransferStatus, showVerifySummary, startProgressWatchdog, stopProgressWatchdog, syncMapLegend, updateProgress, updateProgressDetail } from "./progress";
 import { clearDockProgress } from "./dock";
@@ -30,7 +30,7 @@ export function isDownloadMode(): boolean {
 
 
 export function getActiveCheckpoint(): UploadCheckpoint | DownloadCheckpoint | null {
-  return isDownloadMode() ? state.activeDownloadCheckpoint : state.activeUploadCheckpoint;
+  return checkpointForForm(isDownloadMode());
 }
 
 
@@ -519,8 +519,7 @@ export function handleProgressUpdate(
           ? t("校验通过 · 逐块校验 + SHA-256 一致")
           : t("校验通过 · SHA-256 一致")),
     );
-    if (uploading) state.activeUploadCheckpoint = null;
-    else state.activeDownloadCheckpoint = null;
+    forgetCheckpointForForm(!uploading);
     updateTransferStatePanel();
     // 队列中的单个文件完成：交回调度器继续下一个，不展示单文件结果页。
     if (state.resolveQueueStep) {
@@ -560,7 +559,7 @@ export function handleProgressUpdate(
       state.resolveQueueStep({ status: "cancelled", message, stats });
       return;
     }
-    void restoreActiveCheckpoint();
+    void restoreCheckpointForForm();
     void loadHistory();
     showResult(
       "paused",

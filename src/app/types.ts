@@ -94,6 +94,8 @@ export interface HostKeyInfo {
 
 
 export interface UploadCheckpoint {
+  /** 断点的标识（也是它的文件名）；旧版本留下的单一断点为空串。清除断点时原样传回后端。 */
+  id: string;
   local_path: string;
   remote_path: string;
   host: string;
@@ -103,15 +105,20 @@ export interface UploadCheckpoint {
   key_path: string | null;
   file_size: number;
   /** 已上传的字节总数。并行传输时已完成的部分不一定连续，所以它是数量，不是续传偏移。 */
+  /** 开始上传时本地文件的修改时间（秒）；旧版断点没有记录时为 null。 */
+  local_mtime: number | null;
   uploaded_bytes: number;
-  verified_bytes?: number;
-  retry_count?: number;
-  failure_reason?: string | null;
+  // 以下字段后端总会给出（旧版断点文件里缺的由后端补默认值），所以不是可选的。
+  verified_bytes: number;
+  retry_count: number;
+  failure_reason: string | null;
   status: "in_progress" | "failed" | "completed";
+  /** 数据是否先写临时文件、校验通过后再替换目标；旧版断点为 false（直接写在目标文件里）。 */
+  staged: boolean;
+  /** 目标端现有的每一块是否都做过读回比对。 */
+  all_chunks_verified: boolean;
   /** 已完成的字节区间；旧版断点为空，此时进度是开头连续的 verified_bytes 字节。 */
-  done_ranges?: ByteRange[];
-  /** 目标端现有的每一块是否都做过读回比对；为 false 时结束前必须整体校验。 */
-  all_chunks_verified?: boolean;
+  done_ranges: ByteRange[];
 }
 
 
@@ -164,6 +171,8 @@ export interface UploadRetryEvent extends TaskEventIdentity {
 
 
 export interface DownloadCheckpoint {
+  /** 断点的标识，含义同 UploadCheckpoint.id。 */
+  id: string;
   local_path: string;
   remote_path: string;
   host: string;
@@ -173,14 +182,18 @@ export interface DownloadCheckpoint {
   key_path: string | null;
   file_size: number;
   /** 已下载的字节总数，含义与 UploadCheckpoint.uploaded_bytes 相同：是数量，不是偏移。 */
+  /** 开始下载时远端文件的修改时间（秒）；旧版断点没有记录时为 null。 */
+  remote_mtime: number | null;
   downloaded_bytes: number;
-  verified_bytes?: number;
-  retry_count?: number;
-  failure_reason?: string | null;
+  verified_bytes: number;
+  retry_count: number;
+  failure_reason: string | null;
   status: "in_progress" | "failed" | "completed";
+  /** 数据是否先写临时文件、校验通过后再换成正式文件；旧版断点为 false。 */
+  staged: boolean;
+  all_chunks_verified: boolean;
   /** 已完成的字节区间；旧版断点为空，此时进度是开头连续的 verified_bytes 字节。 */
-  done_ranges?: ByteRange[];
-  all_chunks_verified?: boolean;
+  done_ranges: ByteRange[];
 }
 
 

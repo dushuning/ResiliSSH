@@ -133,6 +133,13 @@ pub fn set_checkpoint_dir(dir: Option<PathBuf>) {
     *CHECKPOINT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = dir;
 }
 
+/// 断点目录是进程内的全局设置：改它的测试必须串行，统一拿这一把锁。
+#[cfg(test)]
+pub(crate) fn test_checkpoint_dir_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 断点文件所在目录：默认就是应用数据目录。
 pub fn checkpoint_dir() -> PathBuf {
     CHECKPOINT_DIR

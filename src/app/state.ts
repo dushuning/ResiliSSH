@@ -35,8 +35,12 @@ export const state = {
   activityStartedAt: 0,
   historyEntries: [] as UploadHistoryEntry[],
   savedProfiles: [] as ConnectionProfile[],
-  activeUploadCheckpoint: null as UploadCheckpoint | null,
-  activeDownloadCheckpoint: null as DownloadCheckpoint | null,
+  /**
+   * 所有未完成的传输（每个任务一份断点），最近更新的在前。「当前表单对应的是哪一份」不单独存：
+   * 它完全由表单内容决定，用到时现找（见 paths.ts 的 checkpointForForm），不会和表单脱节。
+   */
+  pendingUploads: [] as UploadCheckpoint[],
+  pendingDownloads: [] as DownloadCheckpoint[],
   lastProbe: null as RemoteUploadProbe | RemoteDownloadProbe | null,
   lastProgressEventAt: 0,
   speedSamples: [] as { t: number; bytes: number }[],

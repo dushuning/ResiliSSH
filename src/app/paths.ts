@@ -290,6 +290,20 @@ export function checkpointMatchesForm(cp: UploadCheckpoint | DownloadCheckpoint,
 }
 
 
+/** 与当前表单指向同一个任务的断点；没有则为 null。 */
+export function checkpointForForm(download: boolean): UploadCheckpoint | DownloadCheckpoint | null {
+  const pending: (UploadCheckpoint | DownloadCheckpoint)[] = download ? state.pendingDownloads : state.pendingUploads;
+  return pending.find((cp) => cp.status !== "completed" && checkpointMatchesForm(cp, download)) ?? null;
+}
+
+
+/** 当前表单对应的任务已经完成：它的断点后端已删除，这里同步去掉，不必为此再读一次磁盘。 */
+export function forgetCheckpointForForm(download: boolean) {
+  if (download) state.pendingDownloads = state.pendingDownloads.filter((cp) => !checkpointMatchesForm(cp, true));
+  else state.pendingUploads = state.pendingUploads.filter((cp) => !checkpointMatchesForm(cp, false));
+}
+
+
 export function previewResolvedPath(): string | null {
   const remote = remotePathInput.value.trim();
   const local = localPathInput.value.trim();
@@ -302,10 +316,8 @@ export function previewResolvedPath(): string | null {
       const base = local.replace(/[/\\]+$/, "");
       return `${base}/${remoteName}`;
     }
-    const cp = state.activeDownloadCheckpoint;
-    if (cp && cp.local_path !== local && checkpointMatchesForm(cp, true)) {
-      return cp.local_path;
-    }
+    const cp = checkpointForForm(true);
+    if (cp && cp.local_path !== local) return cp.local_path;
     return null;
   }
 
@@ -316,10 +328,8 @@ export function previewResolvedPath(): string | null {
     return `${remote}${fileName}`;
   }
 
-  const cp = state.activeUploadCheckpoint;
-  if (cp && cp.remote_path !== remote && checkpointMatchesForm(cp, false)) {
-    return cp.remote_path;
-  }
+  const cp = checkpointForForm(false);
+  if (cp && cp.remote_path !== remote) return cp.remote_path;
 
   return null;
 }

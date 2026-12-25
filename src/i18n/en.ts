@@ -392,7 +392,7 @@ export const en: Record<string, string> = {
   "开始后将直接完成，不会重新上传；如需重传请勾选「忽略断点，重新传输」": "Starting will finish immediately without re-uploading. Select “Restart without resuming” to upload anyway",
   "远端磁盘空间不足": "Not enough space on the server",
   "请清理服务器空间或换一个目录后再试": "Free up space on the server or choose another folder, then try again",
-  "\n\n另有 1 个未完成的传输，可在「历史」页查看。": "\n\nThere is 1 more unfinished transfer in History.",
+  "\n\n另有 {count} 个未完成的传输，可在「历史」页查看。": "\n\nMore unfinished transfers in History: {count}.",
   "有未完成的传输": "Unfinished transfer",
   "「{name}」已{verb} {percent}%（{done} / {total}）。\n要现在继续吗？": "“{name}” is {percent}% done ({done} / {total}).\nResume it now?",
   "稍后": "Later",

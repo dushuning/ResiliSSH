@@ -714,6 +714,8 @@ fn get_file(
             ..cp
         },
         None => DownloadCheckpoint {
+            // 命令行的断点在各任务自己的目录里，用固定文件名（空 id）。
+            id: String::new(),
             local_path: local_str.clone(),
             remote_path: remote.to_string(),
             host: config.host.clone(),

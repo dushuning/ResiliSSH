@@ -1,9 +1,8 @@
+use crate::checkpoint_store::{self, StoredCheckpoint};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::UNIX_EPOCH;
-
-const CHECKPOINT_FILE: &str = "upload-checkpoint.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,6 +13,9 @@ pub enum AuthKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadCheckpoint {
+    /// 这份断点的标识，也是它的文件名（见 checkpoint_store）。旧版本的单一断点和命令行工具的断点为空。
+    #[serde(default)]
+    pub id: String,
     pub local_path: String,
     pub remote_path: String,
     pub host: String,
@@ -58,6 +60,7 @@ pub enum CheckpointStatus {
 impl Default for UploadCheckpoint {
     fn default() -> Self {
         Self {
+            id: String::new(),
             local_path: String::new(),
             remote_path: String::new(),
             host: String::new(),
@@ -79,10 +82,6 @@ impl Default for UploadCheckpoint {
     }
 }
 
-pub fn checkpoint_path() -> PathBuf {
-    crate::storage::checkpoint_dir().join(CHECKPOINT_FILE)
-}
-
 pub fn file_fingerprint(path: &Path) -> Result<(u64, u64), String> {
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     let mtime = meta
@@ -94,22 +93,38 @@ pub fn file_fingerprint(path: &Path) -> Result<(u64, u64), String> {
     Ok((meta.len(), mtime))
 }
 
-/// 断点文件让应用重启后仍可续传，避免大文件因中断从头再来。
-pub fn save_checkpoint(checkpoint: &UploadCheckpoint) -> Result<(), String> {
-    let path = checkpoint_path();
-    let json = serde_json::to_string_pretty(checkpoint).map_err(|e| e.to_string())?;
-    // 原子写：断点每块都要落盘，若写到一半崩溃会丢失全部续传进度。
-    crate::storage::atomic_write(&path, json.as_bytes())
-}
-
-pub fn load_checkpoint() -> Result<Option<UploadCheckpoint>, String> {
-    crate::storage::read_checkpoint_file(&checkpoint_path())
-}
-
-pub fn clear_checkpoint() -> Result<(), String> {
-    let path = checkpoint_path();
-    if path.exists() {
-        fs::remove_file(path).map_err(|e| e.to_string())?;
+impl StoredCheckpoint for UploadCheckpoint {
+    const LEGACY_FILE: &'static str = "upload-checkpoint.json";
+    const TASK_DIR: &'static str = "upload-tasks";
+    fn id(&self) -> &str {
+        &self.id
     }
-    Ok(())
+    fn set_id(&mut self, id: String) {
+        self.id = id;
+    }
+}
+
+/// 断点文件让应用重启后仍可续传，避免大文件因中断从头再来。保存到这份断点自己的文件里。
+pub fn save_checkpoint(checkpoint: &UploadCheckpoint) -> Result<(), String> {
+    checkpoint_store::save(checkpoint)
+}
+
+/// 所有未清除的上传断点，最近更新的在前。图形界面每个任务一份。
+pub fn list_checkpoints() -> Vec<UploadCheckpoint> {
+    checkpoint_store::list()
+}
+
+/// 删除指定的断点文件。
+pub fn remove_checkpoint(id: &str) -> Result<(), String> {
+    checkpoint_store::remove::<UploadCheckpoint>(id)
+}
+
+/// 单槽位读取：命令行工具给每个任务一个独立的断点目录，目录里只有这一份。
+pub fn load_checkpoint() -> Result<Option<UploadCheckpoint>, String> {
+    checkpoint_store::load_legacy()
+}
+
+/// 单槽位清除，与 `load_checkpoint` 配对。
+pub fn clear_checkpoint() -> Result<(), String> {
+    remove_checkpoint("")
 }

@@ -15,7 +15,7 @@ use crate::sftp::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 const MB: u64 = 1024 * 1024;
 /// 多数用例验证的是与连接数无关的行为，用单连接保持时序简单；并行另有专门的用例。
@@ -31,11 +31,9 @@ struct Env {
 }
 
 /// 断点文件、数据目录环境变量都是全局的，测试必须串行。
+/// 与单元测试里改断点目录的用例共用同一把锁，两类测试也不会互相干扰。
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    crate::storage::test_checkpoint_dir_lock()
 }
 
 /// 为真时缺少测试环境视为失败（CI 用），否则跳过（本地开发默认没有测试 sshd）。
@@ -286,6 +284,7 @@ fn e2e_upload_overwrites_different_remote_file() {
 
 fn download_checkpoint(env: &Env, remote: &str, local: &str, size: u64) -> DownloadCheckpoint {
     DownloadCheckpoint {
+        id: String::new(),
         local_path: local.into(),
         remote_path: remote.into(),
         host: env.config.host.clone(),
@@ -842,7 +841,7 @@ fn e2e_clearing_checkpoints_removes_staging_files() {
     crate::checkpoint::save_checkpoint(&upload_checkpoint(&local, &remote_str, &env, 100)).unwrap();
     let mut other = connection_request(&env);
     other.username = "someone-else".into();
-    let outcome = crate::discard_upload_checkpoint(Some(other)).expect("clear");
+    let outcome = crate::discard_upload_checkpoint(Some(other), "").expect("clear");
     assert_eq!(
         outcome.leftover.as_deref(),
         Some(remote_part.to_string_lossy().as_ref())
@@ -854,7 +853,8 @@ fn e2e_clearing_checkpoints_removes_staging_files() {
 
     // 同一台服务器：删除临时文件，目标文件不动。
     crate::checkpoint::save_checkpoint(&upload_checkpoint(&local, &remote_str, &env, 100)).unwrap();
-    let outcome = crate::discard_upload_checkpoint(Some(connection_request(&env))).expect("clear");
+    let outcome =
+        crate::discard_upload_checkpoint(Some(connection_request(&env)), "").expect("clear");
     assert!(outcome.leftover.is_none());
     assert!(!remote_part.exists(), "staging file should be removed");
     assert_eq!(std::fs::read(&remote).unwrap(), b"current release");
@@ -864,7 +864,7 @@ fn e2e_clearing_checkpoints_removes_staging_files() {
     let mut legacy = upload_checkpoint(&local, &remote_str, &env, 100);
     legacy.staged = false;
     crate::checkpoint::save_checkpoint(&legacy).unwrap();
-    crate::discard_upload_checkpoint(Some(connection_request(&env))).expect("clear");
+    crate::discard_upload_checkpoint(Some(connection_request(&env)), "").expect("clear");
     assert!(
         remote.exists(),
         "legacy checkpoints must never delete the target file"
@@ -882,7 +882,7 @@ fn e2e_clearing_checkpoints_removes_staging_files() {
         100,
     ))
     .unwrap();
-    crate::discard_download_checkpoint().expect("clear download");
+    crate::discard_download_checkpoint("").expect("clear download");
     assert!(!local_part.exists(), "local staging file should be removed");
     assert_eq!(std::fs::read(&local).unwrap(), b"old copy");
 }

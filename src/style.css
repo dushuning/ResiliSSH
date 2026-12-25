@@ -1680,10 +1680,18 @@ input[type="radio"] {
   color: var(--text-tertiary);
 }
 
+/* 每个任务一份断点之后，未完成的传输不再最多两条：超过三条左右时在自己的区域内滚动，
+   不把下面的历史记录挤出窗口（窗口最小高度只有 630px）。 */
 .pending-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: 34vh;
+  overflow-y: auto;
+}
+
+.pending-list .pending-item {
+  flex-shrink: 0;
 }
 
 .pending-item {
