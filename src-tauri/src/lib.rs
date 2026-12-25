@@ -23,7 +23,7 @@ mod stall;
 mod storage;
 mod task_events;
 use command_error::CommandError;
-use task_events::TaskEvents;
+use task_events::{ProgressThrottle, TaskEvents};
 
 use checkpoint::{
     file_fingerprint, list_checkpoints, remove_checkpoint, save_checkpoint, AuthKind,
@@ -1948,12 +1948,17 @@ fn start_upload(
                     let heartbeat = heartbeat.clone();
                     let milestones = milestones.clone();
                     let checkpoint = checkpoint_for_thread.clone();
+                    let throttle = ProgressThrottle::default();
                     move |uploaded, total, status, retry_count| {
                         sync_transfer_heartbeat(&heartbeat, uploaded, status);
                         milestones.observe(uploaded, total, status);
                         // 「完成」事件只由工作线程收尾时发一次（带校验摘要）。这里再发一次的话，
                         // 批量传输会把第二条算到下一个文件头上，传完后命令也会被触发两次。
                         if status == "completed" {
+                            return;
+                        }
+                        // 心跳和里程碑日志每次都要更新（上面两行）；投递给界面的事件才需要节流。
+                        if !throttle.should_emit(status) {
                             return;
                         }
                         let retry_hint = if retry_count > 0 {
@@ -2553,12 +2558,17 @@ fn start_download(
                     let heartbeat = heartbeat.clone();
                     let milestones = milestones.clone();
                     let checkpoint = checkpoint_for_thread.clone();
+                    let throttle = ProgressThrottle::default();
                     move |downloaded, total, status, retry_count| {
                         sync_transfer_heartbeat(&heartbeat, downloaded, status);
                         milestones.observe(downloaded, total, status);
                         // 「完成」事件只由工作线程收尾时发一次（带校验摘要）。这里再发一次的话，
                         // 批量传输会把第二条算到下一个文件头上，传完后命令也会被触发两次。
                         if status == "completed" {
+                            return;
+                        }
+                        // 心跳和里程碑日志每次都要更新（上面两行）；投递给界面的事件才需要节流。
+                        if !throttle.should_emit(status) {
                             return;
                         }
                         let retry_hint = if retry_count > 0 {

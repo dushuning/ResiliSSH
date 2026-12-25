@@ -1,6 +1,31 @@
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+
+/// 进度事件两次投递之间至少隔多久。界面每秒刷新十次已经足够流畅。
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// 进度事件的节流。引擎每读写几十 KB 就回调一次，快速链路上每秒上万次；每次投递都要复制
+/// 已完成区间表、序列化成 JSON、跨进程送到界面，界面再据此重画——绝大部分白做，还拖慢传输本身。
+/// 阶段变化（开始校验、提交、重试等）不节流：界面靠它们切换显示，不能被吞掉。
+#[derive(Default)]
+pub struct ProgressThrottle(Mutex<Option<(Instant, String)>>);
+
+impl ProgressThrottle {
+    /// 这一次进度要不要投递给界面。
+    pub fn should_emit(&self, status: &str) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let due = match last.as_ref() {
+            Some((at, previous)) => previous != status || at.elapsed() >= PROGRESS_EMIT_INTERVAL,
+            None => true,
+        };
+        if due {
+            *last = Some((Instant::now(), status.to_string()));
+        }
+        due
+    }
+}
 
 /// 同一文件的进度、重试和取消共享序列；闭包必须捕获这份实例，不能读取当前运行时的 ID。
 #[derive(Clone)]
@@ -58,6 +83,29 @@ impl TaskEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_throttle_keeps_phase_changes_and_drops_rapid_repeats() {
+        let throttle = ProgressThrottle::default();
+        assert!(
+            throttle.should_emit("uploading"),
+            "the first event always goes out"
+        );
+        assert!(
+            !throttle.should_emit("uploading"),
+            "a repeat within the interval is dropped"
+        );
+        assert!(
+            throttle.should_emit("verifying"),
+            "a phase change is never dropped"
+        );
+        // 间隔已过：同一阶段的进度再次放行。
+        *throttle.0.lock().unwrap() = Some((
+            Instant::now() - PROGRESS_EMIT_INTERVAL,
+            "verifying".to_string(),
+        ));
+        assert!(throttle.should_emit("verifying"));
+    }
 
     #[test]
     fn envelope_keeps_existing_payload_fields_and_adds_identity() {
