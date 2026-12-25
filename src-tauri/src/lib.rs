@@ -4,8 +4,8 @@
 mod task_events;
 
 use resiliss_core::connection::{
-    build_connection_config, build_jump_config, ConnectionRequest, HostKeyRequest,
-    TrustHostKeyRequest,
+    build_connection_config, build_jump_config, saved_secret_status, ConnectionRequest,
+    HostKeyRequest, SavedSecretStatus, TrustHostKeyRequest,
 };
 use resiliss_core::job::{self, ChangedSource, DownloadPlan, TransferSpec, UploadPlan};
 use resiliss_core::probe::{
@@ -1005,6 +1005,13 @@ fn expand_remote_paths(
     remote_browse::expand_remote_paths(request)
 }
 
+/// 某个已保存的服务器在钥匙串里有没有密码 / 私钥口令。只回答有没有：界面用它决定要不要临时询问，
+/// 密钥本身留在后端，连接时由后端自己取。读钥匙串可能等待系统授权框，所以是 async。
+#[tauri::command(async)]
+fn get_profile_secret_status(id: String) -> Result<SavedSecretStatus, String> {
+    saved_secret_status(&id)
+}
+
 #[tauri::command(async)]
 fn save_batch(batch: SavedBatch) -> Result<(), String> {
     saved_batch::save_batch(batch)
@@ -1069,6 +1076,7 @@ pub fn run() {
             clear_saved_download_checkpoint,
             list_saved_profiles,
             get_profile_secrets,
+            get_profile_secret_status,
             set_language,
             expand_local_paths,
             expand_remote_paths,

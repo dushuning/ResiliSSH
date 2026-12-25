@@ -209,6 +209,8 @@ export interface ConnectionPayload {
   key_path: string;
   key_passphrase: string;
   jump: ConnectionPayload | null;
+  /** 仅跳板机带：这组参数来自哪个已保存的服务器，后端据此从钥匙串取凭据。 */
+  profile_id?: string;
 }
 
 
@@ -232,8 +234,10 @@ export function connectionPayload(): ConnectionPayload {
 
 
 /**
- * 跳板机已读取的凭据。跳板机不在表单里，凭据不能从输入框取，只能在连接前按需读钥匙串并暂存；
- * 不记住密码的跳板机则取本次运行中用户输入过的值（sessionSecrets）。
+ * 用户为跳板机临时输入的密码（没有保存密码、或钥匙串里取不到时才会问）。
+ * 保存在钥匙串里的跳板机凭据不经过这里：请求里带上 profile_id，由后端连接时自己去取。
+ * 以前是先把它们读到界面、暂存在这个表里、再原样随每次请求传回后端——跳板机的密码从不在界面上显示，
+ * 这一来一回毫无必要。不记住密码的跳板机则取本次运行中用户输入过的值（sessionSecrets）。
  */
 const jumpSecrets = new Map<string, { password: string; passphrase: string }>();
 
@@ -250,31 +254,37 @@ function jumpPayload(profile: ConnectionProfile | undefined, depth: number): Con
     key_path: profile.key_path ?? "",
     key_passphrase: secrets?.passphrase ?? "",
     jump: jumpPayload(profileById(profile.jump_profile_id), depth + 1),
+    // 地址和用户名取自这份已保存的配置本身，所以可以让后端按它去钥匙串取凭据
+    // （后端会核对两者一致）。表单里的目标服务器不带：用户可能正在改它的地址。
+    profile_id: profile.id,
   };
 }
 
 
-/** 连接前补齐跳板机链上每一跳的凭据；缺密码时指明是哪台跳板机，否则用户只会看到一句「请填写密码」。 */
+/**
+ * 连接前确认跳板机链上每一跳都有密码可用：钥匙串里有的由后端自己取，这里只问「有没有」；
+ * 没有时向用户临时询问，并指明是哪台跳板机，否则用户只会看到一句「请填写密码」。
+ */
 async function ensureJumpCredentialsLoaded() {
   let hop = profileById(jumpProfileSelect.value);
   for (let depth = 1; hop && depth <= MAX_JUMP_HOPS; depth++) {
-    const needsPassword = hop.auth_kind === "password";
-    if (hop.remember_secrets && !jumpSecrets.has(hop.id)) {
-      const secrets = await loadProfileSecrets(hop.id);
-      jumpSecrets.set(hop.id, { password: secrets.password ?? "", passphrase: secrets.key_passphrase ?? "" });
-    }
-    const secrets = jumpSecrets.get(hop.id) ?? sessionSecrets.get(hop.id);
-    if (needsPassword && !secrets?.password) {
-      const password = await requestTemporaryPassword(`${hop.username}@${hop.host}:${hop.port}`);
-      if (!password) throw new Error(t("已取消连接"));
-      jumpSecrets.set(hop.id, { password, passphrase: secrets?.passphrase ?? "" });
+    const provided = jumpSecrets.get(hop.id) ?? sessionSecrets.get(hop.id);
+    if (hop.auth_kind === "password" && !provided?.password) {
+      const saved = hop.remember_secrets
+        ? await invoke<{ has_password: boolean }>("get_profile_secret_status", { id: hop.id })
+        : { has_password: false };
+      if (!saved.has_password) {
+        const password = await requestTemporaryPassword(`${hop.username}@${hop.host}:${hop.port}`);
+        if (!password) throw new Error(t("已取消连接"));
+        jumpSecrets.set(hop.id, { password, passphrase: provided?.passphrase ?? "" });
+      }
     }
     hop = profileById(hop.jump_profile_id);
   }
 }
 
 
-/** 跳板机的密码在「服务器」页改过后，丢掉旧的暂存值，下次连接重新读取。 */
+/** 跳板机在「服务器」页改过后，丢掉为它临时输入过的密码，下次连接重新判断。 */
 export function forgetJumpSecrets(id?: string) {
   if (id) jumpSecrets.delete(id);
   else jumpSecrets.clear();

@@ -826,6 +826,7 @@ fn connection_request(env: &Env) -> crate::connection::ConnectionRequest {
         key_path: std::env::var("RESILISS_E2E_KEY").ok(),
         key_passphrase: None,
         jump: None,
+        profile_id: None,
     }
 }
 
