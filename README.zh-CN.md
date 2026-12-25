@@ -159,6 +159,10 @@ resiliss get deploy@prod.example.com:/var/backups/db.dump ./backups/
 
 文件夹保留目录结构，已经相同的文件自动跳过，`--then` 在全部传完后到服务器上执行一条命令（命令失败时 `resiliss` 以非零状态退出）。被打断了（Ctrl+C、断电、断网）？重新执行同一条命令即可续传。`resiliss --help` 查看全部选项（`-i` 私钥、`-J` 跳板机、`-c` 并行连接数、`--fast`、`--accept-new`）。密码来自环境变量 `RESILISS_PASSWORD`，已保存的服务器则从钥匙串读取，不会出现在命令行里。
 
+批量恢复信息以完整快照原子保存到应用数据目录的 `saved-batch.json`；旧 WebView 数据在迁移成功后才删除。如果恢复状态提示保存失败，请勿依赖退出后整批恢复。
+
+覆盖远端已有文件需要安全的服务端替换能力。无法执行所需命令时，应用会停止并保留原文件与已校验的暂存文件；可以改用新的目标文件名，或联系管理员开放所需命令。
+
 ## 数据存放位置
 
 | 内容 | 位置 |
@@ -178,6 +182,7 @@ ResiliSSH 不收集任何数据，除了你配置的服务器外不发起任何�
 npm install
 npm run tauri dev       # 开发模式（热更新）
 npm run check:i18n      # 检查界面文案是否都有英文翻译
+npm run test:frontend   # 草稿保护与批量恢复回归测试
 cd src-tauri && cargo test
 ```
 

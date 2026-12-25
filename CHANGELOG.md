@@ -4,6 +4,29 @@
 
 ## [Unreleased]
 
+### Fixed
+- Preserve remote I/O error kinds and verification failure causes. Return structured errors from upload/download start and preflight commands; distinguish inaccessible remote paths from missing files during upload preflight.
+- Add structured failure codes, retryability and recovery hints to transfer failure events. Preserve SFTP status codes at session/open/stat/rename boundaries and share classification between retry decisions and UI metadata; retain a legacy fallback for errors still represented as text.
+- Tag every transfer attempt and command output with a task ID and ordered sequence. Ignore late, duplicate and out-of-order events, including after cancellation/retry and between batch files. Restore the active task ID when reconnecting the frontend to a running transfer.
+- Preserve the original and staging file when a safe remote replacement is unavailable. Verify content, not just size, when recovering an uncertain final rename.
+- Cancel and wait for active workers before closing; protect server drafts when navigating, switching servers or quitting.
+- Persist complete batch recovery snapshots atomically, migrate legacy records only after success, and display recovery save failures.
+- Serialize shared store updates across GUI and CLI processes, sync atomic writes, and distinguish Keychain access errors from missing credentials.
+
+### Changed
+- Replace independent transfer/command booleans with a discriminated task lifecycle. Progress events now expose connecting, transfer, verification, commit and command phases, including an explicit 100% but not yet ready state.
+- Add guarded command-only retry after an explicit remote-state warning; preserve the original connection snapshot and redact command output from copied diagnostics.
+- Add temporary in-memory credential prompts for the selected server and jump hosts when saved credentials are unavailable; credentials are cleared after use and never written by this flow.
+- Add history search/status filters, collapsible server details for compact windows, responsive form layout, and wire-contract tests for Rust/TypeScript DTOs.
+- Split result presentation and remote browsing IPC coordination into focused modules, preserve typed remote browse errors, and show remote breadcrumb navigation.
+- Separate remote browser checkboxes from directory navigation. Preserve selections on refresh and hidden-file toggles, confirm navigation that clears picks, expose refresh/copy-path actions, and discard folder expansion results after closing.
+- Remove individual files from the pending selection without deleting source files. Preserve folder structure and exclusions across batch recovery, retries and history reuse; lock removal while preparing or running a transfer.
+- Search saved servers by name, host, user and port. Inspect and search selected files with bounded rendering and duplicate-destination warnings.
+- Discard stale directory expansion results after a newer selection, path edit, direction/server change or transfer start.
+- Collapse secondary transfer options while keeping the selected mode and post-upload command visible in the summary.
+- Improve text/action contrast, keyboard focus trapping and restoration, progress accessibility, and connection-status wording.
+- Add frontend regression tests and a forced-SFTP replacement safety test to CI; type-check production builds.
+
 ## [2.0.0] - 2026-11-17
 
 ### Added

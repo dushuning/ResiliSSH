@@ -34,6 +34,9 @@ jobs:
       - name: Type-check frontend
         run: npx tsc --noEmit
 
+      - name: Frontend regression tests
+        run: npm run test:frontend
+
       - name: Check translations
         run: npm run check:i18n
 
@@ -68,6 +71,27 @@ jobs:
           # 环境不全时让测试失败，而不是静默跳过后显示通过。
           RESILISS_E2E_REQUIRED: "1"
         run: cargo test e2e -- --test-threads=1
+
+      - name: SFTP-only replacement safety test
+        working-directory: src-tauri
+        env:
+          RESILISS_E2E_PORT: "2300"
+          RESILISS_SSHD_DIR: /tmp/resiliss-sshd-sftp-only
+          RESILISS_E2E_KEY: /tmp/resiliss-sshd-sftp-only/client_ed25519
+          RESILISS_E2E_HOSTKEY: /tmp/resiliss-sshd-sftp-only/host_ed25519.pub
+          RESILISS_E2E_REQUIRED: "1"
+          RESILISS_E2E_SFTP_ONLY: "1"
+        run: |
+          ../scripts/e2e-sshd.sh > "$RUNNER_TEMP/sshd-sftp-only.log" 2>&1 &
+          for _ in $(seq 1 30); do
+            if nc -z 127.0.0.1 "$RESILISS_E2E_PORT"; then
+              cargo test e2e_sftp_only_replace_preserves_original -- --ignored --test-threads=1
+              exit $?
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/sshd-sftp-only.log"
+          exit 1
 
       - name: sshd log
         if: failure()

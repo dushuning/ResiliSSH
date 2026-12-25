@@ -159,6 +159,10 @@ resiliss get deploy@prod.example.com:/var/backups/db.dump ./backups/
 
 Folders keep their structure, files that are already identical are skipped, and `--then` runs a command on the server once everything has arrived (a failing command makes `resiliss` exit non-zero). Interrupted (Ctrl+C, power loss, dropped network)? Run the same command again — it resumes. `resiliss --help` lists the options (`-i` key, `-J` jump host, `-c` connections, `--fast`, `--accept-new`). Passwords come from `RESILISS_PASSWORD` or, for saved servers, the Keychain — never from the command line.
 
+Batch recovery is stored atomically in `saved-batch.json` in the application data directory. Existing WebView recovery data is migrated after a successful save. If the recovery banner reports a save failure, do not rely on resuming the entire batch after quitting.
+
+Replacing an existing remote file requires a safe server-side replacement. If command execution is unavailable, the app stops and preserves both the original file and the verified staging file; use a new destination name or ask the server administrator to enable the required command.
+
 ## Where your data lives
 
 | What | Where |
@@ -178,6 +182,7 @@ Prerequisites: [Rust](https://www.rust-lang.org/tools/install) (stable) and Node
 npm install
 npm run tauri dev       # run with hot reload
 npm run check:i18n      # every UI string has an English translation
+npm run test:frontend   # draft protection and batch recovery regressions
 cd src-tauri && cargo test
 ```
 
