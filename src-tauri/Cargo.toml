@@ -8,6 +8,9 @@ version = "2.0.0"
 description = "ResiliSSH — macOS SFTP upload/download with weak-network resume"
 authors = ["cabbage"]
 edition = "2021"
+license = "MIT"
+# 只作为应用发布，不上传到 crates.io。
+publish = false
 
 [lib]
 name = "sshutil_lib"

@@ -1,0 +1,40 @@
+# cargo-deny 的配置：CI 用它检查依赖里有没有已知漏洞、许可证是否都在允许范围内、来源是否可信。
+# 本地运行：cargo install cargo-deny --locked && cargo deny check   （在 src-tauri/ 下）
+
+[graph]
+# 应用只发布 macOS 版本；只检查这两个目标实际会编译进去的依赖，
+# 否则 Windows / Linux 专用的依赖（从不参与构建）也会产生告警。
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+
+[advisories]
+# 漏洞库（RustSec）里有记录的依赖一律报错；不再维护的依赖只在它是直接依赖时报错——
+# 间接依赖由上游决定，我们换不掉，报错只会让 CI 长期是红的。
+unmaintained = "workspace"
+# 确认不受影响、暂时无法升级的条目写在这里，每条都要写明原因。
+ignore = []
+
+[licenses]
+# 只列出依赖里实际出现的许可证，都是允许闭源/开源再分发的宽松许可证。
+# 出现新的许可证时 CI 会失败，由人来判断能不能加进来。
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+    # 弱著佐权：只要求公开对这些库本身的修改。我们原样使用（界面框架的 CSS 解析依赖），不受影响。
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# 同一个库的多个版本只增大体积，不构成风险：提示但不报错。
+multiple-versions = "warn"
+wildcards = "deny"
+# 工作区内部的路径依赖没有版本号，不算通配。
+allow-wildcard-paths = true
+
+[sources]
+# 只允许来自 crates.io 的依赖；git 依赖和其他 registry 需要在这里显式放行。
+unknown-registry = "deny"
+unknown-git = "deny"

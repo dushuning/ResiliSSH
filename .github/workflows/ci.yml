@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 依赖没变，漏洞库也会更新：每周一检查一次，新公布的漏洞不必等到下次提交才发现。
+  schedule:
+    - cron: "0 3 * * 1"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -16,6 +19,28 @@ env:
   RESILISS_SSHD_DIR: /tmp/resiliss-sshd
 
 jobs:
+  # 依赖审计：已知漏洞、许可证、来源。与测试分开，漏洞库更新导致的失败不会和代码问题混在一起。
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # 规则见 src-tauri/deny.toml。
+      - name: Rust dependencies (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: src-tauri/Cargo.toml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # 只看随应用发布的依赖；构建工具的漏洞不会进到用户机器上。
+      # 明确指定官方源：镜像源不提供审计接口。只需要 lockfile，不必安装依赖。
+      - name: Frontend dependencies (npm audit)
+        run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org
+
   test:
     # 应用只支持 macOS；runner 自带 /usr/sbin/sshd，可以直接起一个测试用 sshd。
     runs-on: macos-latest

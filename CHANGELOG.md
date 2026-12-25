@@ -43,6 +43,9 @@
 - Smaller app binary (about 18% on Apple Silicon: 7.6 MB → 6.2 MB): unused framework features and commands are no longer compiled in, and the build optimises for size. Transfer speed is unchanged in the new unthrottled benchmark.
 - `scripts/bench-local.sh`: an unthrottled loopback benchmark that shows the engine's own overhead, which the weak-network benchmark (limited to a few Mbit/s) cannot reveal.
 - Rust code is formatted with rustfmt and lint-clean under clippy; CI enforces both.
+- Dependencies are audited in CI and once a week: known vulnerabilities, licenses and sources for Rust (cargo-deny, rules in `src-tauri/deny.toml`) and `npm audit` for the frontend. The first run reported advisories in `libz-sys`, `serde_json`, `url`, `cookie`, `plist` and `quick-xml`; all were resolved by patch updates.
+- Releases are built by a workflow: pushing a `vX.Y.Z` tag builds both installers and creates a draft release with the changelog section and checksums, to be checked and published by hand.
+- Added `CONTRIBUTING.md` and `SECURITY.md`.
 - Replace independent transfer/command booleans with a discriminated task lifecycle. Progress events now expose connecting, transfer, verification, commit and command phases, including an explicit 100% but not yet ready state.
 - Add guarded command-only retry after an explicit remote-state warning; preserve the original connection snapshot and redact command output from copied diagnostics.
 - Add temporary in-memory credential prompts for the selected server and jump hosts when saved credentials are unavailable; credentials are cleared after use and never written by this flow.

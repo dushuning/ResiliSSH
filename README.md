@@ -197,7 +197,7 @@ End-to-end tests run against a throwaway `sshd` on `127.0.0.1` (no root, your `~
 
 **Translations** use the Chinese source text as the key (gettext style): `t("开始上传")` → `src/i18n/en.ts`. To add a language, add a dictionary next to `en.ts`; backend messages use `tr!(zh, en)` in `src-tauri/core/src/i18n.rs`.
 
-Contributions are welcome — please open an issue to discuss larger changes first. See [ROADMAP.md](./ROADMAP.md) for direction and [CHANGELOG.md](./CHANGELOG.md) for history.
+Contributions are welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md), and please open an issue to discuss larger changes first. Security problems are reported privately: [SECURITY.md](./SECURITY.md). See [ROADMAP.md](./ROADMAP.md) for direction and [CHANGELOG.md](./CHANGELOG.md) for history.
 
 ## License
 

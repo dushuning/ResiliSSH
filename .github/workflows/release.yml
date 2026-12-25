@@ -1,0 +1,84 @@
+name: Release
+
+# 推送形如 v2.1.0 的标签时构建两种架构的安装包，并生成一个「草稿」Release：
+# 安装包、校验和、从 CHANGELOG.md 摘出的说明都已填好，由人检查后点发布。
+# 不会自动公开任何东西。
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Apple 芯片的 runner；Intel 版在同一台机器上交叉编译。
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # 标签、应用版本号、变更记录三者必须一致，否则安装包的文件名和内容对不上。
+      - name: Check version
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          app="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          if [[ "$app" != "$version" ]]; then
+            echo "::error::标签是 $GITHUB_REF_NAME，但 tauri.conf.json 里的版本是 $app"; exit 1
+          fi
+          # 取出 CHANGELOG.md 里这个版本的一节（到下一个二级标题为止）。
+          awk -v v="$version" '
+            /^## \[/ { printing = index($0, "## [" v "]") == 1; next }
+            printing { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "::error::CHANGELOG.md 里没有 [$version] 这一节（发布前把 [Unreleased] 改成版本号和日期）"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: release
+
+      # 构建脚本会试运行 Intel 版的命令行工具，Apple 芯片上需要系统的转译层；已安装时这一步什么也不做。
+      - name: Ensure Rosetta
+        run: softwareupdate --install-rosetta --agree-to-license || true
+
+      - name: Build installers
+        run: scripts/build-app.sh all
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          {
+            cat "$RUNNER_TEMP/notes.md"
+            printf '\n### SHA-256\n\n```\n'
+            cat "src-tauri/target/dist/ResiliSSH_${VERSION}_SHA256.txt"
+            printf '```\n'
+          } > "$RUNNER_TEMP/body.md"
+          gh release create "$GITHUB_REF_NAME" \
+            --draft --verify-tag \
+            --title "ResiliSSH $VERSION" \
+            --notes-file "$RUNNER_TEMP/body.md" \
+            src-tauri/target/dist/ResiliSSH_"${VERSION}"_*.dmg \
+            src-tauri/target/dist/ResiliSSH_"${VERSION}"_SHA256.txt
