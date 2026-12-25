@@ -30,6 +30,8 @@
 - The "Reuse" button on history rows can be reached with the keyboard.
 
 ### Changed
+- Smaller app binary (about 18% on Apple Silicon: 7.6 MB → 6.2 MB): unused framework features and commands are no longer compiled in, and the build optimises for size. Transfer speed is unchanged in the new unthrottled benchmark.
+- `scripts/bench-local.sh`: an unthrottled loopback benchmark that shows the engine's own overhead, which the weak-network benchmark (limited to a few Mbit/s) cannot reveal.
 - Rust code is formatted with rustfmt and lint-clean under clippy; CI enforces both.
 - Replace independent transfer/command booleans with a discriminated task lifecycle. Progress events now expose connecting, transfer, verification, commit and command phases, including an explicit 100% but not yet ready state.
 - Add guarded command-only retry after an explicit remote-state warning; preserve the original connection snapshot and redact command output from copied diagnostics.

@@ -16,7 +16,10 @@ crate-type = ["lib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# 关掉默认功能，只留用得到的：wry（窗口与网页视图）和 compression（内嵌的前端资源压缩存放）。
+# 去掉的 dynamic-acl（运行时增删权限，本应用的权限在构建时就定死了）、common-controls-v6 / x11 / dbus
+# （Windows、Linux 专用）都不影响 macOS 上的行为，只是让二进制更小。
+tauri = { version = "2", default-features = false, features = ["wry", "compression"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
@@ -34,5 +37,8 @@ libc = "0.2"
 panic = "abort"
 codegen-units = 1
 lto = true
-opt-level = "s"
+# "z" 比 "s" 再小约 12%。用 scripts/bench-local.sh 实测两者的传输速度在误差范围内：
+# 耗时的部分在 OpenSSL 的汇编实现和磁盘、网络往返上，不在受这个开关影响的代码里。
+# 调整引擎的热点路径之后应当重测一次。
+opt-level = "z"
 strip = true
