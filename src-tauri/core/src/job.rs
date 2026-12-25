@@ -9,7 +9,6 @@ use crate::checkpoint::{
     CheckpointStatus, UploadCheckpoint,
 };
 use crate::command_error::CommandError;
-use crate::connection::{build_connection_config, ConnectionRequest};
 use crate::download_checkpoint::{
     list_download_checkpoints, remove_download_checkpoint, save_download_checkpoint,
     DownloadCheckpoint,
@@ -21,12 +20,24 @@ use crate::sftp::{
 use crate::{staging_cleanup, storage, tr};
 use std::path::PathBuf;
 
+/// 续传时发现源文件已经不是断点记录的那个（大小或修改时间变了）怎么办。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChangedSource {
+    /// 报错，让用户决定。图形界面用它：悄悄丢掉已传的进度会让人措手不及。
+    Refuse,
+    /// 当作新任务从头传。命令行用它：脚本里重新构建后再执行同一条命令，要传的就是新文件。
+    StartOver,
+}
+
 /// 一次传输要传什么：连接、两端路径，以及用户是否要求忽略断点从头重传。
 pub struct TransferSpec<'a> {
-    pub connection: &'a ConnectionRequest,
+    pub config: &'a ConnectionConfig,
+    /// 用户填写的私钥路径原样记进断点（界面恢复表单时用），不用解析后的绝对路径。
+    pub key_path: Option<&'a str>,
     pub local_path: &'a str,
     pub remote_path: &'a str,
     pub force_overwrite: bool,
+    pub changed_source: ChangedSource,
 }
 
 /// 上传的开始方案。
@@ -89,11 +100,10 @@ pub fn plan_upload(spec: &TransferSpec<'_>) -> Result<UploadPlan, CommandError> 
     }
     let resolved_remote_path =
         sftp::resolve_remote_path(spec.remote_path, &local_path).map_err(|e| e.to_string())?;
-    // 统一入口：校验主机与用户名、解析认证方式、展开跳板机链并检查层数。
-    let config = build_connection_config(spec.connection)?;
+    let config = spec.config.clone();
     let (file_size, local_mtime) = file_fingerprint(&local_path)?;
 
-    let connection = spec.connection;
+    let connection = spec.config;
     let existing = list_checkpoints().into_iter().find(|cp| {
         cp.host == connection.host
             && cp.port == connection.port
@@ -105,6 +115,9 @@ pub fn plan_upload(spec: &TransferSpec<'_>) -> Result<UploadPlan, CommandError> 
                 file_name_of(spec.local_path),
             )
     });
+    let source_unchanged = |cp: &UploadCheckpoint| {
+        cp.file_size == file_size && cp.local_mtime.is_none_or(|saved| saved == local_mtime)
+    };
     let resume = !spec.force_overwrite
         && existing.as_ref().is_some_and(|cp| {
             cp.local_path == spec.local_path
@@ -114,6 +127,7 @@ pub fn plan_upload(spec: &TransferSpec<'_>) -> Result<UploadPlan, CommandError> 
                     cp.file_size,
                     cp.failure_reason.as_deref(),
                 )
+                && (spec.changed_source == ChangedSource::Refuse || source_unchanged(cp))
         });
 
     let resumed = existing.as_ref().filter(|_| resume);
@@ -152,7 +166,7 @@ pub fn plan_upload(spec: &TransferSpec<'_>) -> Result<UploadPlan, CommandError> 
         port: connection.port,
         username: connection.username.clone(),
         auth_kind: auth_kind_of(&config),
-        key_path: connection.key_path.clone(),
+        key_path: spec.key_path.map(str::to_string),
         file_size,
         local_mtime: Some(local_mtime),
         uploaded_bytes: resumed.map_or(0, |cp| trusted_bytes(cp.verified_bytes, cp.uploaded_bytes)),
@@ -215,9 +229,9 @@ pub fn plan_download(spec: &TransferSpec<'_>) -> Result<DownloadPlan, CommandErr
     let file_name = remote_file_name(&remote_path).map_err(CommandError::from)?;
     let resolved_local_path =
         resolve_local_path(spec.local_path, &file_name).map_err(CommandError::from)?;
-    let config = build_connection_config(spec.connection)?;
+    let config = spec.config.clone();
 
-    let connection = spec.connection;
+    let connection = spec.config;
     let existing = list_download_checkpoints().into_iter().find(|cp| {
         path_matches_checkpoint(
             &cp.local_path,
@@ -249,7 +263,7 @@ pub fn plan_download(spec: &TransferSpec<'_>) -> Result<DownloadPlan, CommandErr
         port: connection.port,
         username: connection.username.clone(),
         auth_kind: auth_kind_of(&config),
-        key_path: connection.key_path.clone(),
+        key_path: spec.key_path.map(str::to_string),
         // 文件大小和修改时间要连上服务器才知道：新下载先记 0，由引擎在第一次连接后填上。
         file_size: resumed.map_or(0, |cp| cp.file_size),
         remote_mtime: resumed.and_then(|cp| cp.remote_mtime),
@@ -331,39 +345,34 @@ mod tests {
         }
     }
 
-    fn connection() -> ConnectionRequest {
-        ConnectionRequest {
+    fn connection() -> ConnectionConfig {
+        ConnectionConfig {
             host: "prod.example.com".into(),
             port: 22,
             username: "deploy".into(),
-            auth_type: "password".into(),
-            password: Some("secret".into()),
-            key_path: None,
-            key_passphrase: None,
+            auth: AuthMethod::Password("secret".into()),
             jump: None,
         }
     }
 
     fn spec<'a>(
-        connection: &'a ConnectionRequest,
+        config: &'a ConnectionConfig,
         local: &'a str,
         remote: &'a str,
         force: bool,
     ) -> TransferSpec<'a> {
         TransferSpec {
-            connection,
+            config,
+            key_path: None,
             local_path: local,
             remote_path: remote,
             force_overwrite: force,
+            changed_source: ChangedSource::Refuse,
         }
     }
 
     /// 模拟「传到一半暂停」：开始一个任务，再把一部分进度写进它的断点。
-    fn paused_upload(
-        connection: &ConnectionRequest,
-        local: &str,
-        remote: &str,
-    ) -> UploadCheckpoint {
+    fn paused_upload(connection: &ConnectionConfig, local: &str, remote: &str) -> UploadCheckpoint {
         let mut plan = plan_upload(&spec(connection, local, remote, false)).unwrap();
         plan.commit().unwrap();
         let mut checkpoint = plan.checkpoint;
@@ -464,6 +473,20 @@ mod tests {
             list_checkpoints().len(),
             1,
             "the checkpoint is left for the user to decide"
+        );
+
+        // 命令行的规则：同一条命令在文件重新生成后再执行，要传的就是新文件，从头开始而不是报错。
+        let mut restart = spec(&connection, &big, "/srv/releases/big.tar", false);
+        restart.changed_source = ChangedSource::StartOver;
+        let mut plan =
+            plan_upload(&restart).expect("a changed file starts over on the command line");
+        assert!(!plan.resume);
+        assert_eq!(plan.checkpoint.file_size, 5000);
+        plan.commit().unwrap();
+        assert_eq!(
+            list_checkpoints().len(),
+            1,
+            "the stale checkpoint was superseded"
         );
     }
 

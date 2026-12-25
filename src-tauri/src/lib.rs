@@ -7,7 +7,7 @@ use resiliss_core::connection::{
     build_connection_config, build_jump_config, ConnectionRequest, HostKeyRequest,
     TrustHostKeyRequest,
 };
-use resiliss_core::job::{self, DownloadPlan, TransferSpec, UploadPlan};
+use resiliss_core::job::{self, ChangedSource, DownloadPlan, TransferSpec, UploadPlan};
 use resiliss_core::probe::{
     ProbeDownloadRequest, ProbeUploadRequest, RemoteDownloadProbe, RemoteUploadProbe,
 };
@@ -785,11 +785,16 @@ fn start_upload(
     // 这次传输对应哪份断点、接着传还是从头来、要不要取代别的断点，都由核心库决定（job 模块）。
     // 所有可能失败的检查都在 plan 里完成；之后才写断点、置 is_running——否则出错时没有工作线程
     // 来复位状态，此后每次开始都会报「已有任务在进行中」。
+    // 统一入口：校验主机与用户名、解析认证方式、展开跳板机链并检查层数。
+    let config = build_connection_config(&request.connection)?;
     let mut plan = job::plan_upload(&TransferSpec {
-        connection: &request.connection,
+        config: &config,
+        key_path: request.connection.key_path.as_deref(),
         local_path: &request.local_path,
         remote_path: &request.remote_path,
         force_overwrite: request.force_overwrite.unwrap_or(false),
+        // 源文件变了时报错让用户决定，不悄悄丢掉已传的进度。
+        changed_source: ChangedSource::Refuse,
     })?;
     let stale_remote_part = plan.commit()?;
     let UploadPlan {
@@ -893,11 +898,16 @@ fn start_download(
     )?;
 
     // 与上传相同：开始方案由核心库决定，全部检查通过后才落盘。
+    // 统一入口：校验主机与用户名、解析认证方式、展开跳板机链并检查层数。
+    let config = build_connection_config(&request.connection)?;
     let mut plan = job::plan_download(&TransferSpec {
-        connection: &request.connection,
+        config: &config,
+        key_path: request.connection.key_path.as_deref(),
         local_path: &request.local_path,
         remote_path: &request.remote_path,
         force_overwrite: request.force_overwrite.unwrap_or(false),
+        // 源文件变了时报错让用户决定，不悄悄丢掉已传的进度。
+        changed_source: ChangedSource::Refuse,
     })?;
     plan.commit()?;
     let DownloadPlan {

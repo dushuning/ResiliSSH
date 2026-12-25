@@ -1239,21 +1239,22 @@ impl crate::runner::TransferObserver for RecordingObserver {
 /// 这段流程以前写在界面的命令里，只能在真实窗口里手动验证。
 #[test]
 fn e2e_runner_drives_start_cancel_resume_and_finish_without_a_window() {
-    use crate::job::{plan_download, plan_upload, TransferSpec};
+    use crate::job::{plan_download, plan_upload, ChangedSource, TransferSpec};
     use crate::runner::{run_transfer, status, Download, RunOptions, TransferControls, Upload};
 
     let _guard = serial();
     let Some(env) = env("runner") else {
         return;
     };
-    let connection = connection_request(&env);
     let local = env.work.join("local/runner.bin");
     std::fs::write(&local, sample_bytes(FILE_SIZE, 118)).unwrap();
     let local_str = local.to_string_lossy().to_string();
     let remote = env.work.join("remote/runner.bin");
     let remote_str = remote.to_string_lossy().to_string();
     let upload_spec = TransferSpec {
-        connection: &connection,
+        config: &env.config,
+        key_path: None,
+        changed_source: ChangedSource::Refuse,
         local_path: &local_str,
         remote_path: &remote_str,
         force_overwrite: false,
@@ -1334,7 +1335,9 @@ fn e2e_runner_drives_start_cancel_resume_and_finish_without_a_window() {
     let back = env.work.join("local/runner-back.bin");
     let back_str = back.to_string_lossy().to_string();
     let mut plan = plan_download(&TransferSpec {
-        connection: &connection,
+        config: &env.config,
+        key_path: None,
+        changed_source: ChangedSource::Refuse,
         local_path: &back_str,
         remote_path: &remote_str,
         force_overwrite: false,

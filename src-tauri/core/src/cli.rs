@@ -2,20 +2,18 @@
 //!
 //! 图形界面适合手动传文件；脚本、CI、远程登录的机器上需要的是一条能写进脚本的命令，
 //! 并且要有同样的保证——断线自动重连、从断点接着传、传完校验、校验通过才替换目标。
-//! 这里只做参数解析、凭据来源、断点文件的安置和终端输出，传输本身完全交给 `sftp` 模块。
+//! 这里只做参数解析、凭据来源、断点文件的安置和终端输出；接着传还是从头来（`job`）、
+//! 传输的运行与收尾（`runner`）都和图形界面是同一份代码。
 
-use crate::checkpoint::{
-    clear_checkpoint, file_fingerprint, load_checkpoint, save_checkpoint, AuthKind,
-    CheckpointStatus, UploadCheckpoint,
-};
-use crate::download_checkpoint::{
-    clear_download_checkpoint, load_download_checkpoint, save_download_checkpoint,
-    DownloadCheckpoint,
-};
+use crate::checkpoint::AuthKind;
+use crate::job::{self, ChangedSource, TransferSpec};
 use crate::profiles::{list_profiles, profile_secrets};
+use crate::runner::{
+    run_transfer, status, Direction, Download, RetryNotice, RunOptions, TransferControls,
+    TransferObserver, TransferUpdate, Upload,
+};
 use crate::sftp::{
-    self, AbortHandles, AuthMethod, ConnectError, ConnectionConfig, DownloadCallbacks,
-    UploadCallbacks, DEFAULT_CONNECTIONS, MAX_CONNECTIONS,
+    self, AuthMethod, ConnectError, ConnectionConfig, DEFAULT_CONNECTIONS, MAX_CONNECTIONS,
 };
 use crate::{activity, storage, tr};
 use sha2::{Digest, Sha256};
@@ -536,10 +534,11 @@ fn use_task_checkpoint_dir(
     dir
 }
 
-fn auth_kind(config: &ConnectionConfig) -> (AuthKind, Option<String>) {
+/// 断点里记录的私钥路径（密码登录时没有）。
+fn key_path_of(config: &ConnectionConfig) -> Option<&str> {
     match &config.auth {
-        AuthMethod::Password(_) => (AuthKind::Password, None),
-        AuthMethod::PrivateKey { key_path, .. } => (AuthKind::PrivateKey, Some(key_path.clone())),
+        AuthMethod::Password(_) => None,
+        AuthMethod::PrivateKey { key_path, .. } => Some(key_path),
     }
 }
 
@@ -611,6 +610,79 @@ fn announce_retry(message: &str) {
     eprintln!("\n{message}");
 }
 
+/// 命令行这一侧在一次传输里做的事：刷新进度行、打印重连原因，并记下失败时的说明。
+/// 历史、系统通知是图形界面的事，这里不需要。
+struct TerminalObserver {
+    progress: ProgressLine,
+    failure: Mutex<Option<String>>,
+}
+
+impl TransferObserver for TerminalObserver {
+    fn update(&self, update: TransferUpdate) {
+        match update.status.as_str() {
+            status::FAILED | status::CANCELLED => {
+                *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(update.message);
+            }
+            // 重连的原因由 retry 单独打印一行；「完成」由调用方在收尾时输出。
+            status::RETRYING | status::STALLED | status::COMPLETED => {}
+            phase => self
+                .progress
+                .update(update.transferred_bytes, update.total_bytes, phase),
+        }
+    }
+
+    fn retry(&self, notice: RetryNotice) {
+        announce_retry(&notice.message);
+    }
+
+    fn notify(&self, _title: &str, _body: &str) {}
+}
+
+/// 用与图形界面相同的开始方案和传输流程跑完一个文件，返回失败时的说明。
+/// 命令行的断点放在这个任务自己的目录里（见 use_task_checkpoint_dir），所以方案只会看到自己的断点。
+fn run_job<D: Direction>(
+    options: RunOptions,
+    checkpoint: D::Checkpoint,
+) -> (Arc<Mutex<D::Checkpoint>>, Result<(), String>) {
+    let checkpoint = Arc::new(Mutex::new(checkpoint));
+    let observer = Arc::new(TerminalObserver {
+        progress: ProgressLine::new(),
+        failure: Mutex::new(None),
+    });
+    let finished = run_transfer::<D>(
+        options,
+        TransferControls::default(),
+        checkpoint.clone(),
+        observer.clone(),
+    );
+    observer.progress.finish();
+    let outcome = if finished {
+        Ok(())
+    } else {
+        Err(observer
+            .failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| tr!("传输未完成", "The transfer did not finish").into()))
+    };
+    (checkpoint, outcome)
+}
+
+fn run_options(config: &ConnectionConfig, options: &Options, resume: bool) -> RunOptions {
+    RunOptions {
+        config: config.clone(),
+        local_path: String::new(),
+        remote_path: String::new(),
+        resume,
+        strict_chunk_verify: !options.fast,
+        connections: options.connections.unwrap_or(DEFAULT_CONNECTIONS),
+        // 命令行不写历史、不发系统通知。
+        report_per_file: false,
+        stale_remote_part: None,
+    }
+}
+
 fn put_file(
     config: &ConnectionConfig,
     local: &str,
@@ -630,89 +702,35 @@ fn put_file(
         ));
     }
     let local_str = local_path.to_string_lossy().to_string();
-    let resolved_remote =
-        sftp::resolve_remote_path(remote, &local_path).map_err(|e| e.to_string())?;
     let checkpoint_dir = use_task_checkpoint_dir("put", config, remote, &local_str);
-    let (file_size, mtime) = file_fingerprint(&local_path)?;
 
-    // 上次的断点还对得上（同一个文件、没改过、进度可用）就接着传，否则从头开始。
-    let resumable = load_checkpoint().ok().flatten().filter(|cp| {
-        !options.force
-            && cp.local_path == local_str
-            && cp.file_size == file_size
-            && cp.local_mtime == Some(mtime)
-            && crate::resume::can_resume_from(
-                cp.verified_bytes,
-                cp.file_size,
-                cp.failure_reason.as_deref(),
-            )
-    });
-    let resume = resumable.is_some();
-    let (kind, key_path) = auth_kind(config);
-    let checkpoint = match resumable {
-        Some(cp) => UploadCheckpoint {
-            status: CheckpointStatus::InProgress,
-            failure_reason: None,
-            ..cp
+    // 接着传还是从头来，与图形界面用同一套规则判断；只是源文件变了时不报错，直接从头传。
+    let mut plan = job::plan_upload(&TransferSpec {
+        config,
+        key_path: key_path_of(config),
+        local_path: &local_str,
+        remote_path: remote,
+        force_overwrite: options.force,
+        changed_source: ChangedSource::StartOver,
+    })
+    .map_err(|e| e.to_string())?;
+    let stale_remote_part = plan.commit()?;
+    let (checkpoint, outcome) = run_job::<Upload>(
+        RunOptions {
+            local_path: local_str,
+            remote_path: remote.to_string(),
+            stale_remote_part,
+            ..run_options(config, options, plan.resume)
         },
-        None => UploadCheckpoint {
-            local_path: local_str.clone(),
-            remote_path: resolved_remote,
-            host: config.host.clone(),
-            port: config.port,
-            username: config.username.clone(),
-            auth_kind: kind,
-            key_path,
-            file_size,
-            local_mtime: Some(mtime),
-            // 新传输一律先写临时文件，校验通过后再替换目标。
-            staged: true,
-            ..Default::default()
-        },
-    };
-    save_checkpoint(&checkpoint)?;
-    let checkpoint = Arc::new(Mutex::new(checkpoint));
-
-    let progress = Arc::new(ProgressLine::new());
-    let line = progress.clone();
-    let result = sftp::upload_with_resume(
-        config.clone(),
-        &local_path,
-        remote,
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(!resume)),
-        Arc::new(AtomicBool::new(!options.fast)),
-        Arc::new(AbortHandles::default()),
-        checkpoint.clone(),
-        UploadCallbacks {
-            on_progress: Box::new(move |done, total, status, _retries| {
-                line.update(done, total, status)
-            }),
-            on_retry: Box::new(|_count, _delay, message| announce_retry(message)),
-            on_activity: Box::new(|| {}),
-        },
-        options.connections.unwrap_or(DEFAULT_CONNECTIONS),
+        plan.checkpoint,
     );
-    progress.finish();
-
-    let final_remote = checkpoint
+    outcome?;
+    // 传完了：这个任务的断点目录不再需要。
+    let _ = std::fs::remove_dir_all(&checkpoint_dir);
+    Ok(checkpoint
         .lock()
         .map(|cp| cp.remote_path.clone())
-        .unwrap_or_default();
-    match result {
-        Ok(_verification) => {
-            clear_checkpoint()?;
-            let _ = std::fs::remove_dir(&checkpoint_dir);
-            Ok(final_remote)
-        }
-        Err(err) => {
-            // 留下断点：重新执行同一条命令时从这里继续。
-            if let Ok(cp) = checkpoint.lock() {
-                let _ = save_checkpoint(&cp);
-            }
-            Err(err.to_string())
-        }
-    }
+        .unwrap_or_default())
 }
 
 fn get_file(
@@ -730,87 +748,31 @@ fn get_file(
     }
     let checkpoint_dir = use_task_checkpoint_dir("get", config, remote, &local_str);
 
-    // 远端文件是否还是断点记录的那一个，由引擎在连接后核对；这里只看进度本身是否可用。
-    let resumable = load_download_checkpoint().ok().flatten().filter(|cp| {
-        !options.force
-            && crate::resume::can_resume_from(
-                cp.verified_bytes,
-                cp.file_size,
-                cp.failure_reason.as_deref(),
-            )
-    });
-    let resume = resumable.is_some();
-    let (kind, key_path) = auth_kind(config);
-    let checkpoint = match resumable {
-        Some(cp) => DownloadCheckpoint {
-            status: CheckpointStatus::InProgress,
-            failure_reason: None,
-            ..cp
+    // 远端文件是否还是断点记录的那一个，由引擎在连接后核对；方案只看进度本身是否可用。
+    let mut plan = job::plan_download(&TransferSpec {
+        config,
+        key_path: key_path_of(config),
+        local_path: &local_str,
+        remote_path: remote,
+        force_overwrite: options.force,
+        changed_source: ChangedSource::StartOver,
+    })
+    .map_err(|e| e.to_string())?;
+    plan.commit()?;
+    let (checkpoint, outcome) = run_job::<Download>(
+        RunOptions {
+            local_path: local_str,
+            remote_path: plan.checkpoint.remote_path.clone(),
+            ..run_options(config, options, plan.resume)
         },
-        None => DownloadCheckpoint {
-            // 命令行的断点在各任务自己的目录里，用固定文件名（空 id）。
-            id: String::new(),
-            local_path: local_str.clone(),
-            remote_path: remote.to_string(),
-            host: config.host.clone(),
-            port: config.port,
-            username: config.username.clone(),
-            auth_kind: kind,
-            key_path,
-            file_size: 0,
-            remote_mtime: None,
-            downloaded_bytes: 0,
-            verified_bytes: 0,
-            retry_count: 0,
-            failure_reason: None,
-            status: CheckpointStatus::InProgress,
-            staged: true,
-            all_chunks_verified: false,
-            done_ranges: Default::default(),
-        },
-    };
-    save_download_checkpoint(&checkpoint)?;
-    let checkpoint = Arc::new(Mutex::new(checkpoint));
-
-    let progress = Arc::new(ProgressLine::new());
-    let line = progress.clone();
-    let result = sftp::download_with_resume(
-        config.clone(),
-        remote,
-        &local_str,
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(!resume)),
-        Arc::new(AtomicBool::new(!options.fast)),
-        Arc::new(AbortHandles::default()),
-        checkpoint.clone(),
-        DownloadCallbacks {
-            on_progress: Box::new(move |done, total, status, _retries| {
-                line.update(done, total, status)
-            }),
-            on_retry: Box::new(|_count, _delay, message| announce_retry(message)),
-            on_activity: Box::new(|| {}),
-        },
-        options.connections.unwrap_or(DEFAULT_CONNECTIONS),
+        plan.checkpoint,
     );
-    progress.finish();
-
-    let final_local = checkpoint
+    outcome?;
+    let _ = std::fs::remove_dir_all(&checkpoint_dir);
+    Ok(checkpoint
         .lock()
         .map(|cp| cp.local_path.clone())
-        .unwrap_or_default();
-    match result {
-        Ok(_verification) => {
-            clear_download_checkpoint()?;
-            let _ = std::fs::remove_dir(&checkpoint_dir);
-            Ok(final_local)
-        }
-        Err(err) => {
-            if let Ok(cp) = checkpoint.lock() {
-                let _ = save_download_checkpoint(&cp);
-            }
-            Err(err.to_string())
-        }
-    }
+        .unwrap_or_default())
 }
 
 /// `--verbose` 时把引擎的日志（连接、重连、续传位置等）打到终端。
