@@ -1,6 +1,6 @@
 import { retryPostCommand } from "./app/result";
 import { commandFailureOf } from "./app/ipcErrors";
-import { transferEventRouter, taskEvents, commandEvents, type TaskEventIdentity } from "./app/taskEvents";
+import { transferEventRouter, commandEvents, type TaskEventIdentity } from "./app/taskEvents";
 import { invalidateSelectionRequest } from "./app/selectionRequest";
 import { setupSelectionReview } from "./app/selectionReview";
 import { configureServerDraftSave, rememberServerDraft, resolveServerDraft, serverDraftProfileId, updateDraftIndicator } from "./app/serverDraft";
@@ -11,29 +11,31 @@ import { copyText, type ActivityEntry, type LogFilter } from "./ui/activityLog";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import { clarifyTransferError } from "./app/backendText";
+import { requestCancel } from "./app/cancelFlow";
+import { handleCloseRequest } from "./app/closeFlow";
 import { appendConsoleLine, commandStorageKey, openCommandMenu, toggleSavedCommand, updateSaveCommandButton } from "./app/command";
 import { connectionPayload, forgetJumpSecrets, prepareConnection, rememberForSession, setConnectionStatus, updateAuthFields, updateAuthHintVisibility, updateConnectionSummary } from "./app/connection";
 import { COPY_FEEDBACK_MS, DEFAULT_SSH_PORT, PAGE_ORDER } from "./app/constants";
 import { closeConfirm, showConfirm } from "./app/dialogs";
-import { activityLog, appVersion, useServerBtn, authTypeSelect, blockMap, bookmarkBtn, browseRemoteBtn, cancelBtn, changeFileBtn, clearCheckpointBtn, commandMenu, commandMenuBtn, confirmCancel, confirmOk, confirmOverlay, copyLogBtn, copyReceiptBtn, deleteProfileBtn, editServerBtn, forceOverwriteInput, hostInput, hostSelect, jumpProfileSelect, keyPassphraseInput, keyPathInput, languageHint, localPathInput, miniTransfer, newServerBtn, passwordInput, pathMenu, pathMenuBtn, pickFolderBtn, portInput, postCommandInput, profileNameInput, profileSelect, rememberSecretsInput, remoteBrowseCancelNewDirBtn, remoteBrowseCloseBtn, remoteBrowseCreateDirBtn, remoteBrowseCopyPathBtn, remoteBrowseGoBtn, remoteBrowseRefreshBtn, remoteBrowseNewDirBtn, remoteBrowseNewDirName, remoteBrowseOverlay, remoteBrowsePath, remoteBrowseSelectDirBtn, remoteBrowseUpBtn, remotePathInput, resultBackBtn, resultCard, saveCommandBtn, saveProfileBtn, saveReceiptBtn, statusText, testConnBtn, transferBtn, usernameInput, viewLogBtn } from "./app/dom";
-import { describeError, fileNameOf, floorPercent, formatBytes } from "./app/format";
-import { clearCheckpointFor, renderHistory, loadHistory, refreshCheckpointFromDisk, restoreActiveCheckpoint, resumePendingTransfer } from "./app/history";
+import { activityLog, appVersion, useServerBtn, authTypeSelect, bookmarkBtn, browseRemoteBtn, cancelBtn, changeFileBtn, clearCheckpointBtn, commandMenu, commandMenuBtn, confirmCancel, confirmOk, confirmOverlay, copyLogBtn, copyReceiptBtn, deleteProfileBtn, editServerBtn, forceOverwriteInput, hostInput, hostSelect, jumpProfileSelect, keyPassphraseInput, keyPathInput, languageHint, localPathInput, miniTransfer, newServerBtn, passwordInput, pathMenu, pathMenuBtn, pickFolderBtn, portInput, postCommandInput, profileNameInput, profileSelect, rememberSecretsInput, remoteBrowseCancelNewDirBtn, remoteBrowseCloseBtn, remoteBrowseCreateDirBtn, remoteBrowseCopyPathBtn, remoteBrowseGoBtn, remoteBrowseRefreshBtn, remoteBrowseNewDirBtn, remoteBrowseNewDirName, remoteBrowseOverlay, remoteBrowsePath, remoteBrowseSelectDirBtn, remoteBrowseUpBtn, remotePathInput, resultBackBtn, resultCard, saveCommandBtn, saveProfileBtn, saveReceiptBtn, statusText, testConnBtn, transferBtn, usernameInput, viewLogBtn } from "./app/dom";
+import { describeError } from "./app/format";
+import { clearCheckpointFor, renderHistory, loadHistory, refreshCheckpointFromDisk } from "./app/history";
 import { showPage } from "./app/nav";
 import { isQueueSelection, removeSelectedPath, openPathMenu, pickLocalFolders, pickLocalPaths, setupDragDrop, toggleBookmark, updateDropZoneState, updateResolvedPathHint } from "./app/paths";
 import { clearLastProbe, clearProbeResult, invalidateProbeOnEdit, runBackgroundProbe, updateTransferStatePanel } from "./app/probe";
-import { setBadge, setProgressState, setStatus, showTransferStatus, syncMapLegend } from "./app/progress";
-import { offerSavedBatchOnLaunch, startQueueFlow } from "./app/queue";
+import { setStatus } from "./app/progress";
+import { startQueueFlow } from "./app/queue";
 import { clearSavedBatch } from "./app/savedBatch";
 import { applyRemoteBrowseSelection, applyRemoteDownloadPicks, closeRemoteBrowseOverlay, createRemoteBrowseDir, hideRemoteBrowseNewDirForm, loadRemoteBrowseDir, openRemoteBrowseDialog, remoteBrowsePicked, setRemoteBrowseStatus, showRemoteBrowseNewDirForm, updateRemoteBrowseModeUi } from "./app/remoteBrowse";
-import { applyHostSelection, applyProfile, defaultProfileName, restoreLastServer, renderServerList, loadHosts, loadProfiles, setJumpSelection, startNewServer } from "./app/servers";
+import { startupSequence } from "./app/startup";
+import { applyHostSelection, applyProfile, defaultProfileName, renderServerList, loadHosts, loadProfiles, setJumpSelection, startNewServer } from "./app/servers";
 import { applyParallelConnections, applyThemePreference, initLanguagePreference, initParallelConnections, initThemePreference } from "./app/settings";
 import { copyReceipt, saveReceipt } from "./app/receipt";
-import { isBusy, state, transitionTask } from "./app/state";
-import { clearStartPhase, getActiveCheckpoint, getTransferredBytes, handleProgressUpdate, handleRetryEvent, isDownloadMode, setTransferring, showStartPhase, showTransferView, startDownloadFlow, startUploadFlow, syncBusyLock, updateModeHint, updateTransferButtonLabel, updateTransferDirectionUI } from "./app/transfer";
-import { ConnectionProfile, DownloadCheckpoint, DownloadProgressEvent, DownloadRetryEvent, PageId, ThemePreference, TransferDirection, UploadCheckpoint, UploadProgressEvent, UploadRetryEvent } from "./app/types";
+import { isBusy, state } from "./app/state";
+import { clearStartPhase, getActiveCheckpoint, handleProgressUpdate, handleRetryEvent, isDownloadMode, setTransferring, showStartPhase, showTransferView, startDownloadFlow, startUploadFlow, syncBusyLock, updateModeHint, updateTransferButtonLabel, updateTransferDirectionUI } from "./app/transfer";
+import { ConnectionProfile, DownloadProgressEvent, DownloadRetryEvent, PageId, ThemePreference, TransferDirection, UploadProgressEvent, UploadRetryEvent } from "./app/types";
 
 // 先告诉后端界面语言：之后后端生成的错误信息、活动日志都按这个语言输出。
 void invoke("set_language", { language: language() }).catch(() => {
@@ -607,51 +609,7 @@ document.addEventListener("keydown", (event) => {
 });
 
 
-cancelBtn.addEventListener("click", () => {
-  if (state.commandRunning) {
-    cancelBtn.disabled = true;
-    cancelBtn.textContent = t("停止中…");
-    transitionTask({ type: "cancel", requested: true });
-    void invoke("cancel_remote_command").catch((error) => {
-      if (!state.commandRunning) return;
-      transitionTask({ type: "cancel", requested: false });
-      cancelBtn.disabled = false;
-      cancelBtn.textContent = t("停止命令");
-      setStatus(describeError(error), "error");
-      console.warn("command_cancel_failed", { error });
-    });
-    return;
-  }
-  if (state.cancelInFlight) return;
-  if (!state.isTransferring && !state.activeQueue) return;
-
-  cancelBtn.disabled = true;
-  cancelBtn.textContent = t("取消中…");
-  setBadge(t("取消中"), "retrying");
-  // 批量：无论当前文件能否被取消，都不再开始后面的文件。也覆盖「取消发出时当前文件刚好传完」的情况。
-  if (state.activeQueue) state.queueCancelRequested = true;
-  // 批量的文件间隙（上一个已结束、下一个还在预检）没有后端任务可取消，置好标记即可，
-  // 队列会在启动下一个文件前停下。
-  if (!state.isTransferring) return;
-
-  transitionTask({ type: "cancel", requested: true });
-  setStatus(t("正在取消…"));
-
-  const cmd = state.runDirection === "download" ? "cancel_download" : "cancel_upload";
-  void invoke(cmd).catch((error) => {
-    transitionTask({ type: "cancel", requested: false });
-    // 取消被后端拒绝，最常见的原因是当前文件刚好传完、已经没有任务可取消。批量的取消意图不能
-    // 因此撤销：拒绝若先于「完成」事件到达，清掉标记会让批量接着传下一个文件，与用户的操作相反。
-    // 标记留给队列在启动下一个文件前兑现；当前文件若确实还在传，把按钮还给用户重试。
-    if (state.isTransferring) {
-      cancelBtn.disabled = false;
-      cancelBtn.textContent = t("取消传输");
-    }
-    console.warn("transfer_cancel_rejected", { command: cmd, batch: state.activeQueue !== null, error });
-    // 批量已确定会停下时，「当前没有进行中的上传」对用户只是噪音，不必显示成错误。
-    if (!state.activeQueue) setStatus(describeError(error), "error");
-  });
-});
+cancelBtn.addEventListener("click", requestCancel);
 
 
 clearCheckpointBtn.addEventListener("click", () => {
@@ -661,127 +619,7 @@ clearCheckpointBtn.addEventListener("click", () => {
 });
 
 
-// 连点关闭只共享一次确认；后端空闲不代表前端队列/预检已经结束。
-let closeRequested = false;
-void listen("transfer-close-requested", async () => {
-  if (closeRequested) return;
-  closeRequested = true;
-  try {
-    if (isBusy()) {
-      const body = state.commandRunning
-        ? t("关闭将断开命令连接，但远端命令可能仍在运行。请核对服务器上的结果，不要直接重复执行。")
-        : t("关闭将停止当前任务。已保存的断点可在下次继续；批量恢复以界面显示的恢复状态为准。");
-      if (!(await showConfirm(t("任务进行中"), body, {
-        ok: t("停止并关闭"), cancel: t("不关闭"), tone: "danger",
-      }))) return;
-    }
-    if (!(await resolveServerDraft())) return;
-    state.appClosing = true;
-    // 这个标记属于批量队列，由队列在收尾时复位。没有队列时不能置：关闭失败（等待任务停止超时）后
-    // 没有任何地方会清掉它，之后每次点「开始」都会被 startOne* 当成「批量已取消」而静默拒绝。
-    if (state.activeQueue) state.queueCancelRequested = true;
-    syncBusyLock();
-    await invoke("prepare_app_close");
-    await getCurrentWindow().close();
-  } catch (error) {
-    state.appClosing = false;
-    syncBusyLock();
-    console.warn("close after confirm failed", error);
-    showTransferStatus(describeError(error), "error");
-  } finally {
-    closeRequested = false;
-  }
-});
-
-/**
- * 启动顺序有依赖：恢复断点时要按 host/user 匹配已保存的服务器，所以先加载服务器列表；
- * 是否提示继续传输，又要等确认后端当前没有正在进行的任务之后才能决定。
- */
-async function startupSequence() {
-  const settle = (task: Promise<unknown>) => task.catch(() => {});
-  await settle(loadProfiles());
-  await settle(restoreActiveCheckpoint());
-  await settle(restoreLastServer());
-  await settle(syncTransferStateOnStartup());
-  await offerResumeOnLaunch();
-}
-
-
-/**
- * 启动时发现未完成的传输就主动询问是否继续：应用崩溃或电脑重启后，
- * 用户往往不记得还有传了一半的文件，等他去历史页翻就晚了。
- */
-async function offerResumeOnLaunch() {
-  if (isBusy()) return;
-  // 批量优先：它包含了那个传到一半的文件，问过批量就不必再为单个文件问一遍。
-  try {
-    if (await offerSavedBatchOnLaunch()) return;
-  } catch (error) {
-    console.error("batch_restore_failed", { error });
-    setStatus(t("批量恢复记录无法读取，原记录已保留") + ": " + describeError(error), "error");
-    return;
-  }
-  const pending: [TransferDirection, UploadCheckpoint | DownloadCheckpoint][] = [
-    ...state.pendingUploads.map((cp): [TransferDirection, UploadCheckpoint] => ["upload", cp]),
-    ...state.pendingDownloads.map((cp): [TransferDirection, DownloadCheckpoint] => ["download", cp]),
-  ];
-  if (pending.length === 0) return;
-
-  const [direction, cp] = pending[0];
-  const transferred = getTransferredBytes(cp);
-  const name = fileNameOf(direction === "download" ? cp.remote_path : cp.local_path);
-  const percent = floorPercent(transferred, cp.file_size);
-  // 只问最近的一个；其余的留在历史页，不在启动时连着弹好几次。
-  const more = pending.length > 1
-    ? t("\n\n另有 {count} 个未完成的传输，可在「历史」页查看。", { count: pending.length - 1 })
-    : "";
-  const resume = await showConfirm(
-    t("有未完成的传输"),
-    t("「{name}」已{verb} {percent}%（{done} / {total}）。\n要现在继续吗？", {
-      name,
-      verb: direction === "download" ? t("下载") : t("上传"),
-      percent,
-      done: formatBytes(transferred),
-      total: formatBytes(cp.file_size),
-    }) + more,
-    { ok: t("继续传输"), cancel: t("稍后") },
-  );
-  if (!resume) return;
-  await resumePendingTransfer(direction, cp);
-  transferBtn.click();
-}
-
-
-async function syncTransferStateOnStartup() {
-  try {
-    const running = await invoke<{ upload_running: boolean; download_running: boolean; upload_task_id: string | null; download_task_id: string | null }>(
-      "get_transfer_running",
-    );
-    if (running.upload_running || running.download_running) {
-      state.transferDirection = running.download_running ? "download" : "upload";
-      const taskId = running.download_running ? running.download_task_id : running.upload_task_id;
-      if (!taskId) throw new Error("Running transfer has no task identity");
-      taskEvents.activate(taskId, state.transferDirection);
-      const radio = document.querySelector<HTMLInputElement>(
-        `input[name="transferDirection"][value="${state.transferDirection}"]`,
-      );
-      if (radio) radio.checked = true;
-      updateTransferDirectionUI();
-      setTransferring(true);
-      // 重新接上已在进行的传输：真实起点未知，不能把此刻的进度画成「之前已续传」。
-      blockMap.reset(0, 0);
-      syncMapLegend();
-      setProgressState("uploading");
-      setBadge(running.download_running ? t("下载中") : t("上传中"), "uploading");
-      setStatus(t("检测到进行中的传输任务…"));
-    }
-  } catch {
-    // 忽略启动同步失败
-  } finally {
-    transferEventRouter.finishRestore();
-  }
-}
-
+void listen("transfer-close-requested", () => void handleCloseRequest());
 
 void listen<UploadProgressEvent>("upload-progress", (event) => {
   const payload = event.payload;
