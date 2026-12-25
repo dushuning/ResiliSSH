@@ -10,9 +10,9 @@
 
 use super::client::{
     connect_session, hurry_failed_session, is_responsive, ConnectError, ConnectionConfig,
+    SftpSession,
 };
 use sha2::{Digest, Sha256};
-use ssh2::Session;
 use std::net::TcpStream;
 use std::sync::Mutex;
 use std::thread;
@@ -26,7 +26,7 @@ const TRUST_WITHOUT_PROBE: Duration = Duration::from_secs(2);
 
 struct Idle {
     key: [u8; 32],
-    session: Session,
+    session: SftpSession,
     abort: TcpStream,
     stored_at: Instant,
 }
@@ -68,7 +68,7 @@ fn config_key(config: &ConnectionConfig) -> [u8; 32] {
 }
 
 /// 取出与该配置匹配、未过期且探活通过的空闲会话。
-fn take(config: &ConnectionConfig) -> Option<(Session, TcpStream)> {
+fn take(config: &ConnectionConfig) -> Option<(SftpSession, TcpStream)> {
     let key = config_key(config);
     let idle = {
         let mut pool = lock();
@@ -94,15 +94,16 @@ fn take(config: &ConnectionConfig) -> Option<(Session, TcpStream)> {
 }
 
 /// 复用空闲会话，没有可用的就新建连接。返回值与 `connect_session` 相同。
-pub fn acquire(config: &ConnectionConfig) -> Result<(Session, TcpStream), ConnectError> {
+pub fn acquire(config: &ConnectionConfig) -> Result<(SftpSession, TcpStream), ConnectError> {
     match take(config) {
         Some(warm) => Ok(warm),
         None => connect_session(config),
     }
 }
 
-/// 把仍然完好的会话交还，供下一步复用。只应在操作成功后调用：出过错的会话可能已经断了。
-pub fn release(config: &ConnectionConfig, session: Session, abort: TcpStream) {
+/// 把仍然完好的会话交还，供下一步复用（它已经开好的 SFTP 通道一并保留）。
+/// 只应在操作成功后调用：出过错的会话可能已经断了，通道里也可能留着没收完的回复。
+pub fn release(config: &ConnectionConfig, session: SftpSession, abort: TcpStream) {
     let (previous, start_worker) = {
         let mut pool = lock();
         let start = !pool.expiry_running;
@@ -154,7 +155,7 @@ pub fn release(config: &ConnectionConfig, session: Session, abort: TcpStream) {
 /// 在复用（或新建）的会话上执行一个短操作，成功后把会话留给下一步。
 pub fn with_session<T>(
     config: &ConnectionConfig,
-    operation: impl FnOnce(&Session) -> Result<T, String>,
+    operation: impl FnOnce(&SftpSession) -> Result<T, String>,
 ) -> Result<T, String> {
     with_session_typed(config, |session| {
         operation(session).map_err(crate::command_error::CommandError::from)
@@ -165,7 +166,7 @@ pub fn with_session<T>(
 /// 保留连接/协议错误类型供 IPC 分类，旧字符串调用者经上面的适配器兼容。
 pub fn with_session_typed<T>(
     config: &ConnectionConfig,
-    operation: impl FnOnce(&Session) -> Result<T, crate::command_error::CommandError>,
+    operation: impl FnOnce(&SftpSession) -> Result<T, crate::command_error::CommandError>,
 ) -> Result<T, crate::command_error::CommandError> {
     let (session, abort) = acquire(config)?;
     let result = operation(&session);

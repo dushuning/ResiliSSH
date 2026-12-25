@@ -383,13 +383,13 @@ fn e2e_preflight_hash_and_free_space() {
     let remote = remote_sha256(&session, &file.to_string_lossy()).expect("remote sha256");
     assert_eq!(Some(remote), local_sha256(&file));
     // 已存在的文件（走文件句柄）与尚未创建的子目录里的文件（走 df）都要能查到。
-    let existing = remote_free_bytes(&session, &sftp, &file.to_string_lossy());
+    let existing = remote_free_bytes(&session, sftp, &file.to_string_lossy());
     assert!(
         existing.is_some_and(|f| f > 0),
         "free space via file handle"
     );
     let pending = env.work.join("remote/not/yet/created/app.jar");
-    let missing = remote_free_bytes(&session, &sftp, &pending.to_string_lossy());
+    let missing = remote_free_bytes(&session, sftp, &pending.to_string_lossy());
     assert!(
         missing.is_some_and(|f| f > 0),
         "free space via df on nearest existing dir"
@@ -1764,7 +1764,8 @@ fn e2e_short_operations_reuse_one_connection() {
 }
 
 /// 用户报告的卡顿来源：测试连接、预检、传输各自握手一次。现在整条链路——以及批量里的下一个文件——
-/// 都接着用同一条连接，活动日志里只应出现一次「已连接」。
+/// 都接着用同一条连接，活动日志里只应出现一次「已连接」；这条连接上的 SFTP 通道也只开一次，
+/// 测试、准备、校验、替换各步不再各开各关（每次四个网络往返）。
 #[test]
 fn e2e_test_then_transfer_then_next_file_share_one_connection() {
     let _guard = serial();
@@ -1777,7 +1778,9 @@ fn e2e_test_then_transfer_then_next_file_share_one_connection() {
             .filter(|entry| matches!(entry.category, crate::activity::Category::Connect))
             .count()
     };
+    let channels = || crate::sftp::SFTP_CHANNELS_OPENED.load(Ordering::Relaxed);
     crate::activity::clear();
+    let channels_before = channels();
     crate::sftp::test_connection(&env.config).expect("test connection");
     for name in ["a.bin", "b.bin"] {
         let local = env.work.join("local").join(name);
@@ -1798,6 +1801,11 @@ fn e2e_test_then_transfer_then_next_file_share_one_connection() {
         connects(),
         1,
         "test + two uploads must run over a single SSH connection"
+    );
+    assert_eq!(
+        channels() - channels_before,
+        1,
+        "every step on that connection must share one SFTP channel"
     );
 }
 

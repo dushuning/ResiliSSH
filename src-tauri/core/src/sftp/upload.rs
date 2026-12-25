@@ -1,7 +1,7 @@
 use super::browse::join_remote_path;
 use super::client::{
     connect_session, hurry_failed_session, is_responsive, is_sftp_not_found, keepalive_while_idle,
-    AbortHandles, AbortUnlessDone, ConnectError, ConnectionConfig,
+    AbortHandles, AbortUnlessDone, ConnectError, ConnectionConfig, SftpSession,
 };
 #[cfg(test)]
 use super::errors::is_permanent_sftp_error;
@@ -445,7 +445,7 @@ fn already_promoted(
 /// 校验通过后把临时文件换成正式文件。可重复调用：弱网下改名的回复可能丢失，重连后再调一次
 /// 必须能识别「其实已经换好了」，绝不能因此误判而从头重传或删掉新文件。
 pub(crate) fn promote_staged_file(
-    session: &Session,
+    session: &SftpSession,
     part: &str,
     final_path: &str,
     size: u64,
@@ -456,7 +456,7 @@ pub(crate) fn promote_staged_file(
     match sftp.stat(Path::new(part)) {
         Ok(_) => {}
         Err(e) if is_sftp_not_found(&e) => {
-            if already_promoted(&sftp, final_path, size, &verify_committed)? {
+            if already_promoted(sftp, final_path, size, &verify_committed)? {
                 log::info!("staged file already promoted to {final_path}");
                 return Ok(());
             }
@@ -509,7 +509,7 @@ pub(crate) fn promote_staged_file(
     };
     // 目标不存在时 SFTP 改名本身就是原子的。
     if existing.is_none() {
-        return rename(&sftp);
+        return rename(sftp);
     }
     // OpenSSH 的 SFTP 改名不会覆盖已有文件；在服务器上执行 mv（即 rename(2)）可原子替换，
     // 读这个文件的进程要么看到旧版本、要么看到新版本，不会看到半截。
@@ -521,7 +521,7 @@ pub(crate) fn promote_staged_file(
         Ok(_) => {}
         Err(e)
             if is_sftp_not_found(&e)
-                && already_promoted(&sftp, final_path, size, &verify_committed)? =>
+                && already_promoted(sftp, final_path, size, &verify_committed)? =>
         {
             return Ok(())
         }
@@ -779,7 +779,7 @@ fn lead_loop(
     // 已校验通过、只差替换这一步时记下最终目标。替换失败（多为断网）时只重试替换，不重传数据。
     let mut verified_target: Option<String> = None;
     let mut backoff = Backoff::new();
-    let mut session: Option<(Session, u64)> = None;
+    let mut session: Option<(SftpSession, u64)> = None;
     // 第一次连接优先接手预检刚用过的会话，省掉一次完整握手；之后的重连一律新建。
     let mut first_connect = true;
     // 分片大小跨重连保留：慢速链路上每次重连都从默认值重新试探，第一片就可能超时。
@@ -855,7 +855,6 @@ fn lead_loop(
                         shared.cancel,
                         checkpoint,
                     )?;
-                    let sftp = active_session.sftp().map_err(UploadError::SftpProtocol)?;
                     let server_hash = shared
                         .exec
                         .allowed(active_session)
@@ -871,7 +870,7 @@ fn lead_loop(
                     let remote_hash = match server_hash {
                         Some(hash) => hash,
                         None => sha256_remote_file(
-                            &sftp,
+                            active_session.sftp().map_err(UploadError::SftpProtocol)?,
                             final_path,
                             local_size,
                             shared.cancel,
@@ -1034,7 +1033,7 @@ fn storage_full_behind(
 
 /// 主连接一轮的工作：必要时做准备，然后传到所有块完成为止，返回最终目标路径。
 fn lead_transfer(
-    session: &Session,
+    session: &SftpSession,
     shared: &UploadShared<'_>,
     resolved_remote_path: &str,
     staged: bool,
@@ -1042,8 +1041,9 @@ fn lead_transfer(
     write_slice: &mut usize,
     connection: u64,
 ) -> Result<String, UploadError> {
+    // 通道归会话所有，后面的校验、替换接着用它，不在这里关。
     let sftp = session.sftp().map_err(UploadError::SftpProtocol)?;
-    // 在 sftp 之后声明：出错时先打断连接，sftp 的析构才不会在一条死连接上空等。
+    // 出错时先打断连接：调用方随后丢弃会话（连同通道），它们的析构才不会在一条死连接上空等。
     let teardown = AbortUnlessDone::new(shared.aborts, session, connection);
     let lock_target = || {
         shared
@@ -1057,7 +1057,7 @@ fn lead_transfer(
         None => {
             let target = prepare_upload(
                 session,
-                &sftp,
+                sftp,
                 shared,
                 resolved_remote_path,
                 staged,
@@ -1068,7 +1068,7 @@ fn lead_transfer(
         }
     };
 
-    pump_pieces(session, &sftp, &write_path, shared, write_slice, connection)?;
+    pump_pieces(session, sftp, &write_path, shared, write_slice, connection)?;
     if let Some(fatal) = shared.plan.take_fatal() {
         return Err(fatal);
     }
@@ -1694,7 +1694,7 @@ fn helper_loop(config: &ConnectionConfig, shared: &UploadShared<'_>, index: usiz
                     .and_then(|sftp| {
                         let result = pump_pieces(
                             &session,
-                            &sftp,
+                            sftp,
                             &write_path,
                             shared,
                             &mut write_slice,
@@ -1772,7 +1772,7 @@ fn start_block_hasher(
 /// 最终的整文件校验。服务器能自己算哈希时一定做（不占带宽）；算不了时，
 /// `may_skip_read_back` 为真（每块都读回校验过，且一口气传完）才免去把整个文件读回来。
 fn verify_upload_integrity(
-    session: &Session,
+    session: &SftpSession,
     shared: &UploadShared<'_>,
     remote_path: &str,
     started_fingerprint: LocalFingerprint,
@@ -1816,13 +1816,11 @@ fn verify_upload_integrity(
         );
         return Ok(current_retry_count(checkpoint));
     }
-    // SFTP 通道只在要把文件读回来时才开：服务器已经给出哈希的话用不到它，
-    // 而开一条通道要三个往返，关掉还要一个。
     let remote_result = match server_hash {
         Some(hash) => Ok(hash),
         None => {
             let sftp = session.sftp().map_err(UploadError::SftpProtocol)?;
-            sha256_remote_file(&sftp, remote_path, local_size, cancel_flag, checkpoint)
+            sha256_remote_file(sftp, remote_path, local_size, cancel_flag, checkpoint)
         }
     };
     let remote_hash = match remote_result {

@@ -34,8 +34,8 @@ pub fn list_remote_directory(
     // 浏览时每点一层目录都会走到这里：复用上一次的会话，不必每次重新握手。
     pool::with_session_typed(config, |session| {
         let sftp = session.sftp()?;
-        let listing_path = resolve_listing_path(&sftp, path)?;
-        read_directory_listing(&sftp, &listing_path)
+        let listing_path = resolve_listing_path(sftp, path)?;
+        read_directory_listing(sftp, &listing_path)
     })
 }
 
@@ -48,7 +48,7 @@ pub fn create_remote_directory(
     let name = validate_dir_name(dir_name)?;
     pool::with_session_typed(config, |session| {
         let sftp = session.sftp()?;
-        let parent = resolve_listing_path(&sftp, Some(parent_path))?;
+        let parent = resolve_listing_path(sftp, Some(parent_path))?;
         let new_path = join_remote_path(&parent, name);
 
         if sftp.stat(Path::new(&new_path)).is_ok() {
@@ -62,7 +62,7 @@ pub fn create_remote_directory(
         sftp.mkdir(Path::new(&new_path), NEW_DIRECTORY_MODE)
             .map_err(CommandError::from)?;
 
-        read_directory_listing(&sftp, &parent)
+        read_directory_listing(sftp, &parent)
     })
 }
 
@@ -75,7 +75,7 @@ pub fn expand_remote_paths(
 ) -> Result<ExpandedPaths, CommandError> {
     pool::with_session_typed(config, |session| {
         let sftp = session.sftp()?;
-        Ok(expand_paths(&sftp, paths))
+        Ok(expand_paths(sftp, paths))
     })
 }
 

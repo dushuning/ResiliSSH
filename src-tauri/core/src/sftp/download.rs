@@ -1,6 +1,6 @@
 use super::client::{
     connect_session, hurry_failed_session, is_responsive, is_sftp_not_found, keepalive_while_idle,
-    AbortHandles, AbortUnlessDone, ConnectError, ConnectionConfig,
+    AbortHandles, AbortUnlessDone, ConnectError, ConnectionConfig, SftpSession,
 };
 use super::exec::ExecGate;
 use super::plan::{
@@ -422,7 +422,7 @@ fn lead_loop(
 ) -> Result<(), DownloadError> {
     let (checkpoint, callbacks) = (shared.checkpoint, shared.callbacks);
     let mut backoff = Backoff::new();
-    let mut session: Option<(Session, u64)> = None;
+    let mut session: Option<(SftpSession, u64)> = None;
     // 第一次连接优先接手预检刚用过的会话，省掉一次完整握手；之后的重连一律新建。
     let mut first_connect = true;
 
@@ -596,15 +596,16 @@ fn promote_local_file(part: &str, final_path: &str, size: u64) -> Result<(), Dow
 
 /// 主连接一轮的工作：必要时做准备，然后传到所有块完成为止。
 fn lead_transfer(
-    session: &Session,
+    session: &SftpSession,
     shared: &DownloadShared<'_>,
     remote_path: &str,
     local_path: &str,
     force_overwrite: &AtomicBool,
     connection: u64,
 ) -> Result<DownloadTarget, DownloadError> {
+    // 通道归会话所有，后面的校验、替换接着用它，不在这里关。
     let sftp = session.sftp().map_err(DownloadError::SftpProtocol)?;
-    // 在 sftp 之后声明：出错时先打断连接，sftp 的析构才不会在一条死连接上空等。
+    // 出错时先打断连接：调用方随后丢弃会话（连同通道），它们的析构才不会在一条死连接上空等。
     let teardown = AbortUnlessDone::new(shared.aborts, session, connection);
     let lock_target = || {
         shared
@@ -618,7 +619,7 @@ fn lead_transfer(
         None => {
             let target = prepare_download(
                 session,
-                &sftp,
+                sftp,
                 shared,
                 remote_path,
                 local_path,
@@ -629,7 +630,7 @@ fn lead_transfer(
         }
     };
 
-    pump_pieces(session, &sftp, &target, shared, connection)?;
+    pump_pieces(session, sftp, &target, shared, connection)?;
     if let Some(fatal) = shared.plan.take_fatal() {
         return Err(fatal);
     }
@@ -1068,7 +1069,7 @@ fn helper_loop(config: &ConnectionConfig, shared: &DownloadShared<'_>, index: us
                 let result = session
                     .sftp()
                     .map_err(DownloadError::SftpProtocol)
-                    .and_then(|sftp| pump_pieces(&session, &sftp, &target, shared, abort_id));
+                    .and_then(|sftp| pump_pieces(&session, sftp, &target, shared, abort_id));
                 shared.aborts.remove(abort_id);
                 result
             });
@@ -1193,7 +1194,7 @@ fn write_local_chunk(file: &mut File, offset: u64, data: &[u8]) -> Result<(), Do
 /// 最终的整文件校验，规则与上传侧相同：服务器能自己算哈希时一定做；算不了时，
 /// `may_skip_read_back` 为真才免去把整个文件再从服务器读一遍。
 fn verify_download_integrity(
-    session: &Session,
+    session: &SftpSession,
     shared: &DownloadShared<'_>,
     local_path: &Path,
     remote_path: &str,
@@ -1232,13 +1233,11 @@ fn verify_download_integrity(
         );
         return Ok(current_retry_count(checkpoint));
     }
-    // SFTP 通道只在要把文件读回来时才开：服务器已经给出哈希的话用不到它，
-    // 而开一条通道要三个往返，关掉还要一个。
     let remote_result = match server_hash {
         Some(hash) => Ok(hash),
         None => {
             let sftp = session.sftp().map_err(DownloadError::SftpProtocol)?;
-            sha256_remote_file(&sftp, remote_path, remote_size, cancel_flag, checkpoint)
+            sha256_remote_file(sftp, remote_path, remote_size, cancel_flag, checkpoint)
         }
     };
     let remote_hash = match remote_result {

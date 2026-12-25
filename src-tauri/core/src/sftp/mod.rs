@@ -25,12 +25,12 @@ pub use browse::{
     create_remote_directory, expand_remote_paths, list_remote_directory, remote_paths_exist,
     RemoteDirListing,
 };
-#[cfg(test)]
-pub(crate) use client::connect_session;
 pub use client::{
     abort_socket, is_sftp_not_found, open_handshake, test_connection, AbortHandles, AuthMethod,
-    ConnectError, ConnectionConfig, MAX_JUMP_HOPS,
+    ConnectError, ConnectionConfig, SftpSession, MAX_JUMP_HOPS,
 };
+#[cfg(test)]
+pub(crate) use client::{connect_session, SFTP_CHANNELS_OPENED};
 pub use download::{
     download_with_resume, remote_file_name, resolve_local_path, DownloadCallbacks, DownloadError,
 };

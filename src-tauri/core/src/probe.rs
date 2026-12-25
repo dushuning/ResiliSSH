@@ -232,10 +232,10 @@ pub fn probe_remote_upload(request: ProbeUploadRequest) -> Result<RemoteUploadPr
     let probe = (|| -> Result<RemoteUploadProbe, CommandError> {
         let sftp = session.sftp().map_err(CommandError::from)?;
 
-        let actual_remote_path = resolve_upload_target(&sftp, &resolved_remote_path, &local_path)
+        let actual_remote_path = resolve_upload_target(sftp, &resolved_remote_path, &local_path)
             .map_err(CommandError::from)?;
 
-        let parent_hint = remote_parent_status(&sftp, &actual_remote_path);
+        let parent_hint = remote_parent_status(sftp, &actual_remote_path);
 
         // 是否存在以 stat 成功为准而不是大小：0 字节的远端文件同样会被替换，也要走覆盖确认。
         let remote_stat = match sftp.stat(std::path::Path::new(&actual_remote_path)) {
@@ -277,7 +277,7 @@ pub fn probe_remote_upload(request: ProbeUploadRequest) -> Result<RemoteUploadPr
 
         let preflight = upload_preflight(
             &session,
-            &sftp,
+            sftp,
             &local_path,
             &actual_remote_path,
             local_size,

@@ -1,10 +1,11 @@
 use super::host_key::{prefer_known_host_key_types, verify_host_key};
 use super::tunnel;
 use crate::activity::{self, Category};
-use ssh2::Session;
+use ssh2::{Session, Sftp};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -313,7 +314,9 @@ pub fn open_handshake(
 
 /// 返回会话和可 shutdown 的 socket 副本，用于取消时立刻打断阻塞 IO。
 /// 成功只记一行汇总（含耗时与认证方式），失败按卡住的环节分别说明，日志页才不会被刷屏。
-pub fn connect_session(config: &ConnectionConfig) -> Result<(Session, TcpStream), ConnectError> {
+pub fn connect_session(
+    config: &ConnectionConfig,
+) -> Result<(SftpSession, TcpStream), ConnectError> {
     let started = std::time::Instant::now();
     let target = config.endpoint();
     // 日志里写明经由的跳板机：弱网排障时要知道慢/断发生在哪条链路上。
@@ -336,7 +339,7 @@ pub fn connect_session(config: &ConnectionConfig) -> Result<(Session, TcpStream)
                     ),
                 },
             );
-            Ok((transport.session, transport.abort))
+            Ok((SftpSession::new(transport.session), transport.abort))
         }
         Err(err) => {
             record_connect_failure(&target, &err);
@@ -451,6 +454,55 @@ fn auth_with_key_file(
         .userauth_pubkey_file(username, None, Path::new(key_path), passphrase)
         .map_err(auth_error)?;
     Ok(())
+}
+
+/// 一条已认证的 SSH 会话，连同在它上面打开的 SFTP 通道。
+///
+/// 开一条 SFTP 通道要三个网络往返（开通道、请求子系统、协商版本），关掉还要一个。
+/// 用户的一次操作会在同一条会话上连着走好几步（预检 → 传输 → 校验 → 替换），每步各开各关一次时，
+/// 高延迟链路上光这些固定往返就要多等一两秒。所以通道第一次用到时才开，之后一直留着，
+/// 并随会话一起进出连接池；只用来执行命令的会话则始终不开。
+///
+/// 需要 `&Session` 的地方可以直接传它的引用（Deref）。
+pub struct SftpSession {
+    // 必须声明在 session 之前：字段按声明顺序析构，通道要先于会话关闭。
+    sftp: OnceLock<Sftp>,
+    session: Session,
+}
+
+impl SftpSession {
+    pub(super) fn new(session: Session) -> Self {
+        Self {
+            sftp: OnceLock::new(),
+            session,
+        }
+    }
+
+    /// 这条会话的 SFTP 通道，第一次调用时打开。
+    pub fn sftp(&self) -> Result<&Sftp, ssh2::Error> {
+        if let Some(sftp) = self.sftp.get() {
+            return Ok(sftp);
+        }
+        let opened = self.session.sftp()?;
+        #[cfg(test)]
+        SFTP_CHANNELS_OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        log::debug!("sftp channel opened; later steps on this session reuse it");
+        // 两个线程同时首次调用时多开的那条会被丢弃（正常关闭），不影响正确性。
+        Ok(self.sftp.get_or_init(|| opened))
+    }
+}
+
+/// 至今开过多少条 SFTP 通道（端到端测试用来确认各步骤确实共用一条）。
+#[cfg(test)]
+pub(crate) static SFTP_CHANNELS_OPENED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+impl std::ops::Deref for SftpSession {
+    type Target = Session;
+
+    fn deref(&self) -> &Session {
+        &self.session
+    }
 }
 
 pub fn abort_socket(socket: &TcpStream) {
@@ -583,8 +635,7 @@ pub fn test_connection(config: &ConnectionConfig) -> Result<String, ConnectError
             format!("SFTP access failed: {e}")
         ))
     })?;
-    // 测试通过后用户多半紧接着就开始传输，把这条已认证的连接留给下一步用。
-    drop(sftp);
+    // 测试通过后用户多半紧接着就开始传输，把这条已认证的连接连同刚开好的 SFTP 通道留给下一步用。
     super::pool::release(config, session, abort);
     let target = config.endpoint();
     Ok(match config.jump.as_ref().map(|j| j.endpoint()) {
