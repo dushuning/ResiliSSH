@@ -7,6 +7,7 @@ use resiliss_core::connection::{
     build_connection_config, build_jump_config, ConnectionRequest, HostKeyRequest,
     TrustHostKeyRequest,
 };
+use resiliss_core::job::{self, DownloadPlan, TransferSpec, UploadPlan};
 use resiliss_core::probe::{
     ProbeDownloadRequest, ProbeUploadRequest, RemoteDownloadProbe, RemoteUploadProbe,
 };
@@ -18,9 +19,8 @@ use resiliss_core::report::{
     report_skipped_entries, ProgressMilestones,
 };
 use resiliss_core::resume::{
-    can_resume_from, discard_download_checkpoint, discard_upload_checkpoint, file_name_of,
-    keep_checkpoint_if_resumable, path_matches_checkpoint, ClearCheckpointOutcome,
-    SavedCheckpoints,
+    discard_download_checkpoint, discard_upload_checkpoint, keep_checkpoint_if_resumable,
+    ClearCheckpointOutcome, SavedCheckpoints,
 };
 use resiliss_core::saved_batch::SavedBatch;
 use resiliss_core::{
@@ -32,13 +32,9 @@ use resiliss_core::{
 use command_error::CommandError;
 use task_events::{ProgressThrottle, TaskEvents};
 
-use checkpoint::{
-    file_fingerprint, list_checkpoints, remove_checkpoint, save_checkpoint, AuthKind,
-    CheckpointStatus, UploadCheckpoint,
-};
+use checkpoint::{list_checkpoints, remove_checkpoint, save_checkpoint, CheckpointStatus};
 use download_checkpoint::{
     list_download_checkpoints, remove_download_checkpoint, save_download_checkpoint,
-    DownloadCheckpoint,
 };
 use history::{list_history, record_download_result, record_upload_result};
 use profiles::{
@@ -47,10 +43,10 @@ use profiles::{
 };
 use sftp::{
     abort_socket, download_with_resume, inspect_host_key, local_sha256, open_handshake,
-    remote_file_name, resolve_local_path, run_remote_command as run_sftp_remote_command,
-    test_connection as test_sftp_connection, upload_with_resume, AbortHandles, AuthMethod,
-    CommandContext, CommandOutcome, DownloadCallbacks, DownloadError, HostKeyInfo,
-    RemoteDirListing, UploadCallbacks, UploadError, DEFAULT_CONNECTIONS,
+    run_remote_command as run_sftp_remote_command, test_connection as test_sftp_connection,
+    upload_with_resume, AbortHandles, CommandContext, CommandOutcome, DownloadCallbacks,
+    DownloadError, HostKeyInfo, RemoteDirListing, UploadCallbacks, UploadError,
+    DEFAULT_CONNECTIONS,
 };
 
 use serde::{Deserialize, Serialize};
@@ -701,169 +697,25 @@ fn start_upload(
         return Err(tr!("已有上传任务在进行中", "An upload is already in progress").into());
     }
 
-    let local_path = PathBuf::from(&request.local_path);
-    if !local_path.is_file() {
-        return Err(tr!("本地文件不存在", "Local file does not exist").into());
-    }
-
-    if request.remote_path.trim().is_empty() {
-        return Err(tr!("请填写远端路径", "Please enter a remote path").into());
-    }
-
-    let resolved_remote_path =
-        sftp::resolve_remote_path(&request.remote_path, &local_path).map_err(|e| e.to_string())?;
-
-    let saved_key_path = request.connection.key_path.clone();
-    // 统一入口：校验主机与用户名、解析认证方式、展开跳板机链并检查层数。
-    let config = build_connection_config(&request.connection)?;
-
-    // 所有可能失败的准备工作都必须在写断点、置 is_running 之前完成：之后再出错的话
-    // 没有工作线程来复位状态，此后每次开始都会报「已有任务在进行中」。
-    let auth_kind = match &config.auth {
-        AuthMethod::Password(_) => AuthKind::Password,
-        AuthMethod::PrivateKey { .. } => AuthKind::PrivateKey,
-    };
-
-    let (file_size, local_mtime) = file_fingerprint(&local_path)?;
-
-    // 每个任务一份断点。这里找的是「占着同一个目标位置」的那一份：目标相同就共用同一个临时文件，
-    // 能续传就接着它传，不能续传（换了源文件、强制重传、上次校验失败）就由这次传输取代它。
-    // 其他目标的断点一概不碰——以前只有一份断点时，传别的文件会把暂停中的大文件进度冲掉。
-    let existing_checkpoint = list_checkpoints().into_iter().find(|cp| {
-        cp.host == request.connection.host
-            && cp.port == request.connection.port
-            && cp.username == request.connection.username
-            && path_matches_checkpoint(
-                &cp.remote_path,
-                &resolved_remote_path,
-                &request.remote_path,
-                file_name_of(&request.local_path),
-            )
-    });
-    let user_force_overwrite = request.force_overwrite.unwrap_or(false);
-    let mut should_resume = existing_checkpoint.as_ref().is_some_and(|cp| {
-        let trusted = if cp.verified_bytes > 0 {
-            cp.verified_bytes
-        } else {
-            cp.uploaded_bytes
-        };
-        path_matches_checkpoint(
-            &cp.remote_path,
-            &resolved_remote_path,
-            &request.remote_path,
-            file_name_of(&request.local_path),
-        ) && cp.local_path == request.local_path
-            && cp.host == request.connection.host
-            && cp.port == request.connection.port
-            && cp.username == request.connection.username
-            && can_resume_from(trusted, cp.file_size, cp.failure_reason.as_deref())
-            && matches!(
-                cp.status,
-                CheckpointStatus::InProgress | CheckpointStatus::Failed
-            )
-    });
-
-    if user_force_overwrite {
-        should_resume = false;
-    }
-
-    if should_resume {
-        let cp = existing_checkpoint.as_ref().unwrap();
-        if cp.file_size != file_size {
-            return Err(CommandError::from(UploadError::LocalFileChanged).with_message(tr!(
-                format!(
-                    "本地文件大小已变化（断点记录 {} 字节，当前 {} 字节），请清除断点后重新上传",
-                    cp.file_size, file_size
-                ),
-                format!(
-                    "Local file size changed (checkpoint {} bytes, now {} bytes); clear the checkpoint and upload again",
-                    cp.file_size, file_size
-                )
-            )));
-        }
-        if let Some(saved_mtime) = cp.local_mtime {
-            if saved_mtime != local_mtime {
-                return Err(tr!(
-                    "本地文件已修改（修改时间变化），请清除断点后重新上传",
-                    "Local file was modified (modification time changed); clear the checkpoint and upload again"
-                )
-                .into());
-            }
-        }
-    }
-
-    let (initial_uploaded_bytes, initial_verified_bytes, initial_retry_count) = if should_resume {
-        let cp = existing_checkpoint.as_ref().unwrap();
-        let trusted = if cp.verified_bytes > 0 {
-            cp.verified_bytes
-        } else {
-            cp.uploaded_bytes
-        };
-        (trusted, cp.verified_bytes, cp.retry_count)
-    } else {
-        (0, 0, 0)
-    };
-
-    let checkpoint = Arc::new(Mutex::new(UploadCheckpoint {
-        // 续传沿用原来的断点文件；新任务用新的 id，不与任何已有断点共用文件。
-        id: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .map(|cp| cp.id.clone())
-            .unwrap_or_else(storage::new_id),
-        local_path: request.local_path.clone(),
-        remote_path: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .map(|cp| cp.remote_path.clone())
-            .unwrap_or_else(|| resolved_remote_path.clone()),
-        host: request.connection.host.clone(),
-        port: request.connection.port,
-        username: request.connection.username.clone(),
-        auth_kind,
-        key_path: saved_key_path,
-        file_size,
-        local_mtime: Some(local_mtime),
-        uploaded_bytes: initial_uploaded_bytes,
-        verified_bytes: initial_verified_bytes,
-        retry_count: initial_retry_count,
-        failure_reason: None,
-        status: CheckpointStatus::InProgress,
-        // 新传输一律先写临时文件；续传旧断点时沿用它原来的方式（见 UploadCheckpoint::staged）。
-        staged: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .is_none_or(|cp| cp.staged),
-        // 续传时沿用断点里的记录；新传输从 0 开始，传输函数会在开头置为 true。
-        all_chunks_verified: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .is_some_and(|cp| cp.all_chunks_verified),
-        // 续传必须带上已完成的区间：并行传输的进度不是「开头连续的一段」，丢了它就会把没传的部分当成已传。
-        done_ranges: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .map(|cp| cp.done_ranges.clone())
-            .unwrap_or_default(),
-    }));
-
-    // 不续传时，占着同一目标的旧断点由这次传输取代：删掉它的断点文件，它在服务器上的临时文件
-    // 交给传输线程顺手清掉（两者是同一个路径，新传输本来也会从头覆盖）。
-    // 放在所有可能失败的准备工作之后：中途报错返回的话，旧断点应当原样保留。
-    let superseded = existing_checkpoint.as_ref().filter(|_| !should_resume);
-    if let Some(old) = superseded {
-        log::info!(
-            "upload_checkpoint_superseded id={} target={} had_bytes={}",
-            old.id,
-            old.remote_path,
-            old.uploaded_bytes
-        );
-        let _ = remove_checkpoint(&old.id);
-    }
-    let stale_remote_part = superseded
-        .filter(|cp| cp.staged)
-        .map(|cp| cp.remote_path.clone());
-    save_checkpoint(&*checkpoint.lock().map_err(|e| e.to_string())?)?;
+    // 这次传输对应哪份断点、接着传还是从头来、要不要取代别的断点，都由核心库决定（job 模块）。
+    // 所有可能失败的检查都在 plan 里完成；之后才写断点、置 is_running——否则出错时没有工作线程
+    // 来复位状态，此后每次开始都会报「已有任务在进行中」。
+    let mut plan = job::plan_upload(&TransferSpec {
+        connection: &request.connection,
+        local_path: &request.local_path,
+        remote_path: &request.remote_path,
+        force_overwrite: request.force_overwrite.unwrap_or(false),
+    })?;
+    let stale_remote_part = plan.commit()?;
+    let UploadPlan {
+        config,
+        checkpoint,
+        resolved_remote_path,
+        resume: should_resume,
+        ..
+    } = plan;
+    let initial_uploaded_bytes = checkpoint.uploaded_bytes;
+    let checkpoint = Arc::new(Mutex::new(checkpoint));
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let force_overwrite = Arc::new(AtomicBool::new(!should_resume));
@@ -1319,149 +1171,23 @@ fn start_download(
         return Err(tr!("已有下载任务在进行中", "A download is already in progress").into());
     }
 
-    if request.remote_path.trim().is_empty() {
-        return Err(tr!("请填写远端文件路径", "Please enter a remote file path").into());
-    }
-    if request.local_path.trim().is_empty() {
-        return Err(tr!("请填写本地保存路径", "Please enter a local save path").into());
-    }
-
-    let remote_path = request.remote_path.trim().to_string();
-    let file_name = remote_file_name(&remote_path).map_err(CommandError::from)?;
-    let resolved_local_path =
-        resolve_local_path(&request.local_path, &file_name).map_err(CommandError::from)?;
-
-    let saved_key_path = request.connection.key_path.clone();
-    // 统一入口：校验主机与用户名、解析认证方式、展开跳板机链并检查层数。
-    let config = build_connection_config(&request.connection)?;
-
-    // 所有可能失败的准备工作都必须在写断点、置 is_running 之前完成：之后再出错的话
-    // 没有工作线程来复位状态，此后每次开始都会报「已有任务在进行中」。
-    let auth_kind = match &config.auth {
-        AuthMethod::Password(_) => AuthKind::Password,
-        AuthMethod::PrivateKey { .. } => AuthKind::PrivateKey,
-    };
-
-    // 与上传对称：找的是「占着同一个本地保存位置」的断点（它们共用同一个临时文件），
-    // 能续传就接着传，否则由这次下载取代；其他位置的断点不受影响。
-    let existing_checkpoint = list_download_checkpoints().into_iter().find(|cp| {
-        path_matches_checkpoint(
-            &cp.local_path,
-            &resolved_local_path,
-            &request.local_path,
-            file_name_of(&remote_path),
-        )
-    });
-    let user_force_overwrite = request.force_overwrite.unwrap_or(false);
-    let mut should_resume = existing_checkpoint.as_ref().is_some_and(|cp| {
-        let trusted = if cp.verified_bytes > 0 {
-            cp.verified_bytes
-        } else {
-            cp.downloaded_bytes
-        };
-        path_matches_checkpoint(
-            &cp.local_path,
-            &resolved_local_path,
-            &request.local_path,
-            file_name_of(&remote_path),
-        ) && cp.remote_path.trim() == remote_path
-            && cp.host == request.connection.host
-            && cp.port == request.connection.port
-            && cp.username == request.connection.username
-            && can_resume_from(trusted, cp.file_size, cp.failure_reason.as_deref())
-            && matches!(
-                cp.status,
-                CheckpointStatus::InProgress | CheckpointStatus::Failed
-            )
-    });
-
-    if user_force_overwrite {
-        should_resume = false;
-    }
-
-    // 「远端文件是否还是断点记录的那一个」由传输线程在每次连接后核对（见 sftp::download 的 remote_changed）：
-    // 放在这里的话要同步连一次服务器，弱网下一次握手超时就直接报错，绕过了无限重试。
-
-    let (initial_downloaded_bytes, initial_verified_bytes, initial_retry_count) = if should_resume {
-        let cp = existing_checkpoint.as_ref().unwrap();
-        let trusted = if cp.verified_bytes > 0 {
-            cp.verified_bytes
-        } else {
-            cp.downloaded_bytes
-        };
-        (trusted, cp.verified_bytes, cp.retry_count)
-    } else {
-        (0, 0, 0)
-    };
-
-    let checkpoint = Arc::new(Mutex::new(DownloadCheckpoint {
-        // 续传沿用原来的断点文件；新任务用新的 id，不与任何已有断点共用文件。
-        id: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .map(|cp| cp.id.clone())
-            .unwrap_or_else(storage::new_id),
-        local_path: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .map(|cp| cp.local_path.clone())
-            .unwrap_or_else(|| resolved_local_path.clone()),
-        remote_path: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .map(|cp| cp.remote_path.clone())
-            .unwrap_or_else(|| remote_path.clone()),
-        host: request.connection.host.clone(),
-        port: request.connection.port,
-        username: request.connection.username.clone(),
-        auth_kind,
-        key_path: saved_key_path,
-        file_size: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .map(|cp| cp.file_size)
-            .unwrap_or(0),
-        remote_mtime: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .and_then(|cp| cp.remote_mtime),
-        downloaded_bytes: initial_downloaded_bytes,
-        verified_bytes: initial_verified_bytes,
-        retry_count: initial_retry_count,
-        failure_reason: None,
-        status: CheckpointStatus::InProgress,
-        // 与上传对称：新下载先写临时文件；续传旧断点时沿用它原来的方式。
-        staged: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .is_none_or(|cp| cp.staged),
-        // 续传时沿用断点里的记录；新传输从 0 开始，传输函数会在开头置为 true。
-        all_chunks_verified: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .is_some_and(|cp| cp.all_chunks_verified),
-        // 续传必须带上已完成的区间：并行传输的进度不是「开头连续的一段」，丢了它就会把没传的部分当成已传。
-        done_ranges: existing_checkpoint
-            .as_ref()
-            .filter(|_| should_resume)
-            .map(|cp| cp.done_ranges.clone())
-            .unwrap_or_default(),
-    }));
-
-    // 不续传时，占着同一保存位置的旧断点由这次下载取代：删掉它的断点文件和本地临时文件。
-    if let Some(old) = existing_checkpoint.as_ref().filter(|_| !should_resume) {
-        log::info!(
-            "download_checkpoint_superseded id={} target={} had_bytes={}",
-            old.id,
-            old.local_path,
-            old.downloaded_bytes
-        );
-        let _ = remove_download_checkpoint(&old.id);
-        if old.staged {
-            staging_cleanup::remove_local_staging(&old.local_path);
-        }
-    }
-    save_download_checkpoint(&*checkpoint.lock().map_err(|e| e.to_string())?)?;
+    // 与上传相同：开始方案由核心库决定，全部检查通过后才落盘。
+    let mut plan = job::plan_download(&TransferSpec {
+        connection: &request.connection,
+        local_path: &request.local_path,
+        remote_path: &request.remote_path,
+        force_overwrite: request.force_overwrite.unwrap_or(false),
+    })?;
+    plan.commit()?;
+    let DownloadPlan {
+        config,
+        checkpoint,
+        resume: should_resume,
+        ..
+    } = plan;
+    let initial_downloaded_bytes = checkpoint.downloaded_bytes;
+    let remote_path = checkpoint.remote_path.clone();
+    let checkpoint = Arc::new(Mutex::new(checkpoint));
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let force_overwrite = Arc::new(AtomicBool::new(!should_resume));

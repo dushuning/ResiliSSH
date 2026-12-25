@@ -13,6 +13,7 @@ pub mod connection;
 pub mod download_checkpoint;
 pub mod history;
 pub mod i18n;
+pub mod job;
 pub mod local_files;
 pub mod netwatch;
 pub mod power;
