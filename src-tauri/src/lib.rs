@@ -14,69 +14,47 @@ use resiliss_core::probe::{
 use resiliss_core::remote_browse::{
     CreateRemoteDirRequest, ListRemoteDirRequest, RemotePathsRequest,
 };
-use resiliss_core::report::{
-    completed_verify_summary, format_download_failure, format_upload_failure,
-    report_skipped_entries, ProgressMilestones,
-};
+use resiliss_core::report::report_skipped_entries;
 use resiliss_core::resume::{
-    discard_download_checkpoint, discard_upload_checkpoint, keep_checkpoint_if_resumable,
-    ClearCheckpointOutcome, SavedCheckpoints,
+    discard_download_checkpoint, discard_upload_checkpoint, ClearCheckpointOutcome,
+    SavedCheckpoints,
+};
+use resiliss_core::runner::{
+    run_transfer, Download, RetryNotice, RunOptions, TransferControls, TransferObserver,
+    TransferUpdate, Upload,
 };
 use resiliss_core::saved_batch::SavedBatch;
 use resiliss_core::{
-    activity, checkpoint, command_error, download_checkpoint, history, i18n, local_files, power,
-    probe, profiles, remote_browse, saved_batch, sftp, ssh_config, staging_cleanup, stall, storage,
-    tr,
+    activity, checkpoint, command_error, download_checkpoint, history, i18n, local_files, probe,
+    profiles, remote_browse, saved_batch, sftp, ssh_config, storage, tr,
 };
 
 use command_error::CommandError;
 use task_events::{ProgressThrottle, TaskEvents};
 
-use checkpoint::{list_checkpoints, remove_checkpoint, save_checkpoint, CheckpointStatus};
-use download_checkpoint::{
-    list_download_checkpoints, remove_download_checkpoint, save_download_checkpoint,
-};
-use history::{list_history, record_download_result, record_upload_result};
+use checkpoint::{list_checkpoints, CheckpointStatus};
+use download_checkpoint::list_download_checkpoints;
+use history::list_history;
 use profiles::{
     delete_profile, list_profiles, profile_secrets, save_profile, update_profile_extras,
     ConnectionProfile, ProfileSecrets, SaveProfileRequest, UpdateProfileExtrasRequest,
 };
 use sftp::{
-    abort_socket, download_with_resume, inspect_host_key, local_sha256, open_handshake,
+    abort_socket, inspect_host_key, local_sha256, open_handshake,
     run_remote_command as run_sftp_remote_command, test_connection as test_sftp_connection,
-    upload_with_resume, AbortHandles, CommandContext, CommandOutcome, DownloadCallbacks,
-    DownloadError, HostKeyInfo, RemoteDirListing, UploadCallbacks, UploadError,
+    AbortHandles, CommandContext, CommandOutcome, HostKeyInfo, RemoteDirListing,
     DEFAULT_CONNECTIONS,
 };
 
 use serde::{Deserialize, Serialize};
 use ssh_config::{list_ssh_hosts, resolve_host, SshHostEntry};
-use stall::{spawn_stall_watchdog, ProgressHeartbeat};
 use std::net::TcpStream;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_notification::NotificationExt;
-
-const TRANSFER_STALL_TIMEOUT_SECS: u64 = 45;
-
-/// 按传输阶段同步 stall 心跳：全文件校验关闭检测，块校验仅 defer，正常传输 touch
-fn sync_transfer_heartbeat(heartbeat: &ProgressHeartbeat, bytes: u64, status: &str) {
-    match status {
-        "verifying" | "committing" => heartbeat.set_active(false),
-        "chunk_verifying" => {
-            heartbeat.set_active(true);
-            heartbeat.defer_next_check();
-        }
-        _ => {
-            heartbeat.set_active(true);
-            heartbeat.touch(bytes);
-        }
-    }
-}
 
 #[derive(Default)]
 struct UploadRuntime {
@@ -257,6 +235,118 @@ struct DownloadRetryEvent {
     delay_ms: u64,
     message: String,
     retry_count: u32,
+}
+
+/// 开始传输前的两项检查：应用没有在关闭，这个方向上没有任务在跑。
+fn ensure_can_start(
+    app: &AppHandle,
+    already_running: bool,
+    busy_message: &str,
+) -> Result<(), CommandError> {
+    if app.state::<CloseGate>().requested.load(Ordering::Relaxed) {
+        return Err(tr!(
+            "应用正在关闭，不能启动新任务",
+            "The app is closing; new tasks cannot start"
+        )
+        .into());
+    }
+    if already_running {
+        return Err(busy_message.into());
+    }
+    Ok(())
+}
+
+/// 事件按方向分开命名，字节数字段的名字也不同（界面的两套类型如此约定）。
+#[derive(Clone, Copy)]
+enum EventDirection {
+    Upload,
+    Download,
+}
+
+/// 把核心库报告的进度和结果变成发给界面的事件、系统通知。这是图形界面在一次传输里做的全部事情。
+struct EventObserver {
+    app: AppHandle,
+    events: TaskEvents,
+    direction: EventDirection,
+    throttle: ProgressThrottle,
+}
+
+impl EventObserver {
+    fn new(app: &AppHandle, events: TaskEvents, direction: EventDirection) -> Self {
+        Self {
+            app: app.clone(),
+            events,
+            direction,
+            throttle: ProgressThrottle::default(),
+        }
+    }
+}
+
+impl TransferObserver for EventObserver {
+    fn wants_progress(&self, status: &str) -> bool {
+        self.throttle.should_emit(status)
+    }
+
+    fn update(&self, update: TransferUpdate) {
+        // 发不出去（窗口已销毁）不影响传输本身，所以结果一律忽略。
+        let _ = match self.direction {
+            EventDirection::Upload => self.events.emit(
+                &self.app,
+                "upload-progress",
+                UploadProgressEvent {
+                    failure: update.failure,
+                    uploaded_bytes: update.transferred_bytes,
+                    total_bytes: update.total_bytes,
+                    status: update.status,
+                    message: update.message,
+                    retry_count: update.retry_count,
+                    verify_summary: update.verify_summary,
+                    done_ranges: update.done_ranges,
+                },
+            ),
+            EventDirection::Download => self.events.emit(
+                &self.app,
+                "download-progress",
+                DownloadProgressEvent {
+                    failure: update.failure,
+                    downloaded_bytes: update.transferred_bytes,
+                    total_bytes: update.total_bytes,
+                    status: update.status,
+                    message: update.message,
+                    retry_count: update.retry_count,
+                    verify_summary: update.verify_summary,
+                    done_ranges: update.done_ranges,
+                },
+            ),
+        };
+    }
+
+    fn retry(&self, notice: RetryNotice) {
+        let _ = match self.direction {
+            EventDirection::Upload => self.events.emit(
+                &self.app,
+                "upload-retry",
+                UploadRetryEvent {
+                    delay_ms: notice.delay_ms,
+                    message: notice.message,
+                    retry_count: notice.retry_count,
+                },
+            ),
+            EventDirection::Download => self.events.emit(
+                &self.app,
+                "download-retry",
+                DownloadRetryEvent {
+                    delay_ms: notice.delay_ms,
+                    message: notice.message,
+                    retry_count: notice.retry_count,
+                },
+            ),
+        };
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        send_desktop_notification(&self.app, title, body);
+    }
 }
 
 fn send_desktop_notification(app: &AppHandle, title: &str, body: &str) {
@@ -686,16 +776,11 @@ fn start_upload(
 ) -> Result<(), CommandError> {
     let events = TaskEvents::new(request.task_id.clone())?;
     let mut state = runtime.lock().map_err(|e| e.to_string())?;
-    if app.state::<CloseGate>().requested.load(Ordering::Relaxed) {
-        return Err(tr!(
-            "应用正在关闭，不能启动新任务",
-            "The app is closing; new tasks cannot start"
-        )
-        .into());
-    }
-    if state.is_running {
-        return Err(tr!("已有上传任务在进行中", "An upload is already in progress").into());
-    }
+    ensure_can_start(
+        &app,
+        state.is_running,
+        tr!("已有上传任务在进行中", "An upload is already in progress"),
+    )?;
 
     // 这次传输对应哪份断点、接着传还是从头来、要不要取代别的断点，都由核心库决定（job 模块）。
     // 所有可能失败的检查都在 plan 里完成；之后才写断点、置 is_running——否则出错时没有工作线程
@@ -711,19 +796,13 @@ fn start_upload(
         config,
         checkpoint,
         resolved_remote_path,
-        resume: should_resume,
+        resume,
         ..
     } = plan;
-    let initial_uploaded_bytes = checkpoint.uploaded_bytes;
-    let checkpoint = Arc::new(Mutex::new(checkpoint));
 
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let force_overwrite = Arc::new(AtomicBool::new(!should_resume));
-    let strict_chunk_verify =
-        Arc::new(AtomicBool::new(request.strict_chunk_verify.unwrap_or(true)));
-    let abort_socket_holder = Arc::new(AbortHandles::default());
-    state.cancel_flag = Some(cancel_flag.clone());
-    state.abort_socket = Some(abort_socket_holder.clone());
+    let controls = TransferControls::default();
+    state.cancel_flag = Some(controls.cancel.clone());
+    state.abort_socket = Some(controls.aborts.clone());
     state.events = Some(events.clone());
     state.is_running = true;
     log::info!(
@@ -731,378 +810,26 @@ fn start_upload(
         events.task_id
     );
 
-    let remote_path = resolved_remote_path;
-    let local_path_string = request.local_path.clone();
-    let checkpoint_for_thread = checkpoint.clone();
-    let host_for_history = request.connection.host.clone();
-    let username_for_history = request.connection.username.clone();
-    let port_for_history = request.connection.port;
-
-    // 批量中的文件不逐个写历史、不逐个发通知：几百个文件会把历史挤满、把通知中心刷屏，
-    // 整批结束时由前端统一记一条历史、发一条汇总通知。
-    let report_per_file = !request.in_batch;
-    let connections = request.connections.unwrap_or(DEFAULT_CONNECTIONS);
+    let options = RunOptions {
+        config,
+        local_path: request.local_path,
+        remote_path: resolved_remote_path,
+        resume,
+        strict_chunk_verify: request.strict_chunk_verify.unwrap_or(true),
+        connections: request.connections.unwrap_or(DEFAULT_CONNECTIONS),
+        report_per_file: !request.in_batch,
+        stale_remote_part,
+    };
+    let observer = Arc::new(EventObserver::new(&app, events, EventDirection::Upload));
     thread::spawn(move || {
         // 最先声明、最后析构：线程以任何方式结束（含 panic）都会把运行状态复位。
         let _reset = ResetRuntimeOnExit::<UploadRuntime>::new(&app);
-        activity::info(
-            activity::Category::Transfer,
-            tr!(
-                format!(
-                    "开始上传 {} → {}:{}",
-                    local_path_string, host_for_history, remote_path
-                ),
-                format!(
-                    "Upload started {} → {}:{}",
-                    local_path_string, host_for_history, remote_path
-                )
-            ),
+        run_transfer::<Upload>(
+            options,
+            controls,
+            Arc::new(Mutex::new(checkpoint)),
+            observer,
         );
-        let milestones = Arc::new(ProgressMilestones::new("上传", "Uploaded"));
-        let heartbeat = Arc::new(ProgressHeartbeat::new(initial_uploaded_bytes));
-        let stall_timeout = Duration::from_secs(TRANSFER_STALL_TIMEOUT_SECS);
-        let stall_secs = TRANSFER_STALL_TIMEOUT_SECS;
-
-        let watchdog = spawn_stall_watchdog(
-            heartbeat.clone(),
-            cancel_flag.clone(),
-            abort_socket_holder.clone(),
-            stall_timeout,
-            {
-                let app = app.clone();
-                let events = events.clone();
-                let checkpoint = checkpoint_for_thread.clone();
-                move |stalled_bytes| {
-                    let (total, retry_count) = checkpoint
-                        .lock()
-                        .map(|cp| (cp.file_size, cp.retry_count))
-                        .unwrap_or((0, 0));
-                    let _ = events.emit(&app,
-                        "upload-progress",
-                        UploadProgressEvent {
-                            failure: None,
-                            uploaded_bytes: stalled_bytes,
-                            total_bytes: total,
-                            status: "stalled".into(),
-                            message: {
-                                activity::warn(
-                                    activity::Category::Network,
-                                    tr!(
-                                        format!("超过 {stall_secs} 秒没有任何进度，主动断开并重连"),
-                                        format!("No progress for {stall_secs} seconds, disconnecting to reconnect")
-                                    ),
-                                );
-                                tr!(
-                                    format!("传输超过 {stall_secs} 秒无响应，正在中断并重连..."),
-                                    format!("Transfer had no response for {stall_secs} seconds, reconnecting...")
-                                )
-                            },
-                            retry_count,
-                            verify_summary: None,
-                            done_ranges: None,
-                        },
-                    );
-                }
-            },
-        );
-
-        let strict_chunk_verify_summary = strict_chunk_verify.clone();
-        // 持有到本线程结束：包括断线后的无限重连等待，期间同样不该让电脑睡过去。
-        let _sleep_guard = power::SleepGuard::acquire("upload");
-        if let Some(stale) = stale_remote_part.as_deref() {
-            staging_cleanup::remove_remote_staging(&config, stale);
-        }
-        let result = upload_with_resume(
-            config,
-            PathBuf::from(&local_path_string).as_path(),
-            &remote_path,
-            cancel_flag,
-            force_overwrite,
-            strict_chunk_verify,
-            abort_socket_holder,
-            checkpoint_for_thread.clone(),
-            UploadCallbacks {
-                on_progress: Box::new({
-                    let app = app.clone();
-                    let events = events.clone();
-                    let heartbeat = heartbeat.clone();
-                    let milestones = milestones.clone();
-                    let checkpoint = checkpoint_for_thread.clone();
-                    let throttle = ProgressThrottle::default();
-                    move |uploaded, total, status, retry_count| {
-                        sync_transfer_heartbeat(&heartbeat, uploaded, status);
-                        milestones.observe(uploaded, total, status);
-                        // 「完成」事件只由工作线程收尾时发一次（带校验摘要）。这里再发一次的话，
-                        // 批量传输会把第二条算到下一个文件头上，传完后命令也会被触发两次。
-                        if status == "completed" {
-                            return;
-                        }
-                        // 心跳和里程碑日志每次都要更新（上面两行）；投递给界面的事件才需要节流。
-                        if !throttle.should_emit(status) {
-                            return;
-                        }
-                        let retry_hint = if retry_count > 0 {
-                            tr!(
-                                format!(" · 重试 {retry_count} 次"),
-                                format!(" · {retry_count} retries")
-                            )
-                        } else {
-                            String::new()
-                        };
-                        let _ = events.emit(
-                            &app,
-                            "upload-progress",
-                            UploadProgressEvent {
-                                failure: None,
-                                uploaded_bytes: uploaded,
-                                total_bytes: total,
-                                status: status.to_string(),
-                                message: tr!(
-                                    format!("已上传 {uploaded} / {total} 字节{retry_hint}"),
-                                    format!("Uploaded {uploaded} / {total} bytes{retry_hint}")
-                                ),
-                                retry_count,
-                                verify_summary: None,
-                                done_ranges: Some(
-                                    checkpoint
-                                        .lock()
-                                        .map(|cp| cp.done_ranges.ranges().to_vec())
-                                        .unwrap_or_default(),
-                                ),
-                            },
-                        );
-                    }
-                }),
-                on_retry: Box::new({
-                    let app = app.clone();
-                    let events = events.clone();
-                    let checkpoint = checkpoint_for_thread.clone();
-                    let heartbeat = heartbeat.clone();
-                    move |retry_count, delay_ms, message| {
-                        let (uploaded, total) = checkpoint
-                            .lock()
-                            .map(|cp| (cp.uploaded_bytes, cp.file_size))
-                            .unwrap_or((0, 0));
-                        sync_transfer_heartbeat(&heartbeat, uploaded, "retrying");
-                        if let Ok(cp) = checkpoint.lock() {
-                            let _ = save_checkpoint(&cp);
-                        }
-                        let retry_message = tr!(
-                            format!("{message}（第 {retry_count} 次重试）"),
-                            format!("{message} (attempt {retry_count})")
-                        );
-                        activity::warn(activity::classify_failure(message), retry_message.clone());
-                        let _ = events.emit(
-                            &app,
-                            "upload-retry",
-                            UploadRetryEvent {
-                                delay_ms,
-                                message: retry_message.clone(),
-                                retry_count,
-                            },
-                        );
-                        let _ = events.emit(
-                            &app,
-                            "upload-progress",
-                            UploadProgressEvent {
-                                failure: None,
-                                uploaded_bytes: uploaded,
-                                total_bytes: total,
-                                status: "retrying".into(),
-                                message: retry_message,
-                                retry_count,
-                                verify_summary: None,
-                                done_ranges: None,
-                            },
-                        );
-                    }
-                }),
-                on_activity: Box::new({
-                    let heartbeat = heartbeat.clone();
-                    move || {
-                        heartbeat.defer_next_check();
-                    }
-                }),
-            },
-            connections,
-        );
-
-        watchdog.stop();
-        heartbeat.set_active(false);
-
-        match result {
-            Ok(verification) => {
-                if let Ok(cp) = checkpoint_for_thread.lock() {
-                    // 完成后断点不再需要；删不掉只是多留一个文件（列表会过滤掉已完成的），记一笔即可。
-                    if let Err(error) = remove_checkpoint(&cp.id) {
-                        log::warn!(
-                            "upload_checkpoint_cleanup_failed id={} error={error}",
-                            cp.id
-                        );
-                        let _ = save_checkpoint(&cp);
-                    }
-                    let retry_hint = if cp.retry_count > 0 {
-                        tr!(
-                            format!("（共重试 {} 次）", cp.retry_count),
-                            format!(" ({} retries in total)", cp.retry_count)
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let message = tr!(
-                        format!("上传完成{retry_hint}"),
-                        format!("Upload complete{retry_hint}")
-                    );
-                    activity::success(
-                        activity::Category::Verify,
-                        completed_verify_summary(
-                            strict_chunk_verify_summary.load(Ordering::Relaxed),
-                            verification,
-                        ),
-                    );
-                    activity::success(
-                        activity::Category::Transfer,
-                        format!("{message} · {}", activity::format_bytes(cp.file_size)),
-                    );
-                    if report_per_file {
-                        record_upload_result(
-                            &cp.local_path,
-                            &cp.remote_path,
-                            &host_for_history,
-                            port_for_history,
-                            &username_for_history,
-                            cp.file_size,
-                            "completed",
-                            cp.retry_count,
-                            Some(message.clone()),
-                        );
-                    }
-                    if report_per_file {
-                        send_desktop_notification(&app, "ResiliSSH", &message);
-                    }
-                    let _ = events.emit(
-                        &app,
-                        "upload-progress",
-                        UploadProgressEvent {
-                            failure: None,
-                            uploaded_bytes: cp.file_size,
-                            total_bytes: cp.file_size,
-                            status: "completed".into(),
-                            message,
-                            retry_count: cp.retry_count,
-                            verify_summary: Some(completed_verify_summary(
-                                strict_chunk_verify_summary.load(Ordering::Relaxed),
-                                verification,
-                            )),
-                            done_ranges: None,
-                        },
-                    );
-                }
-            }
-            Err(UploadError::Cancelled) => {
-                if let Ok(cp) = checkpoint_for_thread.lock() {
-                    keep_checkpoint_if_resumable(&*cp, cp.uploaded_bytes);
-                    let message = tr!(
-                        format!("上传已取消，可稍后继续（已重试 {} 次）", cp.retry_count),
-                        format!(
-                            "Upload cancelled, you can continue later ({} retries so far)",
-                            cp.retry_count
-                        )
-                    );
-                    activity::info(
-                        activity::Category::Transfer,
-                        tr!(
-                            format!(
-                                "上传已取消，断点保存在 {} / {}",
-                                activity::format_bytes(cp.verified_bytes),
-                                activity::format_bytes(cp.file_size)
-                            ),
-                            format!(
-                                "Upload cancelled, checkpoint saved at {} / {}",
-                                activity::format_bytes(cp.verified_bytes),
-                                activity::format_bytes(cp.file_size)
-                            )
-                        ),
-                    );
-                    if report_per_file {
-                        record_upload_result(
-                            &cp.local_path,
-                            &cp.remote_path,
-                            &host_for_history,
-                            port_for_history,
-                            &username_for_history,
-                            cp.file_size,
-                            "cancelled",
-                            cp.retry_count,
-                            Some(message.clone()),
-                        );
-                    }
-                    let _ = events.emit(
-                        &app,
-                        "upload-progress",
-                        UploadProgressEvent {
-                            failure: None,
-                            uploaded_bytes: cp.uploaded_bytes,
-                            total_bytes: cp.file_size,
-                            status: "cancelled".into(),
-                            message,
-                            retry_count: cp.retry_count,
-                            verify_summary: None,
-                            done_ranges: None,
-                        },
-                    );
-                }
-            }
-            Err(err) => {
-                if let Ok(mut cp) = checkpoint_for_thread.lock() {
-                    cp.status = CheckpointStatus::Failed;
-                    keep_checkpoint_if_resumable(&*cp, cp.uploaded_bytes);
-                    let message = format_upload_failure(&err, &cp.remote_path, cp.retry_count);
-                    let failure = err.failure();
-                    log::warn!(
-                        "transfer_failed task_id={} code={} retryable={}",
-                        events.task_id,
-                        failure.code,
-                        failure.retryable
-                    );
-                    activity::error(activity::classify_failure(&message), message.clone());
-                    if report_per_file {
-                        record_upload_result(
-                            &cp.local_path,
-                            &cp.remote_path,
-                            &host_for_history,
-                            port_for_history,
-                            &username_for_history,
-                            cp.file_size,
-                            "failed",
-                            cp.retry_count,
-                            Some(message.clone()),
-                        );
-                    }
-                    if report_per_file {
-                        send_desktop_notification(
-                            &app,
-                            tr!("ResiliSSH 上传失败", "ResiliSSH Upload failed"),
-                            &message,
-                        );
-                    }
-                    let _ = events.emit(
-                        &app,
-                        "upload-progress",
-                        UploadProgressEvent {
-                            failure: Some(failure),
-                            uploaded_bytes: cp.uploaded_bytes,
-                            total_bytes: cp.file_size,
-                            status: "failed".into(),
-                            message,
-                            retry_count: cp.retry_count,
-                            verify_summary: None,
-                            done_ranges: None,
-                        },
-                    );
-                }
-            }
-        }
     });
 
     Ok(())
@@ -1156,20 +883,14 @@ fn start_download(
     request: StartDownloadRequest,
 ) -> Result<(), CommandError> {
     let events = TaskEvents::new(request.task_id.clone())?;
-    // 与上传一样全程持锁：从「检查是否在运行」到「写断点、登记工作线程」之间只有本地磁盘操作
-    // （联网核对已挪到传输线程里），不会卡住关窗检查和取消。中途放锁的话，两次并发的开始请求里
-    // 后到的那个会在锁外清掉先到者刚写好的断点，然后才被拒绝。
+    // 与上传一样全程持锁：从「检查是否在运行」到「写断点、登记工作线程」之间只有本地磁盘操作，
+    // 不会卡住关窗检查和取消。中途放锁的话，两次并发的开始请求里后到的那个会清掉先到者刚写好的断点。
     let mut state = runtime.lock().map_err(|e| e.to_string())?;
-    if app.state::<CloseGate>().requested.load(Ordering::Relaxed) {
-        return Err(tr!(
-            "应用正在关闭，不能启动新任务",
-            "The app is closing; new tasks cannot start"
-        )
-        .into());
-    }
-    if state.is_running {
-        return Err(tr!("已有下载任务在进行中", "A download is already in progress").into());
-    }
+    ensure_can_start(
+        &app,
+        state.is_running,
+        tr!("已有下载任务在进行中", "A download is already in progress"),
+    )?;
 
     // 与上传相同：开始方案由核心库决定，全部检查通过后才落盘。
     let mut plan = job::plan_download(&TransferSpec {
@@ -1182,20 +903,13 @@ fn start_download(
     let DownloadPlan {
         config,
         checkpoint,
-        resume: should_resume,
+        resume,
         ..
     } = plan;
-    let initial_downloaded_bytes = checkpoint.downloaded_bytes;
-    let remote_path = checkpoint.remote_path.clone();
-    let checkpoint = Arc::new(Mutex::new(checkpoint));
 
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let force_overwrite = Arc::new(AtomicBool::new(!should_resume));
-    let strict_chunk_verify =
-        Arc::new(AtomicBool::new(request.strict_chunk_verify.unwrap_or(true)));
-    let abort_socket_holder = Arc::new(AbortHandles::default());
-    state.cancel_flag = Some(cancel_flag.clone());
-    state.abort_socket = Some(abort_socket_holder.clone());
+    let controls = TransferControls::default();
+    state.cancel_flag = Some(controls.cancel.clone());
+    state.abort_socket = Some(controls.aborts.clone());
     state.events = Some(events.clone());
     state.is_running = true;
     log::info!(
@@ -1203,372 +917,25 @@ fn start_download(
         events.task_id
     );
 
-    let local_path_string = request.local_path.clone();
-    let checkpoint_for_thread = checkpoint.clone();
-    let host_for_history = request.connection.host.clone();
-    let username_for_history = request.connection.username.clone();
-    let port_for_history = request.connection.port;
-
-    // 批量中的文件不逐个写历史、不逐个发通知：几百个文件会把历史挤满、把通知中心刷屏，
-    // 整批结束时由前端统一记一条历史、发一条汇总通知。
-    let report_per_file = !request.in_batch;
-    let connections = request.connections.unwrap_or(DEFAULT_CONNECTIONS);
+    let options = RunOptions {
+        config,
+        local_path: request.local_path,
+        remote_path: checkpoint.remote_path.clone(),
+        resume,
+        strict_chunk_verify: request.strict_chunk_verify.unwrap_or(true),
+        connections: request.connections.unwrap_or(DEFAULT_CONNECTIONS),
+        report_per_file: !request.in_batch,
+        stale_remote_part: None,
+    };
+    let observer = Arc::new(EventObserver::new(&app, events, EventDirection::Download));
     thread::spawn(move || {
-        // 最先声明、最后析构：线程以任何方式结束（含 panic）都会把运行状态复位。
         let _reset = ResetRuntimeOnExit::<DownloadRuntime>::new(&app);
-        activity::info(
-            activity::Category::Transfer,
-            tr!(
-                format!(
-                    "开始下载 {}:{} → {}",
-                    host_for_history, remote_path, local_path_string
-                ),
-                format!(
-                    "Download started {}:{} → {}",
-                    host_for_history, remote_path, local_path_string
-                )
-            ),
+        run_transfer::<Download>(
+            options,
+            controls,
+            Arc::new(Mutex::new(checkpoint)),
+            observer,
         );
-        let milestones = Arc::new(ProgressMilestones::new("下载", "Downloaded"));
-        let heartbeat = Arc::new(ProgressHeartbeat::new(initial_downloaded_bytes));
-        let stall_timeout = Duration::from_secs(TRANSFER_STALL_TIMEOUT_SECS);
-        let stall_secs = TRANSFER_STALL_TIMEOUT_SECS;
-
-        let watchdog = spawn_stall_watchdog(
-            heartbeat.clone(),
-            cancel_flag.clone(),
-            abort_socket_holder.clone(),
-            stall_timeout,
-            {
-                let app = app.clone();
-                let events = events.clone();
-                let checkpoint = checkpoint_for_thread.clone();
-                move |stalled_bytes| {
-                    let (total, retry_count) = checkpoint
-                        .lock()
-                        .map(|cp| (cp.file_size, cp.retry_count))
-                        .unwrap_or((0, 0));
-                    let _ = events.emit(&app,
-                        "download-progress",
-                        DownloadProgressEvent {
-                            failure: None,
-                            downloaded_bytes: stalled_bytes,
-                            total_bytes: total,
-                            status: "stalled".into(),
-                            message: {
-                                activity::warn(
-                                    activity::Category::Network,
-                                    tr!(
-                                        format!("超过 {stall_secs} 秒没有任何进度，主动断开并重连"),
-                                        format!("No progress for {stall_secs} seconds, disconnecting to reconnect")
-                                    ),
-                                );
-                                tr!(
-                                    format!("传输超过 {stall_secs} 秒无响应，正在中断并重连..."),
-                                    format!("Transfer had no response for {stall_secs} seconds, reconnecting...")
-                                )
-                            },
-                            retry_count,
-                            verify_summary: None,
-                            done_ranges: None,
-                        },
-                    );
-                }
-            },
-        );
-
-        let strict_chunk_verify_summary = strict_chunk_verify.clone();
-        let _sleep_guard = power::SleepGuard::acquire("download");
-        let result = download_with_resume(
-            config,
-            &remote_path,
-            &local_path_string,
-            cancel_flag,
-            force_overwrite,
-            strict_chunk_verify,
-            abort_socket_holder,
-            checkpoint_for_thread.clone(),
-            DownloadCallbacks {
-                on_progress: Box::new({
-                    let app = app.clone();
-                    let events = events.clone();
-                    let heartbeat = heartbeat.clone();
-                    let milestones = milestones.clone();
-                    let checkpoint = checkpoint_for_thread.clone();
-                    let throttle = ProgressThrottle::default();
-                    move |downloaded, total, status, retry_count| {
-                        sync_transfer_heartbeat(&heartbeat, downloaded, status);
-                        milestones.observe(downloaded, total, status);
-                        // 「完成」事件只由工作线程收尾时发一次（带校验摘要）。这里再发一次的话，
-                        // 批量传输会把第二条算到下一个文件头上，传完后命令也会被触发两次。
-                        if status == "completed" {
-                            return;
-                        }
-                        // 心跳和里程碑日志每次都要更新（上面两行）；投递给界面的事件才需要节流。
-                        if !throttle.should_emit(status) {
-                            return;
-                        }
-                        let retry_hint = if retry_count > 0 {
-                            tr!(
-                                format!(" · 重试 {retry_count} 次"),
-                                format!(" · {retry_count} retries")
-                            )
-                        } else {
-                            String::new()
-                        };
-                        let _ = events.emit(
-                            &app,
-                            "download-progress",
-                            DownloadProgressEvent {
-                                failure: None,
-                                downloaded_bytes: downloaded,
-                                total_bytes: total,
-                                status: status.to_string(),
-                                message: tr!(
-                                    format!("已下载 {downloaded} / {total} 字节{retry_hint}"),
-                                    format!("Downloaded {downloaded} / {total} bytes{retry_hint}")
-                                ),
-                                retry_count,
-                                verify_summary: None,
-                                done_ranges: Some(
-                                    checkpoint
-                                        .lock()
-                                        .map(|cp| cp.done_ranges.ranges().to_vec())
-                                        .unwrap_or_default(),
-                                ),
-                            },
-                        );
-                    }
-                }),
-                on_retry: Box::new({
-                    let app = app.clone();
-                    let events = events.clone();
-                    let checkpoint = checkpoint_for_thread.clone();
-                    let heartbeat = heartbeat.clone();
-                    move |retry_count, delay_ms, message| {
-                        let (downloaded, total) = checkpoint
-                            .lock()
-                            .map(|cp| (cp.downloaded_bytes, cp.file_size))
-                            .unwrap_or((0, 0));
-                        sync_transfer_heartbeat(&heartbeat, downloaded, "retrying");
-                        if let Ok(cp) = checkpoint.lock() {
-                            let _ = save_download_checkpoint(&cp);
-                        }
-                        let retry_message = tr!(
-                            format!("{message}（第 {retry_count} 次重试）"),
-                            format!("{message} (attempt {retry_count})")
-                        );
-                        activity::warn(activity::classify_failure(message), retry_message.clone());
-                        let _ = events.emit(
-                            &app,
-                            "download-retry",
-                            DownloadRetryEvent {
-                                delay_ms,
-                                message: retry_message.clone(),
-                                retry_count,
-                            },
-                        );
-                        let _ = events.emit(
-                            &app,
-                            "download-progress",
-                            DownloadProgressEvent {
-                                failure: None,
-                                downloaded_bytes: downloaded,
-                                total_bytes: total,
-                                status: "retrying".into(),
-                                message: retry_message,
-                                retry_count,
-                                verify_summary: None,
-                                done_ranges: None,
-                            },
-                        );
-                    }
-                }),
-                on_activity: Box::new({
-                    let heartbeat = heartbeat.clone();
-                    move || {
-                        heartbeat.defer_next_check();
-                    }
-                }),
-            },
-            connections,
-        );
-
-        watchdog.stop();
-        heartbeat.set_active(false);
-
-        match result {
-            Ok(verification) => {
-                if let Ok(cp) = checkpoint_for_thread.lock() {
-                    if let Err(error) = remove_download_checkpoint(&cp.id) {
-                        log::warn!(
-                            "download_checkpoint_cleanup_failed id={} error={error}",
-                            cp.id
-                        );
-                        let _ = save_download_checkpoint(&cp);
-                    }
-                    let retry_hint = if cp.retry_count > 0 {
-                        tr!(
-                            format!("（共重试 {} 次）", cp.retry_count),
-                            format!(" ({} retries in total)", cp.retry_count)
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let message = tr!(
-                        format!("下载完成{retry_hint}"),
-                        format!("Download complete{retry_hint}")
-                    );
-                    activity::success(
-                        activity::Category::Verify,
-                        completed_verify_summary(
-                            strict_chunk_verify_summary.load(Ordering::Relaxed),
-                            verification,
-                        ),
-                    );
-                    activity::success(
-                        activity::Category::Transfer,
-                        format!("{message} · {}", activity::format_bytes(cp.file_size)),
-                    );
-                    if report_per_file {
-                        record_download_result(
-                            &cp.local_path,
-                            &cp.remote_path,
-                            &host_for_history,
-                            port_for_history,
-                            &username_for_history,
-                            cp.file_size,
-                            "completed",
-                            cp.retry_count,
-                            Some(message.clone()),
-                        );
-                    }
-                    if report_per_file {
-                        send_desktop_notification(&app, "ResiliSSH", &message);
-                    }
-                    let _ = events.emit(
-                        &app,
-                        "download-progress",
-                        DownloadProgressEvent {
-                            failure: None,
-                            downloaded_bytes: cp.file_size,
-                            total_bytes: cp.file_size,
-                            status: "completed".into(),
-                            message,
-                            retry_count: cp.retry_count,
-                            verify_summary: Some(completed_verify_summary(
-                                strict_chunk_verify_summary.load(Ordering::Relaxed),
-                                verification,
-                            )),
-                            done_ranges: None,
-                        },
-                    );
-                }
-            }
-            Err(DownloadError::Cancelled) => {
-                if let Ok(cp) = checkpoint_for_thread.lock() {
-                    keep_checkpoint_if_resumable(&*cp, cp.downloaded_bytes);
-                    let message = tr!(
-                        format!("下载已取消，可稍后继续（已重试 {} 次）", cp.retry_count),
-                        format!(
-                            "Download cancelled, you can continue later ({} retries so far)",
-                            cp.retry_count
-                        )
-                    );
-                    activity::info(
-                        activity::Category::Transfer,
-                        tr!(
-                            format!(
-                                "下载已取消，断点保存在 {} / {}",
-                                activity::format_bytes(cp.verified_bytes),
-                                activity::format_bytes(cp.file_size)
-                            ),
-                            format!(
-                                "Download cancelled, checkpoint saved at {} / {}",
-                                activity::format_bytes(cp.verified_bytes),
-                                activity::format_bytes(cp.file_size)
-                            )
-                        ),
-                    );
-                    if report_per_file {
-                        record_download_result(
-                            &cp.local_path,
-                            &cp.remote_path,
-                            &host_for_history,
-                            port_for_history,
-                            &username_for_history,
-                            cp.file_size,
-                            "cancelled",
-                            cp.retry_count,
-                            Some(message.clone()),
-                        );
-                    }
-                    let _ = events.emit(
-                        &app,
-                        "download-progress",
-                        DownloadProgressEvent {
-                            failure: None,
-                            downloaded_bytes: cp.downloaded_bytes,
-                            total_bytes: cp.file_size,
-                            status: "cancelled".into(),
-                            message,
-                            retry_count: cp.retry_count,
-                            verify_summary: None,
-                            done_ranges: None,
-                        },
-                    );
-                }
-            }
-            Err(err) => {
-                if let Ok(mut cp) = checkpoint_for_thread.lock() {
-                    cp.status = CheckpointStatus::Failed;
-                    keep_checkpoint_if_resumable(&*cp, cp.downloaded_bytes);
-                    let message = format_download_failure(&err, &cp.remote_path, cp.retry_count);
-                    let failure = err.failure();
-                    log::warn!(
-                        "transfer_failed task_id={} code={} retryable={}",
-                        events.task_id,
-                        failure.code,
-                        failure.retryable
-                    );
-                    activity::error(activity::classify_failure(&message), message.clone());
-                    if report_per_file {
-                        record_download_result(
-                            &cp.local_path,
-                            &cp.remote_path,
-                            &host_for_history,
-                            port_for_history,
-                            &username_for_history,
-                            cp.file_size,
-                            "failed",
-                            cp.retry_count,
-                            Some(message.clone()),
-                        );
-                    }
-                    if report_per_file {
-                        send_desktop_notification(
-                            &app,
-                            tr!("ResiliSSH 下载失败", "ResiliSSH Download failed"),
-                            &message,
-                        );
-                    }
-                    let _ = events.emit(
-                        &app,
-                        "download-progress",
-                        DownloadProgressEvent {
-                            failure: Some(failure),
-                            downloaded_bytes: cp.downloaded_bytes,
-                            total_bytes: cp.file_size,
-                            status: "failed".into(),
-                            message,
-                            retry_count: cp.retry_count,
-                            verify_summary: None,
-                            done_ranges: None,
-                        },
-                    );
-                }
-            }
-        }
     });
 
     Ok(())

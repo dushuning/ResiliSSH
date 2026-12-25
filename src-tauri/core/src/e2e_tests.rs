@@ -1183,6 +1183,193 @@ fn e2e_final_hash_catches_damage_after_chunks_were_verified() {
     );
 }
 
+/// 记录一次传输里外壳收到的全部通知；可在进度到达某个位置时请求取消（只触发一次）。
+struct RecordingObserver {
+    updates: Mutex<Vec<crate::runner::TransferUpdate>>,
+    notifications: Mutex<Vec<String>>,
+    cancel_at: Option<(u64, Arc<AtomicBool>)>,
+}
+
+impl RecordingObserver {
+    fn new(cancel_at: Option<(u64, Arc<AtomicBool>)>) -> Arc<Self> {
+        Arc::new(Self {
+            updates: Mutex::new(Vec::new()),
+            notifications: Mutex::new(Vec::new()),
+            cancel_at,
+        })
+    }
+
+    fn last(&self) -> crate::runner::TransferUpdate {
+        self.updates
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("at least one update")
+    }
+
+    fn statuses(&self) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        for update in self.updates.lock().unwrap().iter() {
+            if seen.last() != Some(&update.status) {
+                seen.push(update.status.clone());
+            }
+        }
+        seen
+    }
+}
+
+impl crate::runner::TransferObserver for RecordingObserver {
+    fn update(&self, update: crate::runner::TransferUpdate) {
+        if let Some((at, cancel)) = &self.cancel_at {
+            if update.transferred_bytes >= *at {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.updates.lock().unwrap().push(update);
+    }
+    fn retry(&self, _notice: crate::runner::RetryNotice) {}
+    fn notify(&self, title: &str, _body: &str) {
+        self.notifications.lock().unwrap().push(title.to_string());
+    }
+}
+
+/// 图形界面「开始传输」背后的完整流程，不经过窗口直接跑一遍：
+/// 开始方案 → 运行 → 中途取消（断点留下）→ 再次开始（在原断点上接着传）→ 完成（断点清除、写历史、通知）。
+/// 这段流程以前写在界面的命令里，只能在真实窗口里手动验证。
+#[test]
+fn e2e_runner_drives_start_cancel_resume_and_finish_without_a_window() {
+    use crate::job::{plan_download, plan_upload, TransferSpec};
+    use crate::runner::{run_transfer, status, Download, RunOptions, TransferControls, Upload};
+
+    let _guard = serial();
+    let Some(env) = env("runner") else {
+        return;
+    };
+    let connection = connection_request(&env);
+    let local = env.work.join("local/runner.bin");
+    std::fs::write(&local, sample_bytes(FILE_SIZE, 118)).unwrap();
+    let local_str = local.to_string_lossy().to_string();
+    let remote = env.work.join("remote/runner.bin");
+    let remote_str = remote.to_string_lossy().to_string();
+    let upload_spec = TransferSpec {
+        connection: &connection,
+        local_path: &local_str,
+        remote_path: &remote_str,
+        force_overwrite: false,
+    };
+    let run_upload = |cancel_at: Option<u64>| {
+        let mut plan = plan_upload(&upload_spec).expect("plan");
+        let stale_remote_part = plan.commit().expect("commit");
+        let resumed_from = plan.checkpoint.uploaded_bytes;
+        let controls = TransferControls::default();
+        let observer = RecordingObserver::new(cancel_at.map(|at| (at, controls.cancel.clone())));
+        let finished = run_transfer::<Upload>(
+            RunOptions {
+                config: plan.config.clone(),
+                local_path: local_str.clone(),
+                remote_path: plan.resolved_remote_path.clone(),
+                resume: plan.resume,
+                strict_chunk_verify: true,
+                connections: SINGLE_CONNECTION,
+                report_per_file: true,
+                stale_remote_part,
+            },
+            controls,
+            Arc::new(Mutex::new(plan.checkpoint)),
+            observer.clone(),
+        );
+        (finished, resumed_from, observer)
+    };
+
+    // 第一次：传到一半取消。
+    let (finished, _, observer) = run_upload(Some(CANCEL_AT));
+    assert!(!finished);
+    assert_eq!(observer.last().status, status::CANCELLED);
+    assert!(
+        observer.notifications.lock().unwrap().is_empty(),
+        "a cancel is not announced"
+    );
+    let saved = crate::checkpoint::list_checkpoints();
+    assert_eq!(saved.len(), 1, "the cancelled upload keeps its checkpoint");
+    assert!(saved[0].uploaded_bytes >= CANCEL_AT);
+    assert!(!remote.exists(), "nothing is promoted before verification");
+
+    // 第二次：同一个任务，接着传完。
+    let (finished, resumed_from, observer) = run_upload(None);
+    assert!(finished);
+    assert!(resumed_from >= CANCEL_AT, "resumed from {resumed_from}");
+    let done = observer.last();
+    assert_eq!(done.status, status::COMPLETED);
+    assert_eq!(done.transferred_bytes, FILE_SIZE as u64);
+    assert!(
+        done.verify_summary.is_some(),
+        "completion says how it was verified"
+    );
+    let statuses = observer.statuses();
+    assert!(
+        statuses.contains(&status::VERIFYING.to_string()),
+        "{statuses:?}"
+    );
+    assert_eq!(
+        *observer.notifications.lock().unwrap(),
+        vec!["ResiliSSH".to_string()]
+    );
+    assert!(
+        crate::checkpoint::list_checkpoints().is_empty(),
+        "a finished task leaves no checkpoint"
+    );
+    assert_same_file(&local, &remote);
+    let history = crate::history::list_history().expect("history");
+    let outcomes: Vec<(&str, &str)> = history
+        .iter()
+        .map(|entry| (entry.direction.as_str(), entry.status.as_str()))
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![("upload", "completed"), ("upload", "cancelled")]
+    );
+
+    // 下载走同一个运行函数：下回来的文件与原文件一致，断点同样清除。
+    let back = env.work.join("local/runner-back.bin");
+    let back_str = back.to_string_lossy().to_string();
+    let mut plan = plan_download(&TransferSpec {
+        connection: &connection,
+        local_path: &back_str,
+        remote_path: &remote_str,
+        force_overwrite: false,
+    })
+    .expect("plan download");
+    plan.commit().expect("commit download");
+    let observer = RecordingObserver::new(None);
+    let finished = run_transfer::<Download>(
+        RunOptions {
+            config: plan.config.clone(),
+            local_path: back_str.clone(),
+            remote_path: plan.checkpoint.remote_path.clone(),
+            resume: plan.resume,
+            strict_chunk_verify: true,
+            connections: SINGLE_CONNECTION,
+            // 批量中的文件：不逐个写历史、不逐个通知。
+            report_per_file: false,
+            stale_remote_part: None,
+        },
+        TransferControls::default(),
+        Arc::new(Mutex::new(plan.checkpoint)),
+        observer.clone(),
+    );
+    assert!(finished);
+    assert_eq!(observer.last().status, status::COMPLETED);
+    assert!(observer.notifications.lock().unwrap().is_empty());
+    assert!(crate::download_checkpoint::list_download_checkpoints().is_empty());
+    assert_same_file(&local, &back);
+    assert_eq!(
+        crate::history::list_history().expect("history").len(),
+        2,
+        "a file inside a batch is not recorded on its own"
+    );
+}
+
 /// 测试用的小内存盘：挂载后只有十几 MB，用来真实地制造「服务器磁盘写满」。离开作用域时卸载。
 struct RamDisk {
     device: String,

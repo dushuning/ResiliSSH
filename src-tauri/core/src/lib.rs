@@ -23,6 +23,7 @@ pub mod remote_browse;
 pub mod report;
 pub mod resume;
 pub mod retry;
+pub mod runner;
 pub mod saved_batch;
 pub mod secrets;
 pub mod sftp;

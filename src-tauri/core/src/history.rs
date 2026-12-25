@@ -74,85 +74,43 @@ pub fn append_history(entry: UploadHistoryEntry) -> Result<(), String> {
     save_store(&store)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "上传与下载的收尾逻辑合并为一条通用工作线程时改为传结构体；届时此标注会因不再触发而报错，提醒删除"
-)]
-pub fn record_upload_result(
-    local_path: &str,
-    remote_path: &str,
-    host: &str,
-    port: u16,
-    username: &str,
-    file_size: u64,
-    status: &str,
-    retry_count: u32,
-    message: Option<String>,
-) {
-    let finished_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-
-    let entry = UploadHistoryEntry {
-        id: new_id(),
-        local_path: local_path.to_string(),
-        remote_path: remote_path.to_string(),
-        host: host.to_string(),
-        port,
-        username: username.to_string(),
-        file_size,
-        status: status.to_string(),
-        retry_count,
-        finished_at,
-        message,
-        direction: "upload".to_string(),
-        batch: None,
-    };
-
-    if let Err(err) = append_history(entry) {
-        log::warn!("failed to save upload history: {err}");
-    }
+/// 一次单文件传输写进历史所需的信息。
+pub struct TransferRecord {
+    /// "upload" 或 "download"。
+    pub direction: &'static str,
+    pub local_path: String,
+    pub remote_path: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub file_size: u64,
+    pub retry_count: u32,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "上传与下载的收尾逻辑合并为一条通用工作线程时改为传结构体；届时此标注会因不再触发而报错，提醒删除"
-)]
-pub fn record_download_result(
-    local_path: &str,
-    remote_path: &str,
-    host: &str,
-    port: u16,
-    username: &str,
-    file_size: u64,
-    status: &str,
-    retry_count: u32,
-    message: Option<String>,
-) {
+/// 把一次传输的结果记入历史。写不进去只记日志：历史是给用户回看的，不能因为它影响传输本身的结果。
+pub fn record_result(record: TransferRecord, status: &str, message: &str) {
     let finished_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-
+    let direction = record.direction;
     let entry = UploadHistoryEntry {
         id: new_id(),
-        local_path: local_path.to_string(),
-        remote_path: remote_path.to_string(),
-        host: host.to_string(),
-        port,
-        username: username.to_string(),
-        file_size,
+        local_path: record.local_path,
+        remote_path: record.remote_path,
+        host: record.host,
+        port: record.port,
+        username: record.username,
+        file_size: record.file_size,
         status: status.to_string(),
-        retry_count,
+        retry_count: record.retry_count,
         finished_at,
-        message,
-        direction: "download".to_string(),
+        message: Some(message.to_string()),
+        direction: direction.to_string(),
         batch: None,
     };
-
     if let Err(err) = append_history(entry) {
-        log::warn!("failed to save download history: {err}");
+        log::warn!("failed to save {direction} history: {err}");
     }
 }
 
