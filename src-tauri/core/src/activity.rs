@@ -33,6 +33,8 @@ pub enum Category {
     Transfer,
     Verify,
     Command,
+    /// 应用自己的本地数据（服务器列表、历史）出了问题。
+    Storage,
 }
 
 #[derive(Debug, Clone, Serialize)]

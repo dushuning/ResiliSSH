@@ -5,6 +5,9 @@
 ## [Unreleased]
 
 ### Fixed
+- Quitting with ⌘Q (or the Quit menu item) now goes through the same steps as closing the window: it asks first when a task is running, offers to save an unsaved server edit, and waits for transfers to stop and write their last checkpoint. It used to end the process on the spot. Quitting from the Dock icon's menu, or by shutting down, still ends it immediately — checkpoints are written atomically and survive, at most the last second of progress is sent again.
+- A damaged data file (saved servers, history) no longer just looks like an empty list: the Log page shows an error saying which file was damaged and where the original was kept.
+- Saving or deleting a server no longer blocks other work on the app's data while macOS is waiting for an answer to a Keychain prompt (transfers recording history, the command-line tool running at the same time).
 - Preserve remote I/O error kinds and verification failure causes. Return structured errors from upload/download start and preflight commands; distinguish inaccessible remote paths from missing files during upload preflight.
 - Add structured failure codes, retryability and recovery hints to transfer failure events. Preserve SFTP status codes at session/open/stat/rename boundaries and share classification between retry decisions and UI metadata; retain a legacy fallback for errors still represented as text.
 - Tag every transfer attempt and command output with a task ID and ordered sequence. Ignore late, duplicate and out-of-order events, including after cancellation/retry and between batch files. Restore the active task ID when reconnecting the frontend to a running transfer.

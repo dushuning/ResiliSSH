@@ -122,7 +122,7 @@ What this shows, and what it doesn't:
 
 Grab the `.dmg` for your Mac from [Releases](https://github.com/dushuning/ResiliSSH/releases) and drag ResiliSSH into Applications. There is one download per processor, about 3 MB each: `arm64` for Apple Silicon (M1 and later), `x64` for Intel. Not sure which you have?  → **About This Mac** shows "Chip: Apple M…" or "Processor: Intel…".
 
-> Builds are not notarized yet. If macOS blocks the first launch, right-click the app and choose **Open**. Until builds are signed, macOS may also ask once per build to allow Keychain access — choose **Always Allow**.
+> Builds are not signed or notarized. If macOS blocks the first launch, right-click the app and choose **Open**. macOS may also ask once after each update to allow Keychain access — choose **Always Allow**.
 
 ### Build from source
 
@@ -177,7 +177,7 @@ ResiliSSH has no telemetry and makes no network connections other than to the se
 
 ## Development
 
-Prerequisites: [Rust](https://www.rust-lang.org/tools/install) (stable) and Node.js 18+.
+Prerequisites: [Rust](https://www.rust-lang.org/tools/install) (stable) and Node.js 20+.
 
 ```bash
 npm install

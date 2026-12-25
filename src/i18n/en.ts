@@ -290,6 +290,7 @@ export const en: Record<string, string> = {
   "指纹": "Host key",
   "网络": "Network",
   "权限": "Permissions",
+  "本地数据": "Local data",
   "传输": "Transfer",
   "校验": "Verification",
   "命令": "Command",

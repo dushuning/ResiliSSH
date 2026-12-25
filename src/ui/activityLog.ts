@@ -16,7 +16,8 @@ export type LogCategory =
   | "permission"
   | "transfer"
   | "verify"
-  | "command";
+  | "command"
+  | "storage";
 export type LogFilter = "all" | "warn" | "error";
 
 export interface ActivityEntry {
@@ -36,6 +37,7 @@ const CATEGORY_LABEL: Record<LogCategory, string> = {
   transfer: t("传输"),
   verify: t("校验"),
   command: t("命令"),
+  storage: t("本地数据"),
 };
 
 const LEVEL_LABEL: Record<LogLevel, string> = {

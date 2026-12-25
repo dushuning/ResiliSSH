@@ -228,38 +228,30 @@ pub fn save_profile(request: SaveProfileRequest) -> Result<ConnectionProfile, St
         }
     }
 
-    let _guard = lock_store()?;
-    let mut store = load_store()?;
-    let existing = match request.id.as_deref().filter(|id| !id.is_empty()) {
-        Some(id) => Some(
-            store
-                .profiles
-                .iter()
-                .find(|p| p.id == id)
-                .cloned()
-                .ok_or_else(|| {
-                    crate::tr!("连接配置不存在", "Connection profile not found").to_string()
-                })?,
-        ),
-        None => None,
+    let request_id = request.id.as_deref().filter(|id| !id.is_empty());
+    let jump_profile_id = request.jump_profile_id.clone().filter(|id| !id.is_empty());
+    // 新建时的 id 在这里定下来，钥匙串条目和最后写入的配置用同一个。
+    let fresh_id = new_id();
+
+    // 分三步，钥匙串操作夹在中间且不持有存储锁：读写钥匙串可能弹出系统授权框并一直等到用户点击
+    // （没有签名的应用每次更新后都会再问一遍），这期间若占着锁，写历史、保存批量进度，
+    // 以及另一个进程里的命令行工具都会被卡住。
+    // 第一步（持锁）：按当前内容核对，尽早报出重名、配置不存在等错误。
+    let existing = {
+        let _guard = lock_store()?;
+        let store = load_store()?;
+        check_against_store(
+            &store,
+            request_id,
+            name,
+            &fresh_id,
+            jump_profile_id.as_deref(),
+        )?
     };
-    let editing_id = existing.as_ref().map(|p| p.id.as_str());
-    if store
-        .profiles
-        .iter()
-        .any(|p| p.name == name && Some(p.id.as_str()) != editing_id)
-    {
-        return Err(crate::tr!(
-            format!("已有名为「{name}」的服务器，请换一个名称"),
-            format!("A server named \"{name}\" already exists; choose a different name")
-        ));
-    }
     let profile_id = existing
         .as_ref()
         .map(|p| p.id.clone())
-        .unwrap_or_else(new_id);
-    let jump_profile_id = request.jump_profile_id.filter(|id| !id.is_empty());
-    validate_jump(&store.profiles, &profile_id, jump_profile_id.as_deref())?;
+        .unwrap_or_else(|| fresh_id.clone());
 
     let remember = request.remember_secrets;
     // 表单留空表示「沿用已保存的值」，所以回退到该连接现有的钥匙串条目。
@@ -295,19 +287,7 @@ pub fn save_profile(request: SaveProfileRequest) -> Result<ConnectionProfile, St
         .into());
     }
 
-    // 收藏目录与常用命令不在连接表单里编辑，保存连接时必须沿用旧值，否则一保存就被清空。
-    let (bookmarks, post_commands) = existing
-        .as_ref()
-        .map(|p| (p.bookmarks.clone(), p.post_commands.clone()))
-        .unwrap_or_default();
-    let created_at = existing.map(|p| p.created_at).unwrap_or_else(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
-    });
-
-    // 先写钥匙串再写 JSON：钥匙串失败时整个保存失败，绝不退回明文落盘。
+    // 第二步（不持锁）：先写钥匙串再写 JSON，钥匙串失败时整个保存失败，绝不退回明文落盘。
     // 三种情况：用户新输入了值 → 写入；不记住或这种认证方式用不到 → 删除旧条目
     // （「取消勾选」或换认证方式后旧密码不能残留）；沿用钥匙串里原有的值 → 不动它，
     // 原样重写一遍没有意义，还可能多弹一次系统授权框。
@@ -324,26 +304,64 @@ pub fn save_profile(request: SaveProfileRequest) -> Result<ConnectionProfile, St
         &key_passphrase,
     )?;
 
-    let profile = ConnectionProfile {
-        id: profile_id,
-        name: name.to_string(),
-        host: host.to_string(),
-        port: request.port,
-        username: username.to_string(),
-        auth_kind,
-        key_path: request.key_path.filter(|p| !p.trim().is_empty()),
-        password: None,
-        key_passphrase: None,
-        created_at,
-        bookmarks,
-        post_commands,
-        remember_secrets: remember,
-        jump_profile_id,
+    // 第三步（持锁）：重新读取并再核对一遍再写入。中间那段没有锁，别的窗口或进程可能改过存储；
+    // 收藏目录、常用命令这些不在表单里的内容也必须取这一刻的值，否则会把期间的修改盖掉。
+    let written = (|| {
+        let _guard = lock_store()?;
+        let mut store = load_store()?;
+        let current = check_against_store(
+            &store,
+            request_id,
+            name,
+            &profile_id,
+            jump_profile_id.as_deref(),
+        )?;
+        let (bookmarks, post_commands) = current
+            .as_ref()
+            .map(|p| (p.bookmarks.clone(), p.post_commands.clone()))
+            .unwrap_or_default();
+        let created_at = current.map(|p| p.created_at).unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+        });
+        let profile = ConnectionProfile {
+            id: profile_id.clone(),
+            name: name.to_string(),
+            host: host.to_string(),
+            port: request.port,
+            username: username.to_string(),
+            auth_kind,
+            key_path: request.key_path.filter(|p| !p.trim().is_empty()),
+            password: None,
+            key_passphrase: None,
+            created_at,
+            bookmarks,
+            post_commands,
+            remember_secrets: remember,
+            jump_profile_id,
+        };
+        store.profiles.retain(|p| p.id != profile.id);
+        store.profiles.push(profile.clone());
+        save_store(&store)?;
+        Ok::<_, String>(profile)
+    })();
+    let profile = match written {
+        Ok(profile) => profile,
+        Err(error) => {
+            // 新建没有成功：刚写进钥匙串的条目没有配置与之对应，不能留下。
+            // 编辑已有配置时不动：那里可能是用户原来保存的密码。
+            if existing.is_none() {
+                log::warn!(
+                    "profile_save_failed_after_keychain id={profile_id}: removing its secrets"
+                );
+                delete_secret(&profile_id, SecretKind::Password);
+                delete_secret(&profile_id, SecretKind::KeyPassphrase);
+            }
+            return Err(error);
+        }
     };
-
-    store.profiles.retain(|p| p.id != profile.id);
-    store.profiles.push(profile.clone());
-    save_store(&store)?;
     Ok(ConnectionProfile {
         password,
         key_passphrase,
@@ -351,8 +369,49 @@ pub fn save_profile(request: SaveProfileRequest) -> Result<ConnectionProfile, St
     })
 }
 
+/// 针对存储的某一刻内容核对一次保存：编辑的配置必须还在、名称不能与别的配置重复、跳板机链合法。
+/// 返回正在编辑的那份配置（新建时为 None）。保存流程在钥匙串操作前后各核对一次。
+fn check_against_store(
+    store: &ProfileStore,
+    request_id: Option<&str>,
+    name: &str,
+    profile_id: &str,
+    jump_profile_id: Option<&str>,
+) -> Result<Option<ConnectionProfile>, String> {
+    let existing = match request_id {
+        Some(id) => Some(
+            store
+                .profiles
+                .iter()
+                .find(|p| p.id == id)
+                .cloned()
+                .ok_or_else(|| {
+                    crate::tr!("连接配置不存在", "Connection profile not found").to_string()
+                })?,
+        ),
+        None => None,
+    };
+    let editing_id = existing.as_ref().map(|p| p.id.as_str());
+    if store
+        .profiles
+        .iter()
+        .any(|p| p.name == name && Some(p.id.as_str()) != editing_id)
+    {
+        return Err(crate::tr!(
+            format!("已有名为「{name}」的服务器，请换一个名称"),
+            format!("A server named \"{name}\" already exists; choose a different name")
+        ));
+    }
+    validate_jump(
+        &store.profiles,
+        editing_id.unwrap_or(profile_id),
+        jump_profile_id,
+    )?;
+    Ok(existing)
+}
+
 pub fn delete_profile(id: String) -> Result<(), String> {
-    let _guard = lock_store()?;
+    let guard = lock_store()?;
     let mut store = load_store()?;
     // 删掉仍被引用的跳板机，依赖它的服务器会在下次连接时莫名失败；让用户先改掉引用。
     let dependents: Vec<&str> = store
@@ -374,6 +433,8 @@ pub fn delete_profile(id: String) -> Result<(), String> {
         return Err(crate::tr!("连接配置不存在", "Connection profile not found").into());
     }
     save_store(&store)?;
+    // 钥匙串可能弹授权框，放掉存储锁再删（原因见 save_profile）。
+    drop(guard);
     delete_secret(&id, SecretKind::Password);
     delete_secret(&id, SecretKind::KeyPassphrase);
     Ok(())
@@ -465,6 +526,26 @@ mod tests {
             remember_secrets: true,
             jump_profile_id: jump.map(Into::into),
         }
+    }
+
+    #[test]
+    fn a_save_is_checked_against_the_store_as_it_is_now() {
+        let store = ProfileStore {
+            profiles: vec![profile("a", None), profile("b", None)],
+        };
+        let check = |id: Option<&str>, name: &str| {
+            check_against_store(&store, id, name, "new-id", None).map(|p| p.map(|p| p.id))
+        };
+        // 新建：名称没人用就行。
+        assert_eq!(check(None, "fresh"), Ok(None));
+        // 编辑：保留自己的名称不算重名，改成别人的名称才算。
+        let own = store.profiles[0].name.clone();
+        let other = store.profiles[1].name.clone();
+        assert_eq!(check(Some("a"), &own), Ok(Some("a".into())));
+        assert!(check(Some("a"), &other).is_err());
+        assert!(check(None, &own).is_err());
+        // 等钥匙串授权的那段时间里配置被删掉了：第二次核对必须拦下，不能悄悄把它重新建出来。
+        assert!(check(Some("gone"), "fresh").is_err());
     }
 
     #[test]

@@ -122,7 +122,7 @@ ResiliSSH 刻意保持小而专注，它**不是**：
 
 从 [Releases](https://github.com/dushuning/ResiliSSH/releases) 下载与你的 Mac 对应的 `.dmg`，把 ResiliSSH 拖进「应用程序」。每种处理器一个安装包，各约 3 MB：`arm64` 用于 Apple 芯片（M1 及以后），`x64` 用于 Intel。不确定是哪种？点  → **关于本机**，看到「芯片：Apple M…」或「处理器：Intel…」即可分辨。
 
-> 目前的安装包尚未经过 Apple 公证。首次打开如被系统拦截，请右键点击应用选择**打开**。在签名之前，每个新版本可能会询问一次是否允许访问钥匙串，请选择**始终允许**。
+> 安装包没有经过 Apple 签名和公证。首次打开如被系统拦截，请右键点击应用选择**打开**。每次更新后系统可能会再询问一次是否允许访问钥匙串，请选择**始终允许**。
 
 ### 从源码构建
 
@@ -177,7 +177,7 @@ ResiliSSH 不收集任何数据，除了你配置的服务器外不发起任何�
 
 ## 开发
 
-需要 [Rust](https://www.rust-lang.org/tools/install)（stable）和 Node.js 18+。
+需要 [Rust](https://www.rust-lang.org/tools/install)（stable）和 Node.js 20+。
 
 ```bash
 npm install

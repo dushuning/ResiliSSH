@@ -36,15 +36,13 @@ See [CHANGELOG.md](./CHANGELOG.md) for details.
 - **Unattended**: whole batches resume after a restart, immediate reconnect on network change
 - **Command line**: `resiliss put / get` on the same engine
 
-## Project health (before wider release)
+## Project health
 
-| Item | Why |
-|---|---|
-| Signed & notarized releases, Homebrew cask | Remove Gatekeeper and repeated Keychain prompts |
+Releases are **not signed or notarized**, and this is not planned (it needs a paid Apple Developer membership). The cost to users: macOS asks for confirmation on first launch, and asks again for Keychain access after each update. The README explains both.
 
 ## Later / maybe
 
-bandwidth limit · keep running from the menu bar · Linux build of the command-line tool · Windows & Linux desktop builds (Tauri supports them; needs testing and packaging) · rolling-checksum delta for files whose content shifts · closing the remaining gap on a single upload connection (about 15% slower than `scp` at 100 ms round trip).
+bandwidth limit · keep running from the menu bar · Linux build of the command-line tool · Windows & Linux desktop builds (Tauri supports them; needs testing and packaging) · rolling-checksum delta for files whose content shifts · closing the remaining gap on a single upload connection (fixed set-up round trips: about 2 s more than `scp` at 100 ms round trip, independent of file size) · replacing an existing file on SFTP-only servers (needs the `posix-rename@openssh.com` extension, which libssh2 implements but the `ssh2` crate does not expose as of 0.9.7; until then such a replacement is refused before any data is sent) · a Homebrew cask.
 
 ## Out of scope
 

@@ -191,6 +191,21 @@ pub fn read_json_store<T: serde::de::DeserializeOwned + Default>(
                 backup.display()
             );
             fs::rename(&path, &backup).map_err(|e| e.to_string())?;
+            // 只写日志文件的话，用户看到的就是「服务器列表突然空了」而不知道为什么、也不知道数据还在。
+            // 记进活动日志：日志页会亮起未读错误，并且说明备份在哪。
+            crate::activity::error(
+                crate::activity::Category::Storage,
+                crate::tr!(
+                    format!(
+                        "本地数据文件 {filename} 已损坏，无法读取。原文件已另存为 {}，应用按空数据继续；可以从这份备份里手动找回内容。",
+                        backup.display()
+                    ),
+                    format!(
+                        "The local data file {filename} is damaged and could not be read. It was kept as {} and the app continues with empty data; its contents can be recovered by hand from that copy.",
+                        backup.display()
+                    )
+                ),
+            );
             Ok(T::default())
         }
     }

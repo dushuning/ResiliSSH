@@ -1039,6 +1039,54 @@ pub fn is_cli_invocation(invoked_as: &std::ffi::OsStr) -> bool {
         .is_some_and(|name| name == CLI_PROGRAM_NAME)
 }
 
+/// 发给界面的「用户想关闭应用」：由界面确认、收尾后再真正关窗（见前端的 closeFlow.ts）。
+const CLOSE_REQUESTED_EVENT: &str = "transfer-close-requested";
+const QUIT_MENU_ID: &str = "quit";
+const QUIT_SHORTCUT: &str = "CmdOrCtrl+Q";
+
+/// 默认菜单，只把「退出」换成自己的菜单项。
+///
+/// 系统自带的退出项直接让进程终止（AppKit 的 terminate:），应用没有机会拦下：不问一句、
+/// 不等传输线程停下写完最后一份断点、未保存的服务器编辑也直接丢掉。换成普通菜单项后，
+/// Cmd+Q 和菜单里的退出都走与点关闭按钮相同的流程。
+/// 管不到的入口：Dock 图标右键的「退出」和系统关机，它们仍是直接终止——断点文件是原子写入的，
+/// 不会损坏，只是最后约一秒的进度下次要重传。
+fn app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind};
+    let menu = Menu::default(app)?;
+    // 第一个子菜单是以应用命名的那个，退出项在它里面。
+    let app_submenu = menu.items()?.into_iter().find_map(|item| match item {
+        MenuItemKind::Submenu(submenu) => Some(submenu),
+        _ => None,
+    });
+    let Some(app_submenu) = app_submenu else {
+        log::warn!("app menu has no submenu; the system quit item stays in place");
+        return Ok(menu);
+    };
+    let system_quit = app_submenu
+        .items()?
+        .into_iter()
+        .rev()
+        .find_map(|item| match item {
+            MenuItemKind::Predefined(predefined) => Some(predefined),
+            _ => None,
+        });
+    // 默认菜单里它是最后一项；框架改了菜单结构时宁可保留系统退出项，也不要删错别的。
+    let Some(system_quit) = system_quit else {
+        log::warn!("app menu has no predefined items; the system quit item stays in place");
+        return Ok(menu);
+    };
+    app_submenu.remove(&system_quit)?;
+    app_submenu.append(&MenuItem::with_id(
+        app,
+        QUIT_MENU_ID,
+        tr!("退出 ResiliSSH", "Quit ResiliSSH"),
+        true,
+        Some(QUIT_SHORTCUT),
+    )?)?;
+    Ok(menu)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(log_plugin())
@@ -1056,12 +1104,19 @@ pub fn run() {
         .manage(Mutex::new(DownloadRuntime::default()))
         .manage(CloseGate::default())
         .manage(Mutex::new(CommandRuntime::default()))
+        .menu(app_menu)
+        .on_menu_event(|app, event| {
+            if event.id() == QUIT_MENU_ID {
+                log::info!("quit_requested source=menu");
+                let _ = app.emit(CLOSE_REQUESTED_EVENT, ());
+            }
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let gate = window.state::<CloseGate>();
                 if should_block_app_close(&gate) {
                     api.prevent_close();
-                    let _ = window.emit("transfer-close-requested", ());
+                    let _ = window.emit(CLOSE_REQUESTED_EVENT, ());
                 }
             }
         })
