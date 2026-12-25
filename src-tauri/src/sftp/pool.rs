@@ -24,16 +24,15 @@ struct Idle {
     session: Session,
     abort: TcpStream,
     stored_at: Instant,
-    /// 每次存入递增，过期清理线程据此判断自己要清的那一份是否还在。
-    generation: u64,
+
 }
 
 struct Pool {
     idle: Option<Idle>,
-    next_generation: u64,
+    expiry_running: bool,
 }
 
-static POOL: Mutex<Pool> = Mutex::new(Pool { idle: None, next_generation: 0 });
+static POOL: Mutex<Pool> = Mutex::new(Pool { idle: None, expiry_running: false });
 
 fn lock() -> std::sync::MutexGuard<'static, Pool> {
     // 持锁期间只做取放，不会 panic；即便锁中毒，里面的数据也仍然一致。
@@ -84,33 +83,32 @@ pub fn acquire(config: &ConnectionConfig) -> Result<(Session, TcpStream), Connec
 
 /// 把仍然完好的会话交还，供下一步复用。只应在操作成功后调用：出过错的会话可能已经断了。
 pub fn release(config: &ConnectionConfig, session: Session, abort: TcpStream) {
-    let (previous, generation) = {
+    let (previous, start_worker) = {
         let mut pool = lock();
-        let generation = pool.next_generation;
-        pool.next_generation += 1;
-        let idle = Idle { key: config_key(config), session, abort, stored_at: Instant::now(), generation };
-        (pool.idle.replace(idle), generation)
+        let start = !pool.expiry_running;
+        pool.expiry_running = true;
+        let idle = Idle { key: config_key(config), session, abort, stored_at: Instant::now() };
+        (pool.idle.replace(idle), start)
     };
-    // 被顶替的旧会话在锁外析构：断开连接要发包，不能卡住其他取放。
     drop(previous);
+    if !start_worker { return; }
 
-    let spawned = thread::Builder::new().name("ssh-pool-expiry".into()).spawn(move || {
-        thread::sleep(IDLE_TTL);
-        let expired = {
+    // 同一时间最多一个清理线程；新会话只延长期限，不为每个小文件再建一条睡眠线程。
+    let spawned = thread::Builder::new().name("ssh-pool-expiry".into()).spawn(move || loop {
+        let (expired, delay) = {
             let mut pool = lock();
-            match &pool.idle {
-                Some(idle) if idle.generation == generation => pool.idle.take(),
-                _ => None,
+            match pool.idle.as_ref().map(|idle| idle.stored_at.elapsed()) {
+                Some(elapsed) if elapsed < IDLE_TTL => (None, Some(IDLE_TTL - elapsed)),
+                _ => { pool.expiry_running = false; (pool.idle.take(), None) }
             }
         };
-        if expired.is_some() {
-            log::debug!("closing idle pooled session");
-        }
+        drop(expired); // SSH 析构不得持有池锁。
+        match delay { Some(delay) => thread::sleep(delay), None => break }
     });
     if let Err(e) = spawned {
-        // 起不了清理线程时宁可不留会话，也不能让连接无限期挂着。
         log::warn!("cannot start pool expiry thread, dropping session: {e}");
-        clear();
+        let idle = { let mut pool = lock(); pool.expiry_running = false; pool.idle.take() };
+        drop(idle);
     }
 }
 
@@ -119,18 +117,27 @@ pub fn with_session<T>(
     config: &ConnectionConfig,
     operation: impl FnOnce(&Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let (session, abort) = acquire(config).map_err(|e| e.to_string())?;
+    with_session_typed(config, |session| operation(session).map_err(crate::command_error::CommandError::from))
+        .map_err(|error| error.to_string())
+}
+
+/// 保留连接/协议错误类型供 IPC 分类，旧字符串调用者经上面的适配器兼容。
+pub fn with_session_typed<T>(
+    config: &ConnectionConfig,
+    operation: impl FnOnce(&Session) -> Result<T, crate::command_error::CommandError>,
+) -> Result<T, crate::command_error::CommandError> {
+    let (session, abort) = acquire(config)?;
     let result = operation(&session);
     if result.is_ok() {
         release(config, session, abort);
     } else {
-        // 出错的会话不再留用；先让它的收尾尽快结束，免得调用方在一条坏连接上多等一两次超时。
         hurry_failed_session(&session);
     }
     result
 }
 
-/// 立即断开空闲会话（测试用；也用于清理线程起不来时的兜底）。
+/// 立即断开空闲会话，隔离相邻测试的连接。
+#[cfg(test)]
 pub fn clear() {
     let idle = lock().idle.take();
     drop(idle);

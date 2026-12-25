@@ -278,7 +278,7 @@ fn saved_config(name: &str, depth: usize) -> Result<ConnectionConfig, String> {
     if depth > sftp::MAX_JUMP_HOPS {
         return Err(tr!("跳板机层数过多", "Too many jump hosts").into());
     }
-    let secrets = profile_secrets(&profile.id);
+    let secrets = profile_secrets(&profile.id)?;
     let auth = match profile.auth_kind {
         AuthKind::Password => AuthMethod::Password(
             secrets.password.or_else(|| std::env::var(PASSWORD_ENV).ok()).filter(|p| !p.is_empty()).ok_or_else(|| {
@@ -840,7 +840,7 @@ fn get_all(target: &str, local: &str, options: &Options) -> Result<(), String> {
     let _awake = crate::power::SleepGuard::acquire("cli download");
 
     // 远端路径可以是文件，也可以是文件夹：统一展开成文件列表，文件夹里的每个文件带着它的相对目录。
-    let expanded = sftp::expand_remote_paths(&config, std::slice::from_ref(&remote))?;
+    let expanded = sftp::expand_remote_paths(&config, std::slice::from_ref(&remote)).map_err(|error| error.to_string())?;
     if expanded.truncated {
         return Err(tr!(
             format!("{remote} 里的文件太多，请分批下载"),

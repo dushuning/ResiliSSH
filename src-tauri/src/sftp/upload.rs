@@ -1,3 +1,4 @@
+#[cfg(test)]
 use super::errors::is_permanent_sftp_error;
 use super::transfer_common::{
     align_down, bounded_read_len, current_retry_count, effective_verified_bytes, ensure_not_cancelled,
@@ -87,6 +88,10 @@ pub enum UploadError {
     LocalFileChanged,
     Connect(ConnectError),
     Sftp(String),
+    /// 保留协议状态码，重试策略不再从其文案猜测。
+    SftpProtocol(ssh2::Error),
+    RemoteIo(std::io::Error),
+    VerifyReadFailed(Box<Self>),
 }
 
 impl std::fmt::Display for UploadError {
@@ -127,6 +132,9 @@ impl std::fmt::Display for UploadError {
             )
             .to_string(),
             UploadError::Connect(e) => crate::tr!(format!("连接失败: {e}"), format!("Connection failed: {e}")),
+            UploadError::RemoteIo(e) => crate::tr!(format!("远端读写失败: {e}"), format!("Remote I/O failed: {e}")),
+            UploadError::VerifyReadFailed(e) => crate::tr!(format!("数据已传完，最终校验时读取远端失败: {e}"), format!("All data was transferred, but reading the remote file for final verification failed: {e}")),
+            UploadError::SftpProtocol(e) => crate::tr!(format!("SFTP 错误: {e}"), format!("SFTP error: {e}")),
             UploadError::Sftp(e) => crate::tr!(format!("SFTP 错误: {e}"), format!("SFTP error: {e}")),
         };
         f.write_str(&text)
@@ -155,6 +163,8 @@ impl TransferError for UploadError {
     fn sftp(detail: String) -> Self {
         UploadError::Sftp(detail)
     }
+    fn protocol(error: ssh2::Error) -> Self { Self::SftpProtocol(error) }
+    fn remote_io(error: std::io::Error) -> Self { Self::RemoteIo(error) }
     fn local_io(detail: String) -> Self {
         UploadError::LocalIo(detail)
     }
@@ -361,9 +371,17 @@ pub fn remote_parent_status(sftp: &Sftp, remote_file: &str) -> Option<String> {
 /// 权限位（含 setuid/setgid/sticky），不含文件类型位。
 const PERMISSION_BITS: u32 = 0o7777;
 
-/// 临时文件已不在、目标已是完整大小：说明上次的改名其实成功了，只是回复在断线中丢失。
-fn already_promoted(sftp: &Sftp, final_path: &str, size: u64) -> bool {
-    sftp.stat(Path::new(final_path)).ok().and_then(|st| st.size) == Some(size)
+/// 大小只是快速排除条件；回复丢失后的提交结果必须由内容校验确认。
+fn already_promoted(
+    sftp: &Sftp, final_path: &str, size: u64,
+    verify_committed: &impl Fn() -> Result<bool, UploadError>,
+) -> Result<bool, UploadError> {
+    match sftp.stat(Path::new(final_path)) {
+        Ok(st) if st.size == Some(size) => verify_committed(),
+        Ok(_) => Ok(false),
+        Err(e) if is_sftp_not_found(&e) => Ok(false),
+        Err(e) => Err(UploadError::SftpProtocol(e)),
+    }
 }
 
 /// 校验通过后把临时文件换成正式文件。可重复调用：弱网下改名的回复可能丢失，重连后再调一次
@@ -373,12 +391,14 @@ pub(crate) fn promote_staged_file(
     part: &str,
     final_path: &str,
     size: u64,
+    verify_committed: impl Fn() -> Result<bool, UploadError>,
+    on_permission_warning: impl Fn(),
 ) -> Result<(), UploadError> {
-    let sftp = session.sftp().map_err(|e| UploadError::Sftp(e.to_string()))?;
+    let sftp = session.sftp().map_err(UploadError::SftpProtocol)?;
     match sftp.stat(Path::new(part)) {
         Ok(_) => {}
         Err(e) if is_sftp_not_found(&e) => {
-            if already_promoted(&sftp, final_path, size) {
+            if already_promoted(&sftp, final_path, size, &verify_committed)? {
                 log::info!("staged file already promoted to {final_path}");
                 return Ok(());
             }
@@ -388,10 +408,15 @@ pub(crate) fn promote_staged_file(
                 format!("The verified temporary file {part} has disappeared (possibly deleted by another program); upload again")
             )));
         }
-        Err(e) => return Err(UploadError::Sftp(e.to_string())),
+        Err(e) => return Err(UploadError::SftpProtocol(e)),
     }
 
-    let existing = sftp.stat(Path::new(final_path)).ok();
+    // 权限或网络错误不能当成「不存在」，否则会绕开安全替换判断。
+    let existing = match sftp.stat(Path::new(final_path)) {
+        Ok(stat) => Some(stat),
+        Err(e) if is_sftp_not_found(&e) => None,
+        Err(e) => return Err(UploadError::SftpProtocol(e)),
+    };
     // 目标是目录时 `mv` 会把临时文件挪进目录里并返回成功，文件就此「消失」在一个隐藏文件名下。
     // 正常流程在连接后已把目录解析成「目录/文件名」，这里是最后一道防线。
     if existing.as_ref().is_some_and(|st| st.is_dir()) {
@@ -406,11 +431,12 @@ pub(crate) fn promote_staged_file(
         let attrs = FileStat { size: None, uid: None, gid: None, perm: Some(mode), atime: None, mtime: None };
         if let Err(e) = sftp.setstat(Path::new(part), attrs) {
             log::warn!("cannot copy permissions {mode:o} from {final_path} to staged file: {e}");
+            on_permission_warning();
         }
     }
     let rename = |sftp: &Sftp| {
         sftp.rename(Path::new(part), Path::new(final_path), None)
-            .map_err(|e| UploadError::Sftp(format_remote_sftp_error(&e.to_string(), final_path)))
+            .map_err(UploadError::SftpProtocol)
     };
     // 目标不存在时 SFTP 改名本身就是原子的。
     if existing.is_none() {
@@ -424,14 +450,16 @@ pub(crate) fn promote_staged_file(
     // mv 失败也可能是「其实已执行成功、只是结果没传回来」：此时再删目标就会删掉新文件。
     match sftp.stat(Path::new(part)) {
         Ok(_) => {}
-        Err(e) if is_sftp_not_found(&e) && already_promoted(&sftp, final_path, size) => return Ok(()),
-        Err(e) => return Err(UploadError::Sftp(e.to_string())),
+        Err(e) if is_sftp_not_found(&e) && already_promoted(&sftp, final_path, size, &verify_committed)? => return Ok(()),
+        Err(e) => return Err(UploadError::SftpProtocol(e)),
     }
-    // 只开放 SFTP、不能执行命令的服务器：先删后改名。中间极短时间目标不存在，但仍不会出现半截文件。
-    log::warn!("atomic replace unavailable, falling back to unlink + rename for {final_path}");
-    sftp.unlink(Path::new(final_path))
-        .map_err(|e| UploadError::Sftp(format_remote_sftp_error(&e.to_string(), final_path)))?;
-    rename(&sftp)
+    // ssh2 的 ATOMIC 标记只是偏好而非保证。不能退回 unlink + rename：
+    // 删除后断线会丢失旧正式文件。保留两份文件，让用户更换目标或启用安全替换能力。
+    log::error!("safe_replace_unavailable target={final_path} staging={part}; preserving both files");
+    Err(UploadError::InvalidRemotePath(crate::tr!(
+        "无法安全替换已有文件：服务器不允许原子替换命令。旧文件和已校验的临时文件均已保留，请使用新的目标文件名，或联系管理员启用安全替换。",
+        "Cannot safely replace the existing file: the server does not allow atomic replacement. The original and verified staging file are preserved. Use a new destination name or ask the administrator to enable safe replacement."
+    ).into()))
 }
 
 fn replace_with_mv(session: &Session, part: &str, final_path: &str) -> bool {
@@ -512,20 +540,8 @@ fn checkpoint_error(detail: String) -> UploadError {
 
 /// 重连也不会好的错误：停止重试，把断点留给用户处理。
 fn is_permanent(err: &UploadError) -> bool {
-    match err {
-        UploadError::Cancelled | UploadError::ChunkVerifyMismatch { .. } => false,
-        // 判定用变体里的原始内容：Display 会再套一层「SFTP 错误: 」前缀，
-        // 套上之后 is_permanent_sftp_error 就认不出路径外壳，路径里带 auth 之类的字样会被误判成永久错误。
-        UploadError::Sftp(raw) => is_permanent_sftp_error(raw),
-        UploadError::Connect(e) => e.is_permanent(),
-        UploadError::InvalidRemotePath(_)
-        | UploadError::RemoteLargerThanLocal { .. }
-        | UploadError::ResumeBoundaryMismatch { .. }
-        | UploadError::SizeMismatch { .. }
-        | UploadError::HashMismatch
-        | UploadError::LocalFileChanged
-        | UploadError::LocalIo(_) => true,
-    }
+    // 重试与 IPC 描述共用同一分类，避免两处规则漂移；取消由独立分支处理。
+    !matches!(err, UploadError::Cancelled) && !err.failure().retryable
 }
 
 /// 断点里记录的已完成区间。旧版断点只有「已校验到第几字节」一个数，换算成文件开头的一段。
@@ -675,8 +691,25 @@ fn lead_loop(
 
         let (active_session, connection) = session.as_ref().unwrap();
         let transfer_result = if let Some(final_path) = &verified_target {
-            promote_staged_file(active_session, &write_path_for(final_path), final_path, local_size)
-                .map(|()| final_path.clone())
+            (callbacks.on_progress)(local_size, local_size, "committing", current_retry_count(checkpoint));
+            promote_staged_file(active_session, &write_path_for(final_path), final_path, local_size, || {
+                // 仅在提交回复不明确时读回摘要；不能复用会删除校验失败目标的验证函数。
+                if local_fingerprint(shared.local_path)? != started_fingerprint {
+                    return Err(UploadError::LocalFileChanged);
+                }
+                let local_hash = sha256_local_file(active_session, shared.local_path, shared.cancel, checkpoint)?;
+                let sftp = active_session.sftp().map_err(UploadError::SftpProtocol)?;
+                let remote_hash = match remote_file_sha256(active_session, final_path, local_size, shared.cancel) {
+                    Some(hash) => hash,
+                    None => sha256_remote_file(&sftp, final_path, local_size, shared.cancel, checkpoint)?,
+                };
+                if local_fingerprint(shared.local_path)? != started_fingerprint {
+                    return Err(UploadError::LocalFileChanged);
+                }
+                Ok(local_hash == remote_hash)
+            }, || {
+                (callbacks.on_progress)(local_size, local_size, "permission_warning", current_retry_count(checkpoint));
+            }).map(|()| final_path.clone())
         } else {
             lead_transfer(active_session, shared, resolved_remote_path, staged, force_overwrite, &mut write_slice, *connection)
                 // 校验与传输放在同一个结果里：校验阶段的网络错误和传输中的一样，交给下面的重试分支
@@ -768,7 +801,7 @@ fn lead_transfer(
     write_slice: &mut usize,
     connection: u64,
 ) -> Result<String, UploadError> {
-    let sftp = session.sftp().map_err(|e| UploadError::Sftp(e.to_string()))?;
+    let sftp = session.sftp().map_err(UploadError::SftpProtocol)?;
     // 在 sftp 之后声明：出错时先打断连接，sftp 的析构才不会在一条死连接上空等。
     let teardown = AbortUnlessDone::new(shared.aborts, session, connection);
     let lock_target = || shared.target.lock().map_err(|e| UploadError::Sftp(e.to_string()));
@@ -789,8 +822,7 @@ fn lead_transfer(
 
     // 所有块都已完成：用路径 stat 核对最终大小。
     let final_size = sftp
-        .stat(Path::new(&write_path))
-        .map_err(|e| UploadError::Sftp(e.to_string()))?
+        .stat(Path::new(&write_path)).map_err(UploadError::SftpProtocol)?
         .size
         .unwrap_or(0);
     if final_size != shared.local_size {
@@ -835,7 +867,7 @@ fn prepare_upload(
         Err(e) if is_sftp_not_found(&e) => None,
         Err(e) => {
             log::warn!("stat remote failed (will retry): path={write_path} err={e}");
-            return Err(UploadError::Sftp(e.to_string()));
+            return Err(UploadError::SftpProtocol(e));
         }
     };
 
@@ -864,7 +896,7 @@ fn prepare_upload(
             NEW_FILE_MODE,
             OpenType::File,
         )
-        .map_err(|e| UploadError::Sftp(format_remote_sftp_error(&e.to_string(), &write_path)))?;
+        .map_err(UploadError::SftpProtocol)?;
     } else {
         if remote_size.is_some_and(|size| size > local_size) {
             truncate_remote_file(sftp, &write_path, local_size)?;
@@ -973,8 +1005,7 @@ fn verify_resume_boundaries(
 ) -> Result<(), UploadError> {
     let mut local_file = File::open(shared.local_path).map_err(|e| UploadError::LocalIo(e.to_string()))?;
     let mut remote_file = sftp
-        .open_mode(Path::new(write_path), OpenFlags::READ, 0, OpenType::File)
-        .map_err(|e| UploadError::Sftp(e.to_string()))?;
+        .open_mode(Path::new(write_path), OpenFlags::READ, 0, OpenType::File).map_err(UploadError::SftpProtocol)?;
     let mut hasher = BlockHasher::start(session, write_path);
     let mut buffer = vec![0_u8; CHUNK_SIZE as usize];
     for &(_, end) in done.ranges() {
@@ -1173,7 +1204,7 @@ fn pump_pieces(
     log::debug!("connection {connection}: no more pieces, closing the remote file");
     // 关闭句柄让服务器完成所有写入，之后才能用路径 stat 核对最终大小。
     if let Some(mut file) = remote_file {
-        file.close().map_err(|e| UploadError::Sftp(e.to_string()))?;
+        file.close().map_err(UploadError::SftpProtocol)?;
     }
     teardown.done();
     Ok(())
@@ -1203,7 +1234,7 @@ fn helper_loop(config: &ConnectionConfig, shared: &UploadShared<'_>, index: usiz
         let result = connect_session(config).map_err(UploadError::Connect).and_then(|(session, abort)| {
             let abort_id = shared.aborts.register(abort);
             log::debug!("parallel upload thread {index} now uses connection {abort_id}");
-            let result = session.sftp().map_err(|e| UploadError::Sftp(e.to_string())).and_then(|sftp| {
+            let result = session.sftp().map_err(UploadError::SftpProtocol).and_then(|sftp| {
                 let result = pump_pieces(&session, &sftp, &write_path, shared, &mut write_slice, abort_id);
                 log::debug!("connection {abort_id}: pump returned (ok={})", result.is_ok());
                 result
@@ -1264,7 +1295,7 @@ fn verify_upload_integrity(
     ensure_not_cancelled(cancel_flag, checkpoint)?;
 
     let local_hash = sha256_local_file(session, local_path, cancel_flag, checkpoint)?;
-    let sftp = session.sftp().map_err(|e| UploadError::Sftp(e.to_string()))?;
+    let sftp = session.sftp().map_err(UploadError::SftpProtocol)?;
     // 优先让服务器自己算：整个文件读回来再算等于把流量翻倍。走不通（不能执行命令等）才读回。
     let remote_result = match remote_file_sha256(session, remote_path, local_size, cancel_flag) {
         Some(hash) => Ok(hash),
@@ -1272,17 +1303,14 @@ fn verify_upload_integrity(
     };
     let remote_hash = match remote_result {
         Ok(hash) => hash,
-        Err(UploadError::Sftp(detail)) => {
-            log::warn!("full-file remote read failed during verify: {detail}");
+        Err(error @ (UploadError::Sftp(_) | UploadError::SftpProtocol(_) | UploadError::RemoteIo(_))) => {
+            log::warn!("full-file remote read failed during verify: {error}");
             let mut cp = checkpoint.lock().map_err(|e| UploadError::Sftp(e.to_string()))?;
             cp.failure_reason = Some("verify_read_failed".into());
             cp.status = CheckpointStatus::Failed;
             let _ = save_checkpoint(&cp);
-            // 这个错误会进入重试循环自动重连再校验；只有用户取消或退出应用时才会停在这里。
-            return Err(UploadError::Sftp(crate::tr!(
-                format!("数据已传完，最终校验时读取远端失败: {detail}"),
-                format!("All data was sent, but reading the remote file for final verification failed: {detail}")
-            )));
+            // 校验上下文保留原始错误类型；权限问题停止，网络问题仍能重连后继续校验。
+            return Err(UploadError::VerifyReadFailed(Box::new(error)));
         }
         Err(err) => return Err(err),
     };
@@ -1321,7 +1349,7 @@ fn truncate_remote_file(sftp: &Sftp, remote_path: &str, size: u64) -> Result<(),
         mtime: None,
     };
     sftp.setstat(Path::new(remote_path), stat)
-        .map_err(|e| UploadError::Sftp(e.to_string()))?;
+        .map_err(UploadError::SftpProtocol)?;
     Ok(())
 }
 
@@ -1334,7 +1362,7 @@ fn sha256_remote_handle_range(
 ) -> Result<[u8; 32], UploadError> {
     remote_file
         .seek(SeekFrom::Start(offset))
-        .map_err(|e| UploadError::Sftp(e.to_string()))?;
+        .map_err(UploadError::RemoteIo)?;
 
     let mut hasher = Sha256::new();
     let mut remaining = len;
@@ -1348,7 +1376,7 @@ fn sha256_remote_handle_range(
         let to_read = bounded_read_len((buffer.len() as u64).min(remaining) as usize, remaining);
         let read_bytes = remote_file
             .read(&mut buffer[..to_read])
-            .map_err(|e| UploadError::Sftp(e.to_string()))?;
+            .map_err(UploadError::RemoteIo)?;
         if read_bytes == 0 {
             return Err(UploadError::Sftp(
                 crate::tr!(
@@ -1395,8 +1423,7 @@ fn open_remote_for_upload(sftp: &Sftp, remote_path: &str) -> Result<RemoteFile, 
         OpenFlags::WRITE | OpenFlags::READ | OpenFlags::CREATE,
         NEW_FILE_MODE,
         OpenType::File,
-    )
-    .map_err(|e| UploadError::Sftp(e.to_string()))
+    ).map_err(UploadError::SftpProtocol)
 }
 
 /// 根据上一轮的实测写入速度决定下一个分片的大小（取 2 的幂，避免尺寸频繁抖动）。
@@ -1421,14 +1448,14 @@ fn write_remote_chunk<F: FnMut(u64)>(
     // seek 只改 libssh2 本地记录的写入位置，不产生网络往返。
     remote_file
         .seek(SeekFrom::Start(offset))
-        .map_err(|e| UploadError::Sftp(e.to_string()))?;
+        .map_err(UploadError::RemoteIo)?;
 
     let mut written = 0usize;
     while written < data.len() {
         let end = (written + slice).min(data.len());
         remote_file
             .write_all(&data[written..end])
-            .map_err(|e| UploadError::Sftp(e.to_string()))?;
+            .map_err(UploadError::RemoteIo)?;
         written = end;
         on_partial_progress(offset + written as u64);
     }

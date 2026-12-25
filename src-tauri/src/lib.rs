@@ -1,3 +1,4 @@
+mod remote_commands;
 mod activity;
 mod checkpoint;
 pub mod cli;
@@ -17,6 +18,11 @@ mod sftp;
 mod ssh_config;
 mod stall;
 mod storage;
+mod saved_batch;
+mod task_events;
+mod command_error;
+use command_error::CommandError;
+use task_events::TaskEvents;
 
 use checkpoint::{
     clear_checkpoint, file_fingerprint, load_checkpoint, save_checkpoint, AuthKind, CheckpointStatus,
@@ -60,7 +66,7 @@ const TRANSFER_STALL_TIMEOUT_SECS: u64 = 45;
 /// 按传输阶段同步 stall 心跳：全文件校验关闭检测，块校验仅 defer，正常传输 touch
 fn sync_transfer_heartbeat(heartbeat: &ProgressHeartbeat, bytes: u64, status: &str) {
     match status {
-        "verifying" => heartbeat.set_active(false),
+        "verifying" | "committing" => heartbeat.set_active(false),
         "chunk_verifying" => {
             heartbeat.set_active(true);
             heartbeat.defer_next_check();
@@ -74,6 +80,7 @@ fn sync_transfer_heartbeat(heartbeat: &ProgressHeartbeat, bytes: u64, status: &s
 
 #[derive(Default)]
 struct UploadRuntime {
+    events: Option<TaskEvents>,
     cancel_flag: Option<Arc<AtomicBool>>,
     abort_socket: Option<Arc<AbortHandles>>,
     is_running: bool,
@@ -81,6 +88,7 @@ struct UploadRuntime {
 
 #[derive(Default)]
 struct DownloadRuntime {
+    events: Option<TaskEvents>,
     cancel_flag: Option<Arc<AtomicBool>>,
     abort_socket: Option<Arc<AbortHandles>>,
     is_running: bool,
@@ -126,16 +134,22 @@ impl<R: TransferRuntime> Drop for ResetRuntimeOnExit<R> {
 }
 
 #[derive(Default)]
-struct CloseGate(AtomicBool);
+struct CloseGate {
+    approved: AtomicBool,
+    requested: AtomicBool,
+}
 
 #[derive(Clone, Serialize)]
 struct TransferRunningState {
+    upload_task_id: Option<String>,
+    download_task_id: Option<String>,
     upload_running: bool,
     download_running: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct RunCommandRequest {
+    task_id: String,
     connection: ConnectionRequest,
     template: String,
     context: CommandContext,
@@ -188,6 +202,7 @@ struct ConnectionRequest {
 
 #[derive(Debug, Deserialize)]
 struct StartUploadRequest {
+    task_id: String,
     host: String,
     port: u16,
     username: String,
@@ -241,6 +256,8 @@ struct RemoteUploadProbe {
 
 #[derive(Clone, Serialize)]
 struct UploadProgressEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<sftp::TransferFailure>,
     uploaded_bytes: u64,
     total_bytes: u64,
     status: String,
@@ -263,6 +280,7 @@ struct UploadRetryEvent {
 
 #[derive(Debug, Deserialize)]
 struct StartDownloadRequest {
+    task_id: String,
     host: String,
     port: u16,
     username: String,
@@ -317,6 +335,8 @@ struct RemoteDownloadProbe {
 
 #[derive(Clone, Serialize)]
 struct DownloadProgressEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<sftp::TransferFailure>,
     downloaded_bytes: u64,
     total_bytes: u64,
     status: String,
@@ -466,6 +486,7 @@ fn format_upload_failure(err: &UploadError, remote_path: &str, retry_count: u32)
                 )
             )
         }
+        UploadError::SftpProtocol(error) => format_remote_sftp_error(&error.to_string(), remote_path),
         UploadError::Sftp(detail) => {
             if sftp::is_remote_path_message(detail) {
                 detail.clone()
@@ -496,6 +517,7 @@ fn format_download_failure(err: &DownloadError, remote_path: &str, retry_count: 
                 format!("Remote path error: {remote_path} — {msg}")
             )
         }
+        DownloadError::SftpProtocol(error) => format_remote_sftp_error(&error.to_string(), remote_path),
         DownloadError::Sftp(detail) => {
             if sftp::is_remote_path_message(detail) {
                 detail.clone()
@@ -521,82 +543,6 @@ fn completed_verify_summary(strict_chunk_verify: bool) -> String {
     } else {
         crate::tr!("校验通过 · SHA-256 一致", "Verified · SHA-256 match").to_string()
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct ListRemoteDirRequest {
-    host: String,
-    port: u16,
-    username: String,
-    auth_type: String,
-    password: Option<String>,
-    key_path: Option<String>,
-    key_passphrase: Option<String>,
-    /// 经由的跳板机（与服务器配置里选的「经由」对应），可多级嵌套。
-    #[serde(default)]
-    jump: Option<Box<ConnectionRequest>>,
-    path: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-/// 连接参数 + 一组远端路径；展开文件夹、批量检查是否存在都用它。
-struct ExpandRemotePathsRequest {
-    host: String,
-    port: u16,
-    username: String,
-    auth_type: String,
-    password: Option<String>,
-    key_path: Option<String>,
-    key_passphrase: Option<String>,
-    /// 经由的跳板机（与服务器配置里选的「经由」对应），可多级嵌套。
-    #[serde(default)]
-    jump: Option<Box<ConnectionRequest>>,
-    paths: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CreateRemoteDirRequest {
-    host: String,
-    port: u16,
-    username: String,
-    auth_type: String,
-    password: Option<String>,
-    key_path: Option<String>,
-    key_passphrase: Option<String>,
-    /// 经由的跳板机（与服务器配置里选的「经由」对应），可多级嵌套。
-    #[serde(default)]
-    jump: Option<Box<ConnectionRequest>>,
-    parent_path: String,
-    dir_name: String,
-}
-
-// 约定：凡是会联网、等待其他线程或可能触发钥匙串授权弹窗的命令都标 async。
-// Tauri 2 中非 async 命令跑在主线程，弱网下一次握手就能让整个窗口卡死几十秒。
-#[tauri::command(async)]
-fn create_remote_dir(request: CreateRemoteDirRequest) -> Result<RemoteDirListing, String> {
-    if request.host.trim().is_empty() {
-        return Err(crate::tr!("请填写主机", "Please enter a host").into());
-    }
-    if request.parent_path.trim().is_empty() {
-        return Err(crate::tr!(
-            "请先进入要创建目录的父路径",
-            "Open the parent directory first before creating a folder"
-        )
-        .into());
-    }
-
-    let conn = ConnectionRequest {
-        host: request.host,
-        port: request.port,
-        username: request.username,
-        auth_type: request.auth_type,
-        password: request.password,
-        key_path: request.key_path,
-        key_passphrase: request.key_passphrase,
-        jump: request.jump,
-    };
-    let config = build_connection_config(&conn)?;
-    create_remote_directory(&config, &request.parent_path, &request.dir_name)
 }
 
 /// 在访达中显示应用的数据位置（设置页里那几行路径），方便反馈问题时找到日志。
@@ -633,80 +579,14 @@ fn record_batch_history(entry: history::UploadHistoryEntry) -> Result<(), String
 }
 
 /// 批量上传前统计远端已有多少同名文件（只连接一次），供一次性确认。
-#[tauri::command(async)]
-fn remote_paths_exist(request: ExpandRemotePathsRequest) -> Result<Vec<bool>, String> {
-    let conn = ConnectionRequest {
-        host: request.host,
-        port: request.port,
-        username: request.username,
-        auth_type: request.auth_type,
-        password: request.password,
-        key_path: request.key_path,
-        key_passphrase: request.key_passphrase,
-        jump: request.jump,
-    };
-    let config = build_connection_config(&conn)?;
-    sftp_remote_paths_exist(&config, &request.paths)
-}
 
-/// 批量下载前统计本地已有多少同名文件。
 #[tauri::command(async)]
 fn local_paths_exist(paths: Vec<String>) -> Vec<bool> {
     paths.iter().map(|p| std::path::Path::new(p).exists()).collect()
 }
 
 /// 下载时把选中的远端文件夹递归展开成文件列表（逐个目录列举，弱网下可能要几秒，所以是 async）。
-#[tauri::command(async)]
-fn expand_remote_paths(request: ExpandRemotePathsRequest) -> Result<local_files::ExpandedPaths, String> {
-    let conn = ConnectionRequest {
-        host: request.host,
-        port: request.port,
-        username: request.username,
-        auth_type: request.auth_type,
-        password: request.password,
-        key_path: request.key_path,
-        key_passphrase: request.key_passphrase,
-        jump: request.jump,
-    };
-    let config = build_connection_config(&conn)?;
-    let expanded = expand_sftp_remote_paths(&config, &request.paths)?;
-    if !expanded.unreadable_dirs.is_empty() {
-        activity::warn(
-            activity::Category::Permission,
-            crate::tr!(
-                format!("以下远端目录无法读取，其中的文件不会下载：{}", expanded.unreadable_dirs.join("、")),
-                format!(
-                    "These remote folders could not be read; their files will not be downloaded: {}",
-                    expanded.unreadable_dirs.join(", ")
-                )
-            ),
-        );
-    }
-    Ok(expanded)
-}
 
-#[tauri::command(async)]
-fn list_remote_dir(request: ListRemoteDirRequest) -> Result<RemoteDirListing, String> {
-    if request.host.trim().is_empty() {
-        return Err(crate::tr!("请填写主机", "Please enter a host").into());
-    }
-    if request.username.trim().is_empty() {
-        return Err(crate::tr!("请填写用户名", "Please enter a username").into());
-    }
-
-    let conn = ConnectionRequest {
-        host: request.host,
-        port: request.port,
-        username: request.username,
-        auth_type: request.auth_type,
-        password: request.password,
-        key_path: request.key_path,
-        key_passphrase: request.key_passphrase,
-        jump: request.jump,
-    };
-    let config = build_connection_config(&conn)?;
-    list_remote_directory(&config, request.path.as_deref())
-}
 
 #[tauri::command]
 fn get_transfer_running(
@@ -715,59 +595,51 @@ fn get_transfer_running(
 ) -> Result<TransferRunningState, String> {
     let upload_running = upload_runtime
         .lock()
-        .map(|s| s.is_running)
+        .map(|s| (s.is_running, s.events.as_ref().map(|e| e.task_id.clone())))
         .map_err(|e| e.to_string())?;
     let download_running = download_runtime
         .lock()
-        .map(|s| s.is_running)
+        .map(|s| (s.is_running, s.events.as_ref().map(|e| e.task_id.clone())))
         .map_err(|e| e.to_string())?;
     Ok(TransferRunningState {
-        upload_running,
-        download_running,
+        upload_running: upload_running.0,
+        download_running: download_running.0,
+        upload_task_id: upload_running.1,
+        download_task_id: download_running.1,
     })
 }
 
-#[tauri::command]
-fn prepare_app_close(
-    app: AppHandle,
-    gate: State<'_, CloseGate>,
-    upload_runtime: State<'_, Mutex<UploadRuntime>>,
-    download_runtime: State<'_, Mutex<DownloadRuntime>>,
-    command_runtime: State<'_, Mutex<CommandRuntime>>,
-) -> Result<(), String> {
-    gate.0.store(true, Ordering::Relaxed);
-    let _ = cancel_remote_command(command_runtime);
+/// 等工作线程退出后才放行关窗，确保最后一份断点已经写完。
+const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-    let upload_running = upload_runtime
-        .lock()
-        .map(|s| s.is_running)
-        .map_err(|e| e.to_string())?;
-    if upload_running {
-        let _ = cancel_upload(app.clone(), upload_runtime);
+#[tauri::command(async)]
+fn prepare_app_close(app: AppHandle, gate: State<'_, CloseGate>) -> Result<(), String> {
+    gate.requested.store(true, Ordering::Relaxed);
+    let _ = cancel_remote_command(app.state::<Mutex<CommandRuntime>>());
+    let _ = cancel_upload(app.clone(), app.state::<Mutex<UploadRuntime>>());
+    let _ = cancel_download(app.clone(), app.state::<Mutex<DownloadRuntime>>());
+    let deadline = std::time::Instant::now() + CLOSE_WAIT_TIMEOUT;
+    loop {
+        let uploading = app.state::<Mutex<UploadRuntime>>().lock().map_err(|e| e.to_string())?.is_running;
+        let downloading = app.state::<Mutex<DownloadRuntime>>().lock().map_err(|e| e.to_string())?.is_running;
+        let commanding = app.state::<Mutex<CommandRuntime>>().lock().map_err(|e| e.to_string())?.cancel_flag.is_some();
+        if !uploading && !downloading && !commanding { break; }
+        if std::time::Instant::now() >= deadline {
+            gate.requested.store(false, Ordering::Relaxed);
+            log::warn!("close_wait_timeout upload={uploading} download={downloading} command={commanding}");
+            return Err(crate::tr!("任务仍在停止，请稍后再次关闭窗口。", "Tasks are still stopping. Try closing the window again shortly.").into());
+        }
+        thread::sleep(CLOSE_POLL_INTERVAL);
     }
-
-    let download_running = download_runtime
-        .lock()
-        .map(|s| s.is_running)
-        .map_err(|e| e.to_string())?;
-    if download_running {
-        let _ = cancel_download(app, download_runtime);
-    }
-
+    log::info!("app_close_ready: all workers stopped");
+    gate.approved.store(true, Ordering::Relaxed);
     Ok(())
 }
 
-fn should_block_app_close(
-    gate: &CloseGate,
-    upload_runtime: &Mutex<UploadRuntime>,
-    download_runtime: &Mutex<DownloadRuntime>,
-) -> bool {
-    if gate.0.load(Ordering::Relaxed) {
-        return false;
-    }
-    let upload_running = upload_runtime.lock().map(|s| s.is_running).unwrap_or(false);
-    let download_running = download_runtime.lock().map(|s| s.is_running).unwrap_or(false);
-    upload_running || download_running
+/// 即使后端暂时空闲，前端仍可能在预检、队列间隙或编辑草稿。每次关闭都交给界面协调。
+fn should_block_app_close(gate: &CloseGate) -> bool {
+    !gate.approved.load(Ordering::Relaxed)
 }
 
 #[tauri::command]
@@ -885,7 +757,8 @@ fn run_remote_command(
     app: AppHandle,
     runtime: State<'_, Mutex<CommandRuntime>>,
     request: RunCommandRequest,
-) -> Result<CommandOutcome, String> {
+) -> Result<CommandOutcome, CommandError> {
+    let events = TaskEvents::new(request.task_id.clone())?;
     if request.template.trim().is_empty() {
         return Err(crate::tr!("命令为空", "Command is empty").into());
     }
@@ -894,6 +767,9 @@ fn run_remote_command(
     let abort_socket = Arc::new(Mutex::new(None));
     {
         let mut state = runtime.lock().map_err(|e| e.to_string())?;
+        if app.state::<CloseGate>().requested.load(Ordering::Relaxed) {
+            return Err(crate::tr!("应用正在关闭，不能启动新任务", "The app is closing; new tasks cannot start").into());
+        }
         if state.cancel_flag.is_some() {
             return Err(crate::tr!("已有命令在执行", "A command is already running").into());
         }
@@ -907,7 +783,7 @@ fn run_remote_command(
         &cancel,
         &abort_socket,
         |line| {
-            let _ = app.emit("command-output", CommandOutputEvent { line: line.to_string() });
+            let _ = events.emit(&app, "command-output", CommandOutputEvent { line: line.to_string() });
         },
     );
     if let Err(err) = &result {
@@ -916,7 +792,7 @@ fn run_remote_command(
     if let Ok(mut state) = runtime.lock() {
         *state = CommandRuntime::default();
     }
-    result
+    result.map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -988,7 +864,7 @@ fn clear_activity_log() {
 }
 
 #[tauri::command(async)]
-fn get_profile_secrets(id: String) -> ProfileSecrets {
+fn get_profile_secrets(id: String) -> Result<ProfileSecrets, String> {
     profile_secrets(&id)
 }
 
@@ -1130,7 +1006,7 @@ fn download_preflight(
 }
 
 #[tauri::command(async)]
-fn probe_remote_upload(request: ProbeUploadRequest) -> Result<RemoteUploadProbe, String> {
+fn probe_remote_upload(request: ProbeUploadRequest) -> Result<RemoteUploadProbe, CommandError> {
     if request.host.trim().is_empty() {
         return Err(crate::tr!("请填写主机", "Please enter a host").into());
     }
@@ -1144,10 +1020,10 @@ fn probe_remote_upload(request: ProbeUploadRequest) -> Result<RemoteUploadProbe,
     }
 
     let local_size = std::fs::metadata(&local_path)
-        .map_err(|e| e.to_string())?
+        .map_err(CommandError::from)?
         .len();
     let resolved_remote_path =
-        resolve_remote_path(&request.remote_path, &local_path).map_err(|e| e.to_string())?;
+        resolve_remote_path(&request.remote_path, &local_path).map_err(CommandError::from)?;
 
     let conn = ConnectionRequest {
         host: request.host.clone(),
@@ -1162,17 +1038,21 @@ fn probe_remote_upload(request: ProbeUploadRequest) -> Result<RemoteUploadProbe,
     let config = build_connection_config(&conn)?;
     // 复用测试连接 / 上一次预检留下的会话，成功后再留给紧接着的传输线程：
     // 从点击开始到出现进度之间不必再为每一步各做一次完整握手。
-    let (session, abort) = sftp::acquire_session(&config).map_err(|e| e.to_string())?;
-    let probe = (|| -> Result<RemoteUploadProbe, String> {
-        let sftp = session.sftp().map_err(|e| e.to_string())?;
+    let (session, abort) = sftp::acquire_session(&config).map_err(CommandError::from)?;
+    let probe = (|| -> Result<RemoteUploadProbe, CommandError> {
+        let sftp = session.sftp().map_err(CommandError::from)?;
 
         let actual_remote_path =
-            resolve_upload_target(&sftp, &resolved_remote_path, &local_path).map_err(|e| e.to_string())?;
+            resolve_upload_target(&sftp, &resolved_remote_path, &local_path).map_err(CommandError::from)?;
 
         let parent_hint = remote_parent_status(&sftp, &actual_remote_path);
 
         // 是否存在以 stat 成功为准而不是大小：0 字节的远端文件同样会被替换，也要走覆盖确认。
-        let remote_stat = sftp.stat(std::path::Path::new(&actual_remote_path)).ok();
+        let remote_stat = match sftp.stat(std::path::Path::new(&actual_remote_path)) {
+            Ok(stat) => Some(stat),
+            Err(error) if sftp::is_sftp_not_found(&error) => None,
+            Err(error) => return Err(CommandError::from(error)),
+        };
         let remote_exists = remote_stat.is_some();
         let remote_size = remote_stat.and_then(|stat| stat.size).unwrap_or(0);
 
@@ -1309,7 +1189,7 @@ fn probe_remote_upload(request: ProbeUploadRequest) -> Result<RemoteUploadProbe,
 }
 
 #[tauri::command(async)]
-fn probe_remote_download(request: ProbeDownloadRequest) -> Result<RemoteDownloadProbe, String> {
+fn probe_remote_download(request: ProbeDownloadRequest) -> Result<RemoteDownloadProbe, CommandError> {
     if request.host.trim().is_empty() {
         return Err(crate::tr!("请填写主机", "Please enter a host").into());
     }
@@ -1333,35 +1213,38 @@ fn probe_remote_download(request: ProbeDownloadRequest) -> Result<RemoteDownload
     let config = build_connection_config(&conn)?;
     // 复用测试连接 / 上一次预检留下的会话，成功后再留给紧接着的传输线程：
     // 从点击开始到出现进度之间不必再为每一步各做一次完整握手。
-    let (session, abort) = sftp::acquire_session(&config).map_err(|e| e.to_string())?;
-    let probe = (|| -> Result<RemoteDownloadProbe, String> {
-        let sftp = session.sftp().map_err(|e| e.to_string())?;
+    let (session, abort) = sftp::acquire_session(&config).map_err(CommandError::from)?;
+    let probe = (|| -> Result<RemoteDownloadProbe, CommandError> {
+        let sftp = session.sftp().map_err(CommandError::from)?;
 
         let remote_path = request.remote_path.trim();
         let remote_stat = sftp
             .stat(std::path::Path::new(remote_path))
             .map_err(|e| {
-                crate::tr!(
+                let message = crate::tr!(
                     format!("远端路径错误：{remote_path} — 无法访问：{e}"),
                     format!("Remote path error: {remote_path} — cannot access: {e}")
-                )
+                );
+                CommandError::from(e).with_message(message)
             })?;
         if !remote_stat.is_file() {
-            return Err(crate::tr!(
+            return Err(CommandError::from(DownloadError::RemoteNotAFile(remote_path.to_string())).with_message(crate::tr!(
                 format!("远端路径错误：{remote_path} — 请填写服务器上的文件路径，不能是目录"),
                 format!(
                     "Remote path error: {remote_path} — enter a file path on the server, not a directory"
                 )
-            ));
+            )));
         }
         let remote_size = remote_stat.size.unwrap_or(0);
 
-        let file_name = remote_file_name(remote_path).map_err(|e| e.to_string())?;
+        let file_name = remote_file_name(remote_path).map_err(CommandError::from)?;
         let resolved_local_path =
-            resolve_local_path(&request.local_path, &file_name).map_err(|e| e.to_string())?;
-        let local_size = std::fs::metadata(&resolved_local_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
+            resolve_local_path(&request.local_path, &file_name).map_err(CommandError::from)?;
+        let local_size = match std::fs::metadata(&resolved_local_path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(CommandError::from(error)),
+        };
 
         let checkpoint = load_download_checkpoint().ok().flatten();
         let matching_checkpoint = checkpoint.as_ref().filter(|cp| {
@@ -1487,7 +1370,7 @@ fn probe_remote_download(request: ProbeDownloadRequest) -> Result<RemoteDownload
 }
 
 #[tauri::command(async)]
-fn test_connection(request: ConnectionRequest) -> Result<String, String> {
+fn test_connection(request: ConnectionRequest) -> Result<String, CommandError> {
     if request.host.trim().is_empty() {
         return Err(crate::tr!("请填写主机", "Please enter a host").into());
     }
@@ -1496,28 +1379,28 @@ fn test_connection(request: ConnectionRequest) -> Result<String, String> {
     }
 
     let config = build_connection_config(&request)?;
-    test_sftp_connection(&config).map_err(|e| e.to_string())
+    test_sftp_connection(&config).map_err(CommandError::from)
 }
 
 /// 前端在任何需要认证的连接前先调这个：未知主机时拿到指纹弹窗让用户确认，
 /// 而不是等连接失败后再从错误字符串里解析。async 是为了握手期间不阻塞 UI 线程。
 #[tauri::command(async)]
-fn check_host_key(request: HostKeyRequest) -> Result<HostKeyInfo, String> {
+fn check_host_key(request: HostKeyRequest) -> Result<HostKeyInfo, CommandError> {
     let host = request.host.trim();
     if host.is_empty() {
         return Err(crate::tr!("请填写主机", "Please enter a host").into());
     }
     let jump = build_jump_config(request.jump.as_deref())?;
-    let (session, _) = open_handshake(host, request.port, jump.as_deref()).map_err(|e| e.to_string())?;
-    inspect_host_key(&session, host, request.port).map_err(|e| e.to_string())
+    let (session, _) = open_handshake(host, request.port, jump.as_deref()).map_err(CommandError::from)?;
+    inspect_host_key(&session, host, request.port).map_err(CommandError::from)
 }
 
 #[tauri::command(async)]
-fn trust_host_key(request: TrustHostKeyRequest) -> Result<(), String> {
+fn trust_host_key(request: TrustHostKeyRequest) -> Result<(), CommandError> {
     let host = request.host.trim();
     let jump = build_jump_config(request.jump.as_deref())?;
     let (session, _) = open_handshake(host, request.port, jump.as_deref()).map_err(|e| e.to_string())?;
-    sftp::trust_host_key(&session, host, request.port, &request.fingerprint)
+    sftp::trust_host_key(&session, host, request.port, &request.fingerprint).map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -1538,9 +1421,11 @@ fn cancel_upload(
         aborts.abort_all();
     }
 
-    let _ = app.emit(
+    let events = state.events.as_ref().ok_or("Missing transfer identity")?;
+    let _ = events.emit(&app,
         "upload-progress",
         UploadProgressEvent {
+            failure: None,
             uploaded_bytes: 0,
             total_bytes: 0,
             status: "cancelling".into(),
@@ -1559,8 +1444,12 @@ fn start_upload(
     app: AppHandle,
     runtime: State<'_, Mutex<UploadRuntime>>,
     request: StartUploadRequest,
-) -> Result<(), String> {
+) -> Result<(), CommandError> {
+    let events = TaskEvents::new(request.task_id.clone())?;
     let mut state = runtime.lock().map_err(|e| e.to_string())?;
+    if app.state::<CloseGate>().requested.load(Ordering::Relaxed) {
+        return Err(crate::tr!("应用正在关闭，不能启动新任务", "The app is closing; new tasks cannot start").into());
+    }
     if state.is_running {
         return Err(crate::tr!("已有上传任务在进行中", "An upload is already in progress").into());
     }
@@ -1633,7 +1522,7 @@ fn start_upload(
     if should_resume {
         let cp = existing_checkpoint.as_ref().unwrap();
         if cp.file_size != file_size {
-            return Err(crate::tr!(
+            return Err(CommandError::from(UploadError::LocalFileChanged).with_message(crate::tr!(
                 format!(
                     "本地文件大小已变化（断点记录 {} 字节，当前 {} 字节），请清除断点后重新上传",
                     cp.file_size, file_size
@@ -1642,7 +1531,7 @@ fn start_upload(
                     "Local file size changed (checkpoint {} bytes, now {} bytes); clear the checkpoint and upload again",
                     cp.file_size, file_size
                 )
-            ));
+            )));
         }
         if let Some(saved_mtime) = cp.local_mtime {
             if saved_mtime != local_mtime {
@@ -1730,7 +1619,9 @@ fn start_upload(
     let abort_socket_holder = Arc::new(AbortHandles::default());
     state.cancel_flag = Some(cancel_flag.clone());
     state.abort_socket = Some(abort_socket_holder.clone());
+    state.events = Some(events.clone());
     state.is_running = true;
+    log::info!("transfer_started direction=upload task_id={}", events.task_id);
 
     let config = ConnectionConfig {
         host: request.host.clone(),
@@ -1770,15 +1661,17 @@ fn start_upload(
             stall_timeout,
             {
                 let app = app.clone();
+                let events = events.clone();
                 let checkpoint = checkpoint_for_thread.clone();
                 move |stalled_bytes| {
                     let (total, retry_count) = checkpoint
                         .lock()
                         .map(|cp| (cp.file_size, cp.retry_count))
                         .unwrap_or((0, 0));
-                    let _ = app.emit(
+                    let _ = events.emit(&app,
                         "upload-progress",
                         UploadProgressEvent {
+                            failure: None,
                             uploaded_bytes: stalled_bytes,
                             total_bytes: total,
                             status: "stalled".into(),
@@ -1822,6 +1715,7 @@ fn start_upload(
             UploadCallbacks {
                 on_progress: Box::new({
                     let app = app.clone();
+                let events = events.clone();
                     let heartbeat = heartbeat.clone();
                     let milestones = milestones.clone();
                     let checkpoint = checkpoint_for_thread.clone();
@@ -1841,9 +1735,10 @@ fn start_upload(
                         } else {
                             String::new()
                         };
-                        let _ = app.emit(
+                        let _ = events.emit(&app,
                             "upload-progress",
                             UploadProgressEvent {
+                                failure: None,
                                 uploaded_bytes: uploaded,
                                 total_bytes: total,
                                 status: status.to_string(),
@@ -1860,6 +1755,7 @@ fn start_upload(
                 }),
                 on_retry: Box::new({
                     let app = app.clone();
+                let events = events.clone();
                     let checkpoint = checkpoint_for_thread.clone();
                     let heartbeat = heartbeat.clone();
                     move |retry_count, delay_ms, message| {
@@ -1876,7 +1772,7 @@ fn start_upload(
                             format!("{message} (attempt {retry_count})")
                         );
                         activity::warn(activity::classify_failure(message), retry_message.clone());
-                        let _ = app.emit(
+                        let _ = events.emit(&app,
                             "upload-retry",
                             UploadRetryEvent {
                                 delay_ms,
@@ -1884,9 +1780,10 @@ fn start_upload(
                                 retry_count,
                             },
                         );
-                        let _ = app.emit(
+                        let _ = events.emit(&app,
                             "upload-progress",
                             UploadProgressEvent {
+                                failure: None,
                                 uploaded_bytes: uploaded,
                                 total_bytes: total,
                                 status: "retrying".into(),
@@ -1952,9 +1849,10 @@ fn start_upload(
                     if report_per_file {
                         send_desktop_notification(&app, "ResiliSSH", &message);
                     }
-                    let _ = app.emit(
+                    let _ = events.emit(&app,
                         "upload-progress",
                         UploadProgressEvent {
+                            failure: None,
                             uploaded_bytes: cp.file_size,
                             total_bytes: cp.file_size,
                             status: "completed".into(),
@@ -2006,9 +1904,10 @@ fn start_upload(
                             Some(message.clone()),
                         );
                     }
-                    let _ = app.emit(
+                    let _ = events.emit(&app,
                         "upload-progress",
                         UploadProgressEvent {
+                            failure: None,
                             uploaded_bytes: cp.uploaded_bytes,
                             total_bytes: cp.file_size,
                             status: "cancelled".into(),
@@ -2025,6 +1924,8 @@ fn start_upload(
                     cp.status = CheckpointStatus::Failed;
                     let _ = save_checkpoint(&cp);
                     let message = format_upload_failure(&err, &cp.remote_path, cp.retry_count);
+                    let failure = err.failure();
+                    log::warn!("transfer_failed task_id={} code={} retryable={}", events.task_id, failure.code, failure.retryable);
                     activity::error(activity::classify_failure(&message), message.clone());
                     if report_per_file {
                         record_upload_result(
@@ -2046,9 +1947,10 @@ fn start_upload(
                             &message,
                         );
                     }
-                    let _ = app.emit(
+                    let _ = events.emit(&app,
                         "upload-progress",
                         UploadProgressEvent {
+                            failure: Some(failure),
                             uploaded_bytes: cp.uploaded_bytes,
                             total_bytes: cp.file_size,
                             status: "failed".into(),
@@ -2084,9 +1986,11 @@ fn cancel_download(
         aborts.abort_all();
     }
 
-    let _ = app.emit(
+    let events = state.events.as_ref().ok_or("Missing transfer identity")?;
+    let _ = events.emit(&app,
         "download-progress",
         DownloadProgressEvent {
+            failure: None,
             downloaded_bytes: 0,
             total_bytes: 0,
             status: "cancelling".into(),
@@ -2105,7 +2009,8 @@ fn start_download(
     app: AppHandle,
     runtime: State<'_, Mutex<DownloadRuntime>>,
     request: StartDownloadRequest,
-) -> Result<(), String> {
+) -> Result<(), CommandError> {
+    let events = TaskEvents::new(request.task_id.clone())?;
     // 先快速检查、立即放锁：续传前要连服务器核对远端文件（弱网下可能几十秒），
     // 若全程持锁，关窗检查、取消等需要同一把锁的命令都会被卡住。
     if runtime.lock().map_err(|e| e.to_string())?.is_running {
@@ -2120,9 +2025,9 @@ fn start_download(
     }
 
     let remote_path = request.remote_path.trim().to_string();
-    let file_name = remote_file_name(&remote_path).map_err(|e| e.to_string())?;
+    let file_name = remote_file_name(&remote_path).map_err(CommandError::from)?;
     let resolved_local_path =
-        resolve_local_path(&request.local_path, &file_name).map_err(|e| e.to_string())?;
+        resolve_local_path(&request.local_path, &file_name).map_err(CommandError::from)?;
 
     let saved_key_path = request.key_path.clone();
     let auth = build_auth(&ConnectionRequest {
@@ -2241,6 +2146,9 @@ fn start_download(
     // 联网核对期间锁是放开的，写断点、登记 worker 前必须重新持锁并复查，
     // 防止两次并发的开始请求覆盖彼此的断点文件。
     let mut state = runtime.lock().map_err(|e| e.to_string())?;
+    if app.state::<CloseGate>().requested.load(Ordering::Relaxed) {
+        return Err(crate::tr!("应用正在关闭，不能启动新任务", "The app is closing; new tasks cannot start").into());
+    }
     if state.is_running {
         return Err(crate::tr!("已有下载任务在进行中", "A download is already in progress").into());
     }
@@ -2259,7 +2167,9 @@ fn start_download(
     let abort_socket_holder = Arc::new(AbortHandles::default());
     state.cancel_flag = Some(cancel_flag.clone());
     state.abort_socket = Some(abort_socket_holder.clone());
+    state.events = Some(events.clone());
     state.is_running = true;
+    log::info!("transfer_started direction=download task_id={}", events.task_id);
 
     let config = ConnectionConfig {
         host: request.host.clone(),
@@ -2298,15 +2208,17 @@ fn start_download(
             stall_timeout,
             {
                 let app = app.clone();
+                let events = events.clone();
                 let checkpoint = checkpoint_for_thread.clone();
                 move |stalled_bytes| {
                     let (total, retry_count) = checkpoint
                         .lock()
                         .map(|cp| (cp.file_size, cp.retry_count))
                         .unwrap_or((0, 0));
-                    let _ = app.emit(
+                    let _ = events.emit(&app,
                         "download-progress",
                         DownloadProgressEvent {
+                            failure: None,
                             downloaded_bytes: stalled_bytes,
                             total_bytes: total,
                             status: "stalled".into(),
@@ -2346,6 +2258,7 @@ fn start_download(
             DownloadCallbacks {
                 on_progress: Box::new({
                     let app = app.clone();
+                let events = events.clone();
                     let heartbeat = heartbeat.clone();
                     let milestones = milestones.clone();
                     let checkpoint = checkpoint_for_thread.clone();
@@ -2365,9 +2278,10 @@ fn start_download(
                         } else {
                             String::new()
                         };
-                        let _ = app.emit(
+                        let _ = events.emit(&app,
                             "download-progress",
                             DownloadProgressEvent {
+                                failure: None,
                                 downloaded_bytes: downloaded,
                                 total_bytes: total,
                                 status: status.to_string(),
@@ -2384,6 +2298,7 @@ fn start_download(
                 }),
                 on_retry: Box::new({
                     let app = app.clone();
+                let events = events.clone();
                     let checkpoint = checkpoint_for_thread.clone();
                     let heartbeat = heartbeat.clone();
                     move |retry_count, delay_ms, message| {
@@ -2400,7 +2315,7 @@ fn start_download(
                             format!("{message} (attempt {retry_count})")
                         );
                         activity::warn(activity::classify_failure(message), retry_message.clone());
-                        let _ = app.emit(
+                        let _ = events.emit(&app,
                             "download-retry",
                             DownloadRetryEvent {
                                 delay_ms,
@@ -2408,9 +2323,10 @@ fn start_download(
                                 retry_count,
                             },
                         );
-                        let _ = app.emit(
+                        let _ = events.emit(&app,
                             "download-progress",
                             DownloadProgressEvent {
+                                failure: None,
                                 downloaded_bytes: downloaded,
                                 total_bytes: total,
                                 status: "retrying".into(),
@@ -2476,9 +2392,10 @@ fn start_download(
                     if report_per_file {
                         send_desktop_notification(&app, "ResiliSSH", &message);
                     }
-                    let _ = app.emit(
+                    let _ = events.emit(&app,
                         "download-progress",
                         DownloadProgressEvent {
+                            failure: None,
                             downloaded_bytes: cp.file_size,
                             total_bytes: cp.file_size,
                             status: "completed".into(),
@@ -2530,9 +2447,10 @@ fn start_download(
                             Some(message.clone()),
                         );
                     }
-                    let _ = app.emit(
+                    let _ = events.emit(&app,
                         "download-progress",
                         DownloadProgressEvent {
+                            failure: None,
                             downloaded_bytes: cp.downloaded_bytes,
                             total_bytes: cp.file_size,
                             status: "cancelled".into(),
@@ -2549,6 +2467,8 @@ fn start_download(
                     cp.status = CheckpointStatus::Failed;
                     let _ = save_download_checkpoint(&cp);
                     let message = format_download_failure(&err, &cp.remote_path, cp.retry_count);
+                    let failure = err.failure();
+                    log::warn!("transfer_failed task_id={} code={} retryable={}", events.task_id, failure.code, failure.retryable);
                     activity::error(activity::classify_failure(&message), message.clone());
                     if report_per_file {
                         record_download_result(
@@ -2570,9 +2490,10 @@ fn start_download(
                             &message,
                         );
                     }
-                    let _ = app.emit(
+                    let _ = events.emit(&app,
                         "download-progress",
                         DownloadProgressEvent {
+                            failure: Some(failure),
                             downloaded_bytes: cp.downloaded_bytes,
                             total_bytes: cp.file_size,
                             status: "failed".into(),
@@ -2693,15 +2614,16 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let gate = window.state::<CloseGate>();
-                let upload = window.state::<Mutex<UploadRuntime>>();
-                let download = window.state::<Mutex<DownloadRuntime>>();
-                if should_block_app_close(&gate, &upload, &download) {
+                if should_block_app_close(&gate) {
                     api.prevent_close();
                     let _ = window.emit("transfer-close-requested", ());
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
+            saved_batch::save_batch,
+            saved_batch::load_batch,
+            saved_batch::clear_batch,
             list_hosts,
             get_host,
             get_saved_checkpoint,
@@ -2712,8 +2634,8 @@ pub fn run() {
             get_profile_secrets,
             set_language,
             expand_local_paths,
-            expand_remote_paths,
-            remote_paths_exist,
+            remote_commands::expand_remote_paths,
+            remote_commands::remote_paths_exist,
             record_batch_history,
             notify_batch_result,
             reveal_app_location,
@@ -2730,8 +2652,8 @@ pub fn run() {
             list_upload_history,
             probe_remote_upload,
             probe_remote_download,
-            list_remote_dir,
-            create_remote_dir,
+            remote_commands::list_remote_dir,
+            remote_commands::create_remote_dir,
             test_connection,
             check_host_key,
             trust_host_key,
@@ -2749,6 +2671,16 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_is_delegated_even_between_backend_tasks() {
+        let gate = CloseGate::default();
+        assert!(should_block_app_close(&gate), "frontend may still own a queue or draft");
+        gate.requested.store(true, Ordering::Relaxed);
+        assert!(should_block_app_close(&gate), "requesting cancellation is not completion");
+        gate.approved.store(true, Ordering::Relaxed);
+        assert!(!should_block_app_close(&gate));
+    }
 
     #[test]
     fn fully_transferred_checkpoint_resumes_instead_of_restarting() {

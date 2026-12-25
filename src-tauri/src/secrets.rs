@@ -55,30 +55,34 @@ pub fn store_secret(profile_id: &str, kind: SecretKind, value: &str) -> Result<(
     Ok(())
 }
 
-/// 读取失败（含条目不存在）一律返回 None：缺失密码只是让用户重新输入，
-/// 不应阻断列出连接配置。
+/// 兼容迁移/保存时的可选读取；用户主动连接使用有错误信息的读取接口。
 pub fn load_secret(profile_id: &str, kind: SecretKind) -> Option<String> {
+    read_secret(profile_id, kind).ok().flatten()
+}
+
+/// 条目缺失与授权/系统错误必须区分，避免让用户把拒绝授权误认为密码丢失。
+pub fn read_secret(profile_id: &str, kind: SecretKind) -> Result<Option<String>, String> {
     if let Some(hit) = cache()
         .lock()
         .ok()
         .and_then(|map| map.get(&(profile_id.to_string(), kind)).cloned())
     {
-        return hit;
+        return Ok(hit);
     }
-    let entry = entry(profile_id, kind).ok()?;
+    let entry = entry(profile_id, kind)?;
     match entry.get_password() {
         Ok(value) => {
             remember(profile_id, kind, Some(value.clone()));
-            Some(value)
+            Ok(Some(value))
         }
         Err(keyring::Error::NoEntry) => {
             remember(profile_id, kind, None);
-            None
+            Ok(None)
         }
         // 用户点了「拒绝」等错误不缓存：下次用户主动选择该服务器时允许再次请求授权。
         Err(e) => {
             log::warn!("keychain read failed: profile={profile_id} kind={kind:?} err={e}");
-            None
+            Err(crate::tr!(format!("无法读取钥匙串，请检查系统授权后重试：{e}"), format!("Could not read Keychain. Check system authorization and retry: {e}")))
         }
     }
 }

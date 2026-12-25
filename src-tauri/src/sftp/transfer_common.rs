@@ -21,10 +21,12 @@ pub const HASH_READ_BUFFER_SIZE: usize = 256 * 1024;
 /// 退避等待期间检查取消标志的间隔：足够短，用户点取消后不会明显迟滞。
 const BACKOFF_POLL_MS: u64 = 200;
 
-/// 方向相关的错误构造。各方向的错误枚举都有这三类变体，文案仍由各自的 Display 决定。
+/// 方向相关的错误构造：协议和读写错误保留类型，文案仍由各方向的 Display 决定。
 pub trait TransferError {
     fn cancelled() -> Self;
     fn sftp(detail: String) -> Self;
+    fn protocol(error: ssh2::Error) -> Self;
+    fn remote_io(error: std::io::Error) -> Self;
     fn local_io(detail: String) -> Self;
 }
 
@@ -224,7 +226,7 @@ pub fn sha256_remote_file<C: TransferCheckpoint>(
 ) -> Result<[u8; 32], C::Error> {
     let mut remote_file = sftp
         .open_mode(Path::new(remote_path), OpenFlags::READ, 0, OpenType::File)
-        .map_err(|e| C::Error::sftp(e.to_string()))?;
+        .map_err(C::Error::protocol)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; HASH_READ_BUFFER_SIZE];
     let mut remaining = size;
@@ -233,7 +235,7 @@ pub fn sha256_remote_file<C: TransferCheckpoint>(
         let to_read = (buffer.len() as u64).min(remaining) as usize;
         let read_bytes = remote_file
             .read(&mut buffer[..to_read])
-            .map_err(|e| C::Error::sftp(e.to_string()))?;
+            .map_err(C::Error::remote_io)?;
         if read_bytes == 0 {
             return Err(C::Error::sftp(
                 crate::tr!(
@@ -310,6 +312,8 @@ mod tests {
         impl TransferError for E {
             fn cancelled() -> Self { E("cancelled") }
             fn sftp(_: String) -> Self { E("sftp") }
+            fn protocol(_: ssh2::Error) -> Self { E("protocol") }
+            fn remote_io(_: std::io::Error) -> Self { E("remote_io") }
             fn local_io(_: String) -> Self { E("io") }
         }
         let flag = AtomicBool::new(true);

@@ -34,6 +34,9 @@ pub struct BatchSummary {
     /// 当初选择的路径（拖入的文件夹、勾选的文件）。复用时重新展开，而不是保存展开后的完整清单：
     /// 后者可能上万条，会让历史文件膨胀；重新展开也能带上文件夹里新增的文件。
     pub roots: Vec<String>,
+    /// 复用原目录时继续排除用户移除的来源，不能悄悄重新加入。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<String>,
 }
 
 /// 选择的路径太多（例如逐个勾选了上千个文件）时不保存，只是不能一键复用，避免历史文件膨胀。
@@ -66,7 +69,7 @@ pub fn list_history() -> Result<Vec<UploadHistoryEntry>, String> {
 }
 
 pub fn append_history(entry: UploadHistoryEntry) -> Result<(), String> {
-    let _guard = lock_store();
+    let _guard = lock_store()?;
     let mut store = load_store()?;
     store.entries.insert(0, entry);
     store.entries.truncate(MAX_HISTORY_ENTRIES);
@@ -150,10 +153,7 @@ pub fn record_download_result(
 /// 记录一次批量传输的整体结果（由前端在批量结束时调用）。
 pub fn record_batch(mut entry: UploadHistoryEntry) -> Result<(), String> {
     if let Some(batch) = entry.batch.as_mut() {
-        if batch.roots.len() > MAX_BATCH_ROOTS {
-            log::info!("batch history: {} roots exceed the limit, reuse disabled", batch.roots.len());
-            batch.roots.clear();
-        }
+        limit_reusable_selection(batch);
     }
     entry.id = new_id();
     entry.finished_at = std::time::SystemTime::now()
@@ -161,4 +161,31 @@ pub fn record_batch(mut entry: UploadHistoryEntry) -> Result<(), String> {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     append_history(entry)
+}
+
+/// 超限时禁用整条历史的复用，不能只截断排除清单，否则被移除的文件会重新出现。
+fn limit_reusable_selection(batch: &mut BatchSummary) {
+    if batch.roots.len() + batch.excluded.len() > MAX_BATCH_ROOTS {
+        log::info!("batch_history_reuse_disabled roots={} excluded={}", batch.roots.len(), batch.excluded.len());
+        batch.roots.clear();
+        batch.excluded.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn history_exclusions_are_compatible_and_never_partially_truncated() {
+        let mut batch: BatchSummary = serde_json::from_value(serde_json::json!({"label":"root", "file_count":1, "done_count":1, "failed_count":0, "roots":["/root"]})).unwrap();
+        assert!(batch.excluded.is_empty());
+        batch.excluded = vec!["/root/removed".into()];
+        limit_reusable_selection(&mut batch);
+        let restored: BatchSummary = serde_json::from_value(serde_json::to_value(&batch).unwrap()).unwrap();
+        assert_eq!(restored.excluded, batch.excluded);
+        batch.excluded = vec!["/root/removed".into(); MAX_BATCH_ROOTS];
+        limit_reusable_selection(&mut batch);
+        assert!(batch.roots.is_empty());
+        assert!(batch.excluded.is_empty());
+    }
 }

@@ -497,11 +497,49 @@ fn e2e_promote_is_idempotent() {
     std::fs::write(&part, &data).unwrap();
     let (session, _) = crate::sftp::connect_session(&env.config).expect("connect");
     let size = data.len() as u64;
-    crate::sftp::promote_staged_file(&session, &part, &remote_str, size).expect("first promote");
-    crate::sftp::promote_staged_file(&session, &part, &remote_str, size).expect("repeat promote is a no-op");
+    let verify = || {
+        use std::io::Read;
+        let sftp = session.sftp().unwrap();
+        let mut file = sftp.open(&remote).unwrap();
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual).unwrap();
+        Ok(actual == data)
+    };
+    crate::sftp::promote_staged_file(&session, &part, &remote_str, size, verify, || {}).expect("first promote");
+    crate::sftp::promote_staged_file(&session, &part, &remote_str, size, verify, || {}).expect("repeat promote is a no-op");
     assert_eq!(std::fs::read(&remote).unwrap(), data);
-    let missing = crate::sftp::promote_staged_file(&session, &part, &remote_str, size + 1);
+    let missing = crate::sftp::promote_staged_file(&session, &part, &remote_str, size + 1, verify, || {});
     assert!(matches!(missing, Err(UploadError::InvalidRemotePath(_))), "{missing:?}");
+    // 临时文件消失时，等长的旧版本不能伪装成成功提交；也不能被验证逻辑删除。
+    let old = sample_bytes(data.len(), 62);
+    std::fs::write(&remote, &old).unwrap();
+    let mismatch = crate::sftp::promote_staged_file(&session, &part, &remote_str, size, verify, || {});
+    assert!(matches!(mismatch, Err(UploadError::InvalidRemotePath(_))), "{mismatch:?}");
+    assert_eq!(std::fs::read(&remote).unwrap(), old);
+}
+
+/// 必须指向 ForceCommand internal-sftp 的独立服务，不能用普通 sshd 得到假阳性。
+#[test]
+#[ignore = "requires the SFTP-only test sshd; run with --ignored"]
+fn e2e_sftp_only_replace_preserves_original() {
+    assert_eq!(std::env::var("RESILISS_E2E_SFTP_ONLY").as_deref(), Ok("1"));
+    let _guard = serial();
+    let env = env("sftp-only-replace").expect("SFTP-only test environment required");
+    let remote = env.work.join("remote/app.tar");
+    let remote_str = remote.to_string_lossy().to_string();
+    let part = crate::sftp::staging_path(&remote_str);
+    let old = sample_bytes(4096, 71);
+    let new = sample_bytes(4096, 72);
+    std::fs::write(&remote, &old).unwrap();
+    std::fs::write(&part, &new).unwrap();
+    let (session, _) = crate::sftp::connect_session(&env.config).expect("connect");
+    // 强制 SFTP 服务不会回答 shell 命令；缩短测试等待，不改变生产超时。
+    const TEST_COMMAND_TIMEOUT_MS: u32 = 500;
+    session.set_timeout(TEST_COMMAND_TIMEOUT_MS);
+    let result = crate::sftp::promote_staged_file(&session, &part, &remote_str, new.len() as u64, || Ok(false), || {});
+    assert!(matches!(result, Err(UploadError::InvalidRemotePath(_))), "{result:?}");
+    assert_eq!(std::fs::read(&remote).unwrap(), old, "original must survive unsupported replacement");
+    assert_eq!(std::fs::read(&part).unwrap(), new, "verified staging data must remain resumable");
 }
 
 /// 升级前留下的断点（没有 staged 标记）数据就在目标文件里，必须按原方式续传完。
@@ -1164,4 +1202,40 @@ fn e2e_download_fetches_only_changed_blocks() {
     });
     assert_same_file(&remote, &local);
     assert!(received <= 2 * MB, "only the changed block and the tail should be fetched, got {received} bytes");
+}
+
+#[test]
+fn e2e_preflight_errors_keep_protocol_identity() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = serial();
+    let Some(env) = env("preflight-errors") else { return; };
+    let AuthMethod::PrivateKey { key_path, .. } = &env.config.auth else { unreachable!() };
+    let local = env.work.join("local/source.bin");
+    std::fs::write(&local, b"source").unwrap();
+    let missing = env.work.join("remote/auth-missing.bin");
+    let download = crate::probe_remote_download(crate::ProbeDownloadRequest {
+        host: env.config.host.clone(), port: env.config.port, username: env.config.username.clone(),
+        auth_type: "key".into(), password: None, key_path: Some(key_path.clone()), key_passphrase: None, jump: None,
+        local_path: env.work.join("local/result.bin").to_string_lossy().into_owned(),
+        remote_path: missing.to_string_lossy().into_owned(),
+    });
+    let error = download.err().expect("missing remote file must fail preflight");
+    assert_eq!(error.failure.code, "remote_not_found");
+    assert!(!error.failure.retryable);
+
+    let protected = env.work.join("remote/protected");
+    std::fs::create_dir(&protected).unwrap();
+    let permissions = std::fs::metadata(&protected).unwrap().permissions();
+    std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let upload = crate::probe_remote_upload(crate::ProbeUploadRequest {
+        host: env.config.host.clone(), port: env.config.port, username: env.config.username.clone(),
+        auth_type: "key".into(), password: None, key_path: Some(key_path.clone()), key_passphrase: None, jump: None,
+        local_path: local.to_string_lossy().into_owned(),
+        remote_path: protected.join("target.bin").to_string_lossy().into_owned(),
+    });
+    // 在断言之前恢复测试目录权限，失败也不留下不可清理的测试目录。
+    std::fs::set_permissions(&protected, permissions).unwrap();
+    let error = upload.err().expect("permission failure must not look like an absent destination");
+    assert_eq!(error.failure.code, "remote_permission_denied");
+    assert!(!error.failure.retryable);
 }

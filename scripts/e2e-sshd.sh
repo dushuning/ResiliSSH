@@ -33,5 +33,10 @@ Subsystem sftp internal-sftp
 LogLevel ERROR
 CONF
 
+# 单独的兼容性测试使用仅开放 SFTP 的服务，验证没有 exec/mv 时不会删除正式文件。
+if [[ "${RESILISS_E2E_SFTP_ONLY:-0}" == "1" ]]; then
+  echo 'ForceCommand internal-sftp' >> "$DIR/sshd_config"
+fi
+
 echo "Test sshd on 127.0.0.1:$PORT (keys in $DIR). Ctrl+C to stop."
 exec "$SSHD" -D -e -f "$DIR/sshd_config"

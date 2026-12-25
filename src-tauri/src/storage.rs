@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -11,10 +12,30 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// 各自读到旧内容再写回的话，后写的会把先写的那条更新悄悄盖掉。
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
-/// 修改 JSON 存储前持有；守卫存活期间其他线程的修改会排队等待。不可重入，只在最外层函数里取一次。
-pub fn lock_store() -> MutexGuard<'static, ()> {
-    // 被保护的是磁盘上的文件而不是内存数据，持锁线程 panic 不会留下不一致的状态。
-    STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+/// 同时持有线程锁与进程间文件锁，GUI 和 CLI 的读改写不能相互覆盖。
+pub struct StoreGuard {
+    _thread: MutexGuard<'static, ()>,
+    _file: fs::File,
+}
+
+/// 锁文件不能 rename 或删除，否则另一个进程会锁住不同 inode。
+fn open_store_lock(dir: &Path) -> Result<fs::File, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(dir.join(".store.lock")).map_err(|e| e.to_string())?;
+    loop {
+        // SAFETY: 有效文件描述符；flock 不会访问 Rust 内存，文件存活期间持锁。
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 { return Ok(file); }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted { return Err(error.to_string()); }
+    }
+}
+
+/// 不可重入，只在读改写的最外层取锁，失败时不允许继续进行无锁写入。
+pub fn lock_store() -> Result<StoreGuard, String> {
+    let thread = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = open_store_lock(&app_data_dir())?;
+    Ok(StoreGuard { _thread: thread, _file: file })
 }
 
 /// 原子写文件：先写同目录临时文件并 fsync，再 rename 覆盖目标。
@@ -34,17 +55,19 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), String> {
     // 内容会交错，再被 rename 成正式文件就是一份损坏的 JSON。
     let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{file_name}.{}.{sequence}.tmp", std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| e.to_string())?;
         f.write_all(contents).map_err(|e| e.to_string())?;
-        // rename 前先 fsync，确保新内容已落盘，避免 rename 后仍丢数据。
         f.sync_all().map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, path).map_err(|e| {
-        // 改名失败时别把临时文件留在数据目录里越积越多。
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })
+        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        // 内容落盘与目录项落盘是两件事，rename 后同步目录以强化掉电恢复边界。
+        if let Some(parent) = path.parent() {
+            fs::File::open(parent).and_then(|dir| dir.sync_all()).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result
 }
 
 /// 覆盖数据目录的环境变量：端到端测试用它把断点、已信任指纹等写到临时目录，
@@ -112,9 +135,41 @@ pub fn write_json_file<T: serde::Serialize>(filename: &str, value: &T) -> Result
 
 pub fn new_id() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let millis = SystemTime::now()
+    static ID_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{millis}")
+    let sequence = ID_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos}-{}-{sequence}", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_replace_keeps_complete_json_and_cleans_temporary_files() {
+        let dir = std::env::temp_dir().join(format!("resiliss-store-{}", new_id()));
+        let path = dir.join("data.json");
+        atomic_write(&path, br#"{"value":"old"}"#).unwrap();
+        atomic_write(&path, br#"{"value":"new"}"#).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["value"], "new");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn independently_opened_store_lock_is_exclusive_until_released() {
+        let dir = std::env::temp_dir().join(format!("resiliss-lock-{}", new_id()));
+        let first = open_store_lock(&dir).unwrap();
+        let second = fs::File::open(dir.join(".store.lock")).unwrap();
+        // SAFETY: 独立打开的有效 fd，用非阻塞调用验证锁冲突而不挂住测试。
+        assert_ne!(unsafe { libc::flock(second.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        drop(first);
+        assert_eq!(unsafe { libc::flock(second.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        drop(second);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

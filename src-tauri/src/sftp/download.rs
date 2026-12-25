@@ -1,4 +1,4 @@
-use super::errors::is_permanent_sftp_error;
+
 use super::pool;
 use super::transfer_common::{
     staging_path,
@@ -56,6 +56,10 @@ pub enum DownloadError {
     RemoteFileChanged,
     Connect(ConnectError),
     Sftp(String),
+    /// 保留协议状态码，重试策略不再从其文案猜测。
+    SftpProtocol(ssh2::Error),
+    RemoteIo(std::io::Error),
+    VerifyReadFailed(Box<Self>),
 }
 
 impl std::fmt::Display for DownloadError {
@@ -102,6 +106,9 @@ impl std::fmt::Display for DownloadError {
             )
             .to_string(),
             DownloadError::Connect(e) => crate::tr!(format!("连接失败: {e}"), format!("Connection failed: {e}")),
+            DownloadError::RemoteIo(e) => crate::tr!(format!("远端读写失败: {e}"), format!("Remote I/O failed: {e}")),
+            DownloadError::VerifyReadFailed(e) => crate::tr!(format!("数据已传完，最终校验时读取远端失败: {e}"), format!("All data was transferred, but reading the remote file for final verification failed: {e}")),
+            DownloadError::SftpProtocol(e) => crate::tr!(format!("SFTP 错误: {e}"), format!("SFTP error: {e}")),
             DownloadError::Sftp(e) => crate::tr!(format!("SFTP 错误: {e}"), format!("SFTP error: {e}")),
         };
         f.write_str(&text)
@@ -130,6 +137,8 @@ impl TransferError for DownloadError {
     fn sftp(detail: String) -> Self {
         DownloadError::Sftp(detail)
     }
+    fn protocol(error: ssh2::Error) -> Self { Self::SftpProtocol(error) }
+    fn remote_io(error: std::io::Error) -> Self { Self::RemoteIo(error) }
     fn local_io(detail: String) -> Self {
         DownloadError::LocalIo(detail)
     }
@@ -248,21 +257,8 @@ fn checkpoint_error(detail: String) -> DownloadError {
 
 /// 重连也不会好的错误：停止重试，把断点留给用户处理。
 fn is_permanent(err: &DownloadError) -> bool {
-    match err {
-        DownloadError::Cancelled | DownloadError::ChunkVerifyMismatch { .. } => false,
-        // 判定用变体里的原始内容，原因同上传侧：Display 加的「SFTP 错误: 」前缀会让路径外壳识别失效。
-        DownloadError::Sftp(raw) => is_permanent_sftp_error(raw),
-        DownloadError::Connect(e) => e.is_permanent(),
-        DownloadError::InvalidRemotePath(_)
-        | DownloadError::InvalidLocalPath(_)
-        | DownloadError::RemoteNotAFile(_)
-        | DownloadError::LocalLargerThanRemote { .. }
-        | DownloadError::ResumeBoundaryMismatch { .. }
-        | DownloadError::SizeMismatch { .. }
-        | DownloadError::HashMismatch
-        | DownloadError::RemoteFileChanged
-        | DownloadError::LocalIo(_) => true,
-    }
+    // 重试与 IPC 描述共用同一分类，避免两处规则漂移；取消由独立分支处理。
+    !matches!(err, DownloadError::Cancelled) && !err.failure().retryable
 }
 
 /// 断点里记录的已完成区间。旧版断点只有「已校验到第几字节」一个数，换算成文件开头的一段。
@@ -392,6 +388,7 @@ fn lead_loop(
                     )?;
                 }
                 if target.write_path != target.final_local {
+                    (callbacks.on_progress)(target.size, target.size, "committing", current_retry_count(checkpoint));
                     promote_local_file(&target.write_path, &target.final_local, target.size)?;
                 }
                 Ok(target.size)
@@ -486,7 +483,7 @@ fn lead_transfer(
     force_overwrite: &AtomicBool,
     connection: u64,
 ) -> Result<DownloadTarget, DownloadError> {
-    let sftp = session.sftp().map_err(|e| DownloadError::Sftp(e.to_string()))?;
+    let sftp = session.sftp().map_err(DownloadError::SftpProtocol)?;
     // 在 sftp 之后声明：出错时先打断连接，sftp 的析构才不会在一条死连接上空等。
     let teardown = AbortUnlessDone::new(shared.aborts, session, connection);
     let lock_target = || shared.target.lock().map_err(|e| DownloadError::Sftp(e.to_string()));
@@ -511,8 +508,7 @@ fn lead_transfer(
     }
     // 下载期间远端被改写时，各块来自不同版本、逐块校验却都能通过；结束前再核对一次。
     let end_stat = sftp
-        .stat(Path::new(&target.remote_path))
-        .map_err(|e| DownloadError::Sftp(e.to_string()))?;
+        .stat(Path::new(&target.remote_path)).map_err(DownloadError::SftpProtocol)?;
     let cp = shared.checkpoint.lock().map_err(|e| DownloadError::Sftp(e.to_string()))?;
     if remote_changed(&cp, &end_stat) {
         log::error!("remote file changed during download: {}", target.remote_path);
@@ -539,8 +535,7 @@ fn prepare_download(
 
     let actual_remote_path = resolve_remote_file(sftp, remote_path)?;
     let remote_stat = sftp
-        .stat(Path::new(&actual_remote_path))
-        .map_err(|e| DownloadError::Sftp(e.to_string()))?;
+        .stat(Path::new(&actual_remote_path)).map_err(DownloadError::SftpProtocol)?;
     if !remote_stat.is_file() {
         return Err(DownloadError::RemoteNotAFile(actual_remote_path.clone()));
     }
@@ -851,7 +846,7 @@ fn helper_loop(config: &ConnectionConfig, shared: &DownloadShared<'_>, index: us
             let abort_id = shared.aborts.register(abort);
             let result = session
                 .sftp()
-                .map_err(|e| DownloadError::Sftp(e.to_string()))
+                .map_err(DownloadError::SftpProtocol)
                 .and_then(|sftp| pump_pieces(&session, &sftp, &target, shared, abort_id));
             shared.aborts.remove(abort_id);
             result
@@ -907,15 +902,14 @@ fn resolve_remote_file(sftp: &Sftp, remote_path: &str) -> Result<String, Downloa
         // InvalidRemotePath 是永久错误；超时等抖动必须走可重试的 Sftp 分支，不能直接放弃下载。
         Err(e) => {
             log::warn!("stat remote failed (will retry): path={trimmed} err={e}");
-            Err(DownloadError::Sftp(e.to_string()))
+            Err(DownloadError::SftpProtocol(e))
         }
     }
 }
 
 /// 一次连接只打开一次远端文件，所有块复用：此前每块 open + close，每 MB 多两次网络往返。
 fn open_remote_for_download(sftp: &Sftp, remote_path: &str) -> Result<RemoteFile, DownloadError> {
-    sftp.open_mode(Path::new(remote_path), OpenFlags::READ, 0, OpenType::File)
-        .map_err(|e| DownloadError::Sftp(e.to_string()))
+    sftp.open_mode(Path::new(remote_path), OpenFlags::READ, 0, OpenType::File).map_err(DownloadError::SftpProtocol)
 }
 
 /// 读取远端 `[offset, offset + buffer.len())`。
@@ -933,7 +927,7 @@ fn read_remote_chunk<F: FnMut(u64)>(
     if *position != Some(offset) {
         remote_file
             .seek(SeekFrom::Start(offset))
-            .map_err(|e| DownloadError::Sftp(e.to_string()))?;
+            .map_err(DownloadError::RemoteIo)?;
     }
     // 出错提前返回时位置不再可信，下次必须重新定位。
     *position = None;
@@ -944,7 +938,7 @@ fn read_remote_chunk<F: FnMut(u64)>(
         let want = bounded_read_len(buffer.len() - read_total, boundary.saturating_sub(at));
         let read_bytes = remote_file
             .read(&mut buffer[read_total..read_total + want])
-            .map_err(|e| DownloadError::Sftp(e.to_string()))?;
+            .map_err(DownloadError::RemoteIo)?;
         if read_bytes == 0 {
             return Err(DownloadError::Sftp(
                 crate::tr!("读取远端数据时意外结束", "Remote data ended unexpectedly while reading").into(),
@@ -981,7 +975,7 @@ fn verify_download_integrity(
 ) -> Result<u32, DownloadError> {
     ensure_not_cancelled(cancel_flag, checkpoint)?;
     let local_hash = sha256_local_file(session, local_path, cancel_flag, checkpoint)?;
-    let sftp = session.sftp().map_err(|e| DownloadError::Sftp(e.to_string()))?;
+    let sftp = session.sftp().map_err(DownloadError::SftpProtocol)?;
     // 优先让服务器自己算：把整个文件再读一遍等于流量翻倍。走不通（不能执行命令等）才读。
     let remote_result = match remote_file_sha256(session, remote_path, remote_size, cancel_flag) {
         Some(hash) => Ok(hash),
@@ -989,17 +983,14 @@ fn verify_download_integrity(
     };
     let remote_hash = match remote_result {
         Ok(hash) => hash,
-        Err(DownloadError::Sftp(detail)) => {
-            log::warn!("full-file remote read failed during download verify: {detail}");
+        Err(error @ (DownloadError::Sftp(_) | DownloadError::SftpProtocol(_) | DownloadError::RemoteIo(_))) => {
+            log::warn!("full-file remote read failed during download verify: {error}");
             let mut cp = checkpoint.lock().map_err(|e| DownloadError::Sftp(e.to_string()))?;
             cp.failure_reason = Some("verify_read_failed".into());
             cp.status = CheckpointStatus::Failed;
             let _ = save_download_checkpoint(&cp);
-            // 这个错误会进入重试循环自动重连再校验；只有用户取消或退出应用时才会停在这里。
-            return Err(DownloadError::Sftp(crate::tr!(
-                format!("数据已下完，最终校验时读取远端失败: {detail}"),
-                format!("All data was received, but reading the remote file for final verification failed: {detail}")
-            )));
+            // 校验上下文保留原始错误类型；权限问题停止，网络问题仍能重连后继续校验。
+            return Err(DownloadError::VerifyReadFailed(Box::new(error)));
         }
         Err(err) => return Err(err),
     };

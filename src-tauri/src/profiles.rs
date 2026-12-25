@@ -93,11 +93,11 @@ pub struct ProfileSecrets {
     pub key_passphrase: Option<String>,
 }
 
-pub fn profile_secrets(id: &str) -> ProfileSecrets {
-    ProfileSecrets {
-        password: load_secret(id, SecretKind::Password),
-        key_passphrase: load_secret(id, SecretKind::KeyPassphrase),
-    }
+pub fn profile_secrets(id: &str) -> Result<ProfileSecrets, String> {
+    Ok(ProfileSecrets {
+        password: crate::secrets::read_secret(id, SecretKind::Password)?,
+        key_passphrase: crate::secrets::read_secret(id, SecretKind::KeyPassphrase)?,
+    })
 }
 
 /// 把密钥写进钥匙串；值为空则删除旧条目，避免改用私钥后旧密码仍残留在钥匙串里。
@@ -216,7 +216,7 @@ pub fn save_profile(request: SaveProfileRequest) -> Result<ConnectionProfile, St
         }
     }
 
-    let _guard = lock_store();
+    let _guard = lock_store()?;
     let mut store = load_store()?;
     let existing = match request.id.as_deref().filter(|id| !id.is_empty()) {
         Some(id) => Some(
@@ -325,7 +325,7 @@ pub fn save_profile(request: SaveProfileRequest) -> Result<ConnectionProfile, St
 }
 
 pub fn delete_profile(id: String) -> Result<(), String> {
-    let _guard = lock_store();
+    let _guard = lock_store()?;
     let mut store = load_store()?;
     // 删掉仍被引用的跳板机，依赖它的服务器会在下次连接时莫名失败；让用户先改掉引用。
     let dependents: Vec<&str> = store
@@ -375,7 +375,7 @@ fn normalize_list(items: Vec<String>) -> Vec<String> {
 
 /// 只更新收藏目录 / 常用命令，不触碰凭据：这些操作发生在传输页，不应要求重新输入密码。
 pub fn update_profile_extras(request: UpdateProfileExtrasRequest) -> Result<ConnectionProfile, String> {
-    let _guard = lock_store();
+    let _guard = lock_store()?;
     let mut store = load_store()?;
     let profile = store
         .profiles

@@ -2,6 +2,9 @@ mod browse;
 mod client;
 mod download;
 mod errors;
+mod failure;
+pub use failure::TransferFailure;
+pub(crate) use failure::{connection_failure, protocol_failure};
 
 pub use errors::is_remote_path_message;
 mod host_key;

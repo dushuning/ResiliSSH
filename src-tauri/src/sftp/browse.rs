@@ -1,3 +1,4 @@
+use crate::command_error::CommandError;
 use super::client::{is_sftp_not_found, ConnectionConfig};
 use super::pool;
 use super::transfer_common::is_staging_file;
@@ -29,10 +30,10 @@ const NEW_DIRECTORY_MODE: i32 = 0o755;
 pub fn list_remote_directory(
     config: &ConnectionConfig,
     path: Option<&str>,
-) -> Result<RemoteDirListing, String> {
+) -> Result<RemoteDirListing, CommandError> {
     // 浏览时每点一层目录都会走到这里：复用上一次的会话，不必每次重新握手。
-    pool::with_session(config, |session| {
-        let sftp = session.sftp().map_err(|e| e.to_string())?;
+    pool::with_session_typed(config, |session| {
+        let sftp = session.sftp()?;
         let listing_path = resolve_listing_path(&sftp, path)?;
         read_directory_listing(&sftp, &listing_path)
     })
@@ -43,19 +44,19 @@ pub fn create_remote_directory(
     config: &ConnectionConfig,
     parent_path: &str,
     dir_name: &str,
-) -> Result<RemoteDirListing, String> {
+) -> Result<RemoteDirListing, CommandError> {
     let name = validate_dir_name(dir_name)?;
-    pool::with_session(config, |session| {
-        let sftp = session.sftp().map_err(|e| e.to_string())?;
+    pool::with_session_typed(config, |session| {
+        let sftp = session.sftp()?;
         let parent = resolve_listing_path(&sftp, Some(parent_path))?;
         let new_path = join_remote_path(&parent, name);
 
         if sftp.stat(Path::new(&new_path)).is_ok() {
-            return Err(crate::tr!(format!("「{name}」已存在"), format!("\"{name}\" already exists")));
+            return Err(crate::tr!(format!("「{name}」已存在"), format!("\"{name}\" already exists")).into());
         }
 
         sftp.mkdir(Path::new(&new_path), NEW_DIRECTORY_MODE)
-            .map_err(|e| crate::tr!(format!("创建目录失败: {e}"), format!("Failed to create directory: {e}")))?;
+            .map_err(CommandError::from)?;
 
         read_directory_listing(&sftp, &parent)
     })
@@ -64,9 +65,9 @@ pub fn create_remote_directory(
 /// 把下载时选中的远端路径展开成文件列表：文件原样保留，文件夹递归展开，并记录每个文件
 /// 相对所选文件夹的目录，用于在本地还原同样的结构。规则与本地展开（上传）一致。
 /// 返回的 `path` 是远端路径；复用 LocalEntry 只是为了让前端两个方向用同一种数据结构。
-pub fn expand_remote_paths(config: &ConnectionConfig, paths: &[String]) -> Result<ExpandedPaths, String> {
-    pool::with_session(config, |session| {
-        let sftp = session.sftp().map_err(|e| e.to_string())?;
+pub fn expand_remote_paths(config: &ConnectionConfig, paths: &[String]) -> Result<ExpandedPaths, CommandError> {
+    pool::with_session_typed(config, |session| {
+        let sftp = session.sftp()?;
         Ok(expand_paths(&sftp, paths))
     })
 }
@@ -104,9 +105,9 @@ fn expand_paths(sftp: &Sftp, paths: &[String]) -> ExpandedPaths {
 /// 弱网下每次 stat 都是一个往返，几百个文件要等几十秒；同一目录的文件只需一次列举。
 /// 目录不存在时视为其中的文件都不存在（之后传输时会按需创建目录）；其他错误（超时、断线、无权限）
 /// 必须报出来：当成「都不存在」的话，覆盖确认会被悄悄跳过。
-pub fn remote_paths_exist(config: &ConnectionConfig, paths: &[String]) -> Result<Vec<bool>, String> {
-    pool::with_session(config, |session| {
-        let sftp = session.sftp().map_err(|e| e.to_string())?;
+pub fn remote_paths_exist(config: &ConnectionConfig, paths: &[String]) -> Result<Vec<bool>, CommandError> {
+    pool::with_session_typed(config, |session| {
+        let sftp = session.sftp()?;
         let mut listings: HashMap<String, HashSet<String>> = HashMap::new();
         let mut exists = Vec::with_capacity(paths.len());
         for path in paths {
@@ -118,10 +119,11 @@ pub fn remote_paths_exist(config: &ConnectionConfig, paths: &[String]) -> Result
                     Err(e) if is_sftp_not_found(&e) => HashSet::new(),
                     Err(e) => {
                         log::warn!("cannot list remote dir {dir} for overwrite check: {e}");
-                        return Err(crate::tr!(
+                        let message = crate::tr!(
                             format!("无法列出目录「{dir}」: {e}"),
                             format!("Cannot list directory \"{dir}\": {e}")
-                        ));
+                        );
+                        return Err(CommandError::from(e).with_message(message));
                     }
                 };
                 listings.insert(dir.to_string(), names);
@@ -187,7 +189,7 @@ fn validate_dir_name(name: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-fn resolve_listing_path(sftp: &Sftp, user_path: Option<&str>) -> Result<String, String> {
+fn resolve_listing_path(sftp: &Sftp, user_path: Option<&str>) -> Result<String, CommandError> {
     let trimmed = user_path.unwrap_or("").trim();
     if trimmed.is_empty() {
         return canonicalize_remote_path(sftp, ".");
@@ -208,38 +210,41 @@ fn resolve_listing_path(sftp: &Sftp, user_path: Option<&str>) -> Result<String, 
     canonicalize_remote_path(sftp, trimmed)
 }
 
-fn canonicalize_remote_path(sftp: &Sftp, path: &str) -> Result<String, String> {
+fn canonicalize_remote_path(sftp: &Sftp, path: &str) -> Result<String, CommandError> {
     let resolved = sftp
         .realpath(Path::new(path))
         .map_err(|e| {
-            crate::tr!(
+            let message = crate::tr!(
                 format!("无法访问远端路径「{path}」: {e}"),
                 format!("Cannot access remote path \"{path}\": {e}")
-            )
+            );
+            CommandError::from(e).with_message(message)
         })?;
     Ok(resolved.to_string_lossy().to_string())
 }
 
-fn read_directory_listing(sftp: &Sftp, dir_path: &str) -> Result<RemoteDirListing, String> {
+fn read_directory_listing(sftp: &Sftp, dir_path: &str) -> Result<RemoteDirListing, CommandError> {
     let stat = sftp
         .stat(Path::new(dir_path))
         .map_err(|e| {
-            crate::tr!(
+            let message = crate::tr!(
                 format!("无法读取远端目录「{dir_path}」: {e}"),
                 format!("Cannot read remote directory \"{dir_path}\": {e}")
-            )
+            );
+            CommandError::from(e).with_message(message)
         })?;
     if !stat.is_dir() {
-        return Err(crate::tr!(format!("「{dir_path}」不是目录"), format!("\"{dir_path}\" is not a directory")));
+        return Err(crate::tr!(format!("「{dir_path}」不是目录"), format!("\"{dir_path}\" is not a directory")).into());
     }
 
     let raw = sftp
         .readdir(Path::new(dir_path))
         .map_err(|e| {
-            crate::tr!(
+            let message = crate::tr!(
                 format!("无法列出目录「{dir_path}」: {e}"),
                 format!("Cannot list directory \"{dir_path}\": {e}")
-            )
+            );
+            CommandError::from(e).with_message(message)
         })?;
 
     let mut entries = Vec::new();
