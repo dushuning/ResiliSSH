@@ -14,7 +14,7 @@ import { clearProbeResult, scheduleBackgroundProbe, updateTransferStatePanel } f
 import { setProgressState, setStatus } from "./progress";
 import { applyProfile, findProfileFor, restoreCredentialsFromProfile, setJumpSelection } from "./servers";
 import { isBusy, state } from "./state";
-import { getTransferredBytes, isDownloadMode, setTransferDirection, showTransferView } from "./transfer";
+import { getTransferredBytes, isDownloadMode, setTransferDirection, showTransferView, syncBusyLock } from "./transfer";
 import { DownloadCheckpoint, TransferDirection, UploadCheckpoint, UploadHistoryEntry } from "./types";
 
 export const HISTORY_STATUS_LABEL: Record<string, string> = {
@@ -265,7 +265,14 @@ export async function clearCheckpointFor(direction: TransferDirection) {
     { ok: t("清除断点"), tone: "danger" },
   );
   if (!confirmed) return;
+  // 确认框开着的时候用户够不到别的控件，但快捷键仍可能已经启动了任务，所以确认后再查一次。
+  if (isBusy()) {
+    reportHistoryFeedback(t("传输进行中，完成后再操作"), "error");
+    return;
+  }
 
+  state.checkpointClearing = true;
+  syncBusyLock();
   try {
     if (download) {
       await invoke("clear_saved_download_checkpoint");
@@ -295,6 +302,9 @@ export async function clearCheckpointFor(direction: TransferDirection) {
     // 后端拒绝（如该方向正有传输在跑）或写盘失败：断点仍在，界面状态不动，只把原因告诉用户。
     console.warn("clear checkpoint failed", { direction, error });
     reportHistoryFeedback(describeError(error), "error");
+  } finally {
+    state.checkpointClearing = false;
+    syncBusyLock();
   }
 }
 

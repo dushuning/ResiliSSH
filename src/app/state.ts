@@ -11,6 +11,8 @@ export const state = {
   /** 关闭确认后禁止启动后续文件或命令，避免取消与预检返回竞争。 */
   appClosing: false,
   serverSaving: false,
+  /** 正在清除断点：后端要连服务器删临时文件，弱网下是几秒；期间不能开始新传输，否则新任务的临时文件可能被这次清理删掉。 */
+  checkpointClearing: false,
   /** 整次任务使用不可变连接快照，不再依赖编辑表单的后续状态。 */
   taskConnection: null as ConnectionPayload | null,
   task: { kind: "idle" } as TaskState,
@@ -112,6 +114,7 @@ export function isBusy(): boolean {
   return (
     state.appClosing ||
     state.serverSaving ||
+    state.checkpointClearing ||
     state.isTransferring ||
     state.commandRunning ||
     state.activeQueue !== null ||

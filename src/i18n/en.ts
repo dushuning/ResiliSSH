@@ -122,7 +122,7 @@ export const en: Record<string, string> = {
   "校验未通过，需重新下载": "Verification failed — download again",
   "校验未通过，需重新上传": "Verification failed — upload again",
   "已传输 {p1}，但完整性校验失败": "{p1} transferred, but the integrity check failed",
-  "请勾选「强制覆盖」或先清除断点后再试": "Select “Restart without resuming” or clear the checkpoint, then try again",
+  "请勾选「忽略断点，重新传输」或先清除断点后再试": "Select “Restart without resuming” or clear the checkpoint, then try again",
   "可续传（{pct}%）": "Can resume ({pct}%)",
   "{p1} {p2} / {p3}": "{p1} {p2} / {p3}",
   "已下": "Downloaded",

@@ -79,7 +79,10 @@ const LAST_SERVER_STORAGE_KEY = "resiliss-last-server";
  * 会让人以为之前保存的配置丢了。已经由断点恢复选中了服务器时不覆盖。
  */
 export async function restoreLastServer() {
-  if (hasServerDraft() || profileSelect.value || state.savedProfiles.length === 0) return;
+  // 断点属于未保存的服务器时，下拉框是空的、回填的地址又被记成了草稿基线（不算未保存的编辑），
+  // 前两个条件都拦不住；再套用上次的服务器，表单就成了「断点的文件路径 + 另一台服务器的地址」。
+  // 所以地址栏已有内容就不再覆盖。
+  if (hasServerDraft() || profileSelect.value || hostInput.value.trim() || state.savedProfiles.length === 0) return;
   const lastId = localStorage.getItem(LAST_SERVER_STORAGE_KEY);
   const profile =
     state.savedProfiles.find((p) => p.id === lastId) ??

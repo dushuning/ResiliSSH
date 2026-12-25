@@ -10,7 +10,7 @@ function element() {
     addEventListener(name, fn) { this.handlers[name] = fn; },
   };
 }
-function setup({ expand = async () => ({ entries: [] }), confirm = async () => true, invoke = async () => listing } = {}) {
+function setup({ expand = async () => ({ entries: [] }), confirm = async () => true, invoke = async () => listing, prepare = async () => {}, isBusy = () => false } = {}) {
   const dom = new Proxy({}, { get(target, name) { return target[name] ??= element(); } });
   const state = { remoteBrowseGeneration: 0, remoteBrowseCurrent: null };
   const selected = [];
@@ -19,11 +19,11 @@ function setup({ expand = async () => ({ entries: [] }), confirm = async () => t
     './listFilters': { remoteBreadcrumbs: () => [] },
     './dialogs': { showConfirm: confirm }, '../i18n': { t: (s) => s },
     '../ui/icons': { icons: {} }, '@tauri-apps/api/core': { invoke },
-    './connection': { prepareConnection: async () => {}, connectionPayload: () => ({}) },
+    './connection': { prepareConnection: prepare, connectionPayload: () => ({}) },
     './constants': { CONFIRM_ANIM_MS: 0 }, './dom': dom,
     './format': { describeError: String, formatBytes: String },
     './paths': { expandRemotePaths: expand, setSelectedDownloads: (...args) => selected.push(args), reportExpansionWarnings() {} },
-    './probe': {}, './progress': {}, './state': { state, isBusy: () => false },
+    './probe': {}, './progress': {}, './state': { state, isBusy },
     './transfer': { isDownloadMode: () => true },
   }, { localStorage: memoryStorage(), document: { createElement: element, querySelector: () => null }, window: { setTimeout() {} } });
   return { module, dom, state, selected };
@@ -92,4 +92,34 @@ test('late expansion cannot unlock a newer listing request', async () => {
   finishList(listing);
   await loading;
   assert.equal(dom.remoteBrowseRefreshBtn.disabled, false);
+});
+
+test('dialog does not open over a transfer that started while the connection was being prepared', async () => {
+  let busy = false;
+  let listings = 0;
+  const { module: m } = setup({
+    isBusy: () => busy,
+    // 准备连接（钥匙串、主机指纹）期间用户按了开始。
+    prepare: async () => { busy = true; },
+    invoke: async () => { listings++; return listing; },
+  });
+  await m.openRemoteBrowseDialog();
+  assert.equal(listings, 0);
+});
+
+test('a second click while the dialog is still opening does not prepare the connection twice', async () => {
+  let prepares = 0;
+  let busy = false;
+  let release;
+  const { module: m } = setup({
+    isBusy: () => busy,
+    prepare: () => { prepares++; return new Promise((resolve) => { release = resolve; }); },
+  });
+  const first = m.openRemoteBrowseDialog();
+  await m.openRemoteBrowseDialog();
+  // 只验证重入闸门：放行后让它在打开对话框之前返回，不必模拟整套对话框 DOM。
+  busy = true;
+  release();
+  await first;
+  assert.equal(prepares, 1);
 });

@@ -399,15 +399,24 @@ export function applyRemoteBrowseSelection(path: string, isDir: boolean) {
 }
 
 
-export async function openRemoteBrowseDialog() {
-  if (isBusy()) return;
+/** 打开流程在途：准备连接要读钥匙串、核对主机指纹，弱网下是几秒，期间按钮仍可点。 */
+let remoteBrowseOpening = false;
 
+export async function openRemoteBrowseDialog() {
+  if (isBusy() || remoteBrowseOpening) return;
+
+  remoteBrowseOpening = true;
   try {
     await prepareConnection();
   } catch (error) {
     setStatus(describeError(error), "error");
     return;
+  } finally {
+    remoteBrowseOpening = false;
   }
+  // 等待期间用户可能已经开始了传输（⌘↩）：此时再打开，对话框会盖在进行中视图上，
+  // 在里面选文件还会改写任务正在使用的远端路径和下载选择。
+  if (isBusy()) return;
 
   remoteBrowsePicked.clear();
   updateRemoteBrowseModeUi();

@@ -1812,7 +1812,10 @@ input[type="radio"] {
   right: 14px;
   top: 50%;
   transform: translateY(-50%);
-  visibility: hidden;
+  /* 用透明而不是 visibility: hidden：后者会让按钮无法获得焦点，键盘用户永远 Tab 不到它，
+     下面的 :focus-visible 规则也就永远不会生效。透明时关掉鼠标事件，避免挡住下面的状态标签。 */
+  opacity: 0;
+  pointer-events: none;
 }
 
 .history-row .entry-note {
@@ -1824,7 +1827,8 @@ input[type="radio"] {
 .history-row:hover .btn,
 .history-row:hover .entry-note,
 .history-row .btn:focus-visible {
-  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
 }
 
 /* 按钮背景是半透明的，叠在状态标签上会两段文字重影：悬停（或键盘聚焦按钮）时让出位置 */

@@ -40,7 +40,7 @@ export function analyzeCheckpointState(
       kind: "error",
       title: download ? t("校验未通过，需重新下载") : t("校验未通过，需重新上传"),
       detail: t("已传输 {p1}，但完整性校验失败", { p1: formatBytes(transferred) }),
-      hint: t("请勾选「强制覆盖」或先清除断点后再试"),
+      hint: t("请勾选「忽略断点，重新传输」或先清除断点后再试"),
       showClear: true,
     };
   }
