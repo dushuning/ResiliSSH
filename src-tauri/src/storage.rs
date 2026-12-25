@@ -21,13 +21,22 @@ pub struct StoreGuard {
 /// 锁文件不能 rename 或删除，否则另一个进程会锁住不同 inode。
 fn open_store_lock(dir: &Path) -> Result<fs::File, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
-        .open(dir.join(".store.lock")).map_err(|e| e.to_string())?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(".store.lock"))
+        .map_err(|e| e.to_string())?;
     loop {
         // SAFETY: 有效文件描述符；flock 不会访问 Rust 内存，文件存活期间持锁。
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 { return Ok(file); }
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
         let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted { return Err(error.to_string()); }
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error.to_string());
+        }
     }
 }
 
@@ -35,7 +44,10 @@ fn open_store_lock(dir: &Path) -> Result<fs::File, String> {
 pub fn lock_store() -> Result<StoreGuard, String> {
     let thread = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let file = open_store_lock(&app_data_dir())?;
-    Ok(StoreGuard { _thread: thread, _file: file })
+    Ok(StoreGuard {
+        _thread: thread,
+        _file: file,
+    })
 }
 
 /// 原子写文件：先写同目录临时文件并 fsync，再 rename 覆盖目标。
@@ -54,19 +66,30 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), String> {
     // 临时文件名带进程号和序号：两个线程同时写同一个目标时若共用一个临时文件，
     // 内容会交错，再被 rename 成正式文件就是一份损坏的 JSON。
     let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{file_name}.{}.{sequence}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}.{sequence}.tmp",
+        std::process::id()
+    ));
     let result = (|| {
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| e.to_string())?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
         f.write_all(contents).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
         fs::rename(&tmp, path).map_err(|e| e.to_string())?;
         // 内容落盘与目录项落盘是两件事，rename 后同步目录以强化掉电恢复边界。
         if let Some(parent) = path.parent() {
-            fs::File::open(parent).and_then(|dir| dir.sync_all()).map_err(|e| e.to_string())?;
+            fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     })();
-    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
     result
 }
 
@@ -104,7 +127,9 @@ pub fn checkpoint_dir() -> PathBuf {
 /// 读取一份 JSON 存储；文件不存在时返回默认值（首次运行）。
 /// 文件存在却解析不了（被外部改坏、磁盘故障）时，把它改名留作备份再按空数据继续：
 /// 否则这份存储会永远读不出来——历史再也记不上，服务器列表的所有操作都报错，用户只能自己去删文件。
-pub fn read_json_store<T: serde::de::DeserializeOwned + Default>(filename: &str) -> Result<T, String> {
+pub fn read_json_store<T: serde::de::DeserializeOwned + Default>(
+    filename: &str,
+) -> Result<T, String> {
     let path = app_data_dir().join(filename);
     let content = match fs::read_to_string(&path) {
         Ok(content) => content,
@@ -166,9 +191,15 @@ mod tests {
         let first = open_store_lock(&dir).unwrap();
         let second = fs::File::open(dir.join(".store.lock")).unwrap();
         // SAFETY: 独立打开的有效 fd，用非阻塞调用验证锁冲突而不挂住测试。
-        assert_ne!(unsafe { libc::flock(second.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert_ne!(
+            unsafe { libc::flock(second.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
         drop(first);
-        assert_eq!(unsafe { libc::flock(second.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert_eq!(
+            unsafe { libc::flock(second.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
         drop(second);
         fs::remove_dir_all(dir).unwrap();
     }

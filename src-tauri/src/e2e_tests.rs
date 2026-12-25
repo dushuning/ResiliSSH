@@ -10,7 +10,8 @@ use crate::checkpoint::{AuthKind, CheckpointStatus, UploadCheckpoint};
 use crate::download_checkpoint::DownloadCheckpoint;
 use crate::sftp::{
     download_with_resume, local_sha256, remote_free_bytes, remote_sha256, upload_with_resume,
-    AbortHandles, AuthMethod, ConnectionConfig, DownloadCallbacks, DownloadError, UploadCallbacks, UploadError,
+    AbortHandles, AuthMethod, ConnectionConfig, DownloadCallbacks, DownloadError, UploadCallbacks,
+    UploadError,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,7 +33,9 @@ struct Env {
 /// 断点文件、数据目录环境变量都是全局的，测试必须串行。
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// 为真时缺少测试环境视为失败（CI 用），否则跳过（本地开发默认没有测试 sshd）。
@@ -63,7 +66,11 @@ fn try_env(name: &str) -> Option<Env> {
     // 预先信任测试服务器的主机密钥，格式与 trust_host_key 写入的一致。
     let mut parts = host_pub.split_whitespace();
     let (kind, blob) = (parts.next()?, parts.next()?);
-    std::fs::write(data.join("known_hosts"), format!("[127.0.0.1]:{port} {kind} {blob}\n")).ok()?;
+    std::fs::write(
+        data.join("known_hosts"),
+        format!("[127.0.0.1]:{port} {kind} {blob}\n"),
+    )
+    .ok()?;
     std::env::set_var(crate::storage::DATA_DIR_ENV, &data);
     // 避免 ssh-agent 里用户自己的密钥参与认证，只用测试密钥。
     std::env::remove_var("SSH_AUTH_SOCK");
@@ -73,7 +80,10 @@ fn try_env(name: &str) -> Option<Env> {
             host: "127.0.0.1".into(),
             port,
             username: std::env::var("USER").ok()?,
-            auth: AuthMethod::PrivateKey { key_path: key, passphrase: None },
+            auth: AuthMethod::PrivateKey {
+                key_path: key,
+                passphrase: None,
+            },
             jump: None,
         },
         work,
@@ -157,8 +167,19 @@ fn upload(
 
 fn assert_same_file(a: &Path, b: &Path) {
     let (x, y) = (std::fs::read(a).unwrap(), std::fs::read(b).unwrap());
-    assert_eq!(x.len(), y.len(), "size differs: {} vs {}", a.display(), b.display());
-    assert!(x == y, "content differs: {} vs {}", a.display(), b.display());
+    assert_eq!(
+        x.len(),
+        y.len(),
+        "size differs: {} vs {}",
+        a.display(),
+        b.display()
+    );
+    assert!(
+        x == y,
+        "content differs: {} vs {}",
+        a.display(),
+        b.display()
+    );
 }
 
 fn upload_roundtrip(strict: bool, name: &str) {
@@ -168,7 +189,12 @@ fn upload_roundtrip(strict: bool, name: &str) {
     std::fs::write(&local, sample_bytes(FILE_SIZE, 7)).unwrap();
     let remote = env.work.join("remote/data.bin");
     let remote_str = remote.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &remote_str, &env, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        FILE_SIZE as u64,
+    )));
     let (result, _) = upload(&env, &local, &remote_str, strict, &cp, None);
     result.expect("upload should succeed");
     assert_same_file(&local, &remote);
@@ -187,21 +213,37 @@ fn e2e_upload_fast_mode() {
 #[test]
 fn e2e_upload_resumes_after_interruption() {
     let _guard = serial();
-    let Some(env) = env("upload-resume") else { return };
+    let Some(env) = env("upload-resume") else {
+        return;
+    };
     let local = env.work.join("local/big.bin");
     std::fs::write(&local, sample_bytes(FILE_SIZE, 11)).unwrap();
     let remote = env.work.join("remote/big.bin");
     let remote_str = remote.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &remote_str, &env, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        FILE_SIZE as u64,
+    )));
 
     let (first, _) = upload(&env, &local, &remote_str, true, &cp, Some(CANCEL_AT));
-    assert!(matches!(first, Err(UploadError::Cancelled)), "first run should be cancelled");
+    assert!(
+        matches!(first, Err(UploadError::Cancelled)),
+        "first run should be cancelled"
+    );
     let verified = cp.lock().unwrap().verified_bytes;
-    assert!(verified >= MB, "checkpoint should keep verified progress, got {verified}");
+    assert!(
+        verified >= MB,
+        "checkpoint should keep verified progress, got {verified}"
+    );
 
     let (second, resumed_from) = upload(&env, &local, &remote_str, true, &cp, None);
     second.expect("resumed upload should succeed");
-    assert!(resumed_from > 0, "second run must resume, not restart from 0");
+    assert!(
+        resumed_from > 0,
+        "second run must resume, not restart from 0"
+    );
     assert_eq!(resumed_from % MB, 0, "resume offset must be block aligned");
     assert_same_file(&local, &remote);
 }
@@ -209,14 +251,21 @@ fn e2e_upload_resumes_after_interruption() {
 #[test]
 fn e2e_upload_overwrites_different_remote_file() {
     let _guard = serial();
-    let Some(env) = env("upload-overwrite") else { return };
+    let Some(env) = env("upload-overwrite") else {
+        return;
+    };
     let local = env.work.join("local/app.jar");
     std::fs::write(&local, sample_bytes(FILE_SIZE, 21)).unwrap();
     let remote = env.work.join("remote/app.jar");
     // 远端已有一个更大的旧文件：新文件写完后必须被截断到正确大小。
     std::fs::write(&remote, sample_bytes(FILE_SIZE + 3 * MB as usize, 99)).unwrap();
     let remote_str = remote.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &remote_str, &env, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        FILE_SIZE as u64,
+    )));
     let cancel = Arc::new(AtomicBool::new(false));
     let (callbacks, _) = upload_callbacks(None);
     let result = upload_with_resume(
@@ -302,14 +351,25 @@ fn e2e_download_and_resume() {
     let remote_str = remote.to_string_lossy().to_string();
     let local = env.work.join("local/logs.tar");
     let local_str = local.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(download_checkpoint(&env, &remote_str, &local_str, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(download_checkpoint(
+        &env,
+        &remote_str,
+        &local_str,
+        FILE_SIZE as u64,
+    )));
 
     let (first, _) = download(&env, &remote_str, &local_str, &cp, Some(CANCEL_AT));
-    assert!(matches!(first, Err(DownloadError::Cancelled)), "first run should be cancelled");
+    assert!(
+        matches!(first, Err(DownloadError::Cancelled)),
+        "first run should be cancelled"
+    );
 
     let (second, resumed_from) = download(&env, &remote_str, &local_str, &cp, None);
     second.expect("resumed download should succeed");
-    assert!(resumed_from > 0, "second run must resume, not restart from 0");
+    assert!(
+        resumed_from > 0,
+        "second run must resume, not restart from 0"
+    );
     assert_same_file(&remote, &local);
 }
 
@@ -325,10 +385,16 @@ fn e2e_preflight_hash_and_free_space() {
     assert_eq!(Some(remote), local_sha256(&file));
     // 已存在的文件（走文件句柄）与尚未创建的子目录里的文件（走 df）都要能查到。
     let existing = remote_free_bytes(&session, &sftp, &file.to_string_lossy());
-    assert!(existing.is_some_and(|f| f > 0), "free space via file handle");
+    assert!(
+        existing.is_some_and(|f| f > 0),
+        "free space via file handle"
+    );
     let pending = env.work.join("remote/not/yet/created/app.jar");
     let missing = remote_free_bytes(&session, &sftp, &pending.to_string_lossy());
-    assert!(missing.is_some_and(|f| f > 0), "free space via df on nearest existing dir");
+    assert!(
+        missing.is_some_and(|f| f > 0),
+        "free space via df on nearest existing dir"
+    );
 }
 
 #[test]
@@ -349,9 +415,18 @@ fn e2e_expand_remote_folder_keeps_structure() {
     let got: Vec<(String, String)> = expanded
         .entries
         .iter()
-        .map(|e| (e.rel_dir.clone(), e.path.rsplit('/').next().unwrap().to_string()))
+        .map(|e| {
+            (
+                e.rel_dir.clone(),
+                e.path.rsplit('/').next().unwrap().to_string(),
+            )
+        })
         .collect();
-    let want = [("dist", "index.html"), ("dist/js", "app.js"), ("dist/js/vendor", "lib.js")];
+    let want = [
+        ("dist", "index.html"),
+        ("dist/js", "app.js"),
+        ("dist/js/vendor", "lib.js"),
+    ];
     assert_eq!(got, want.map(|(d, f)| (d.to_string(), f.to_string())));
     assert_eq!(expanded.entries[0].size, 6);
     assert!(!expanded.truncated);
@@ -369,31 +444,51 @@ fn via_self_jump(mut env: Env) -> Env {
 #[test]
 fn e2e_upload_resumes_via_jump_host() {
     let _guard = serial();
-    let Some(env) = env("jump-upload").map(via_self_jump) else { return };
+    let Some(env) = env("jump-upload").map(via_self_jump) else {
+        return;
+    };
     let local = env.work.join("local/app.jar");
     std::fs::write(&local, sample_bytes(FILE_SIZE, 41)).unwrap();
     let remote = env.work.join("remote/app.jar");
     let remote_str = remote.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &remote_str, &env, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        FILE_SIZE as u64,
+    )));
 
     let (first, _) = upload(&env, &local, &remote_str, true, &cp, Some(CANCEL_AT));
-    assert!(matches!(first, Err(UploadError::Cancelled)), "first run should be cancelled");
+    assert!(
+        matches!(first, Err(UploadError::Cancelled)),
+        "first run should be cancelled"
+    );
     let (second, resumed_from) = upload(&env, &local, &remote_str, true, &cp, None);
     second.expect("resumed upload through the jump host should succeed");
-    assert!(resumed_from > 0, "second run must resume, not restart from 0");
+    assert!(
+        resumed_from > 0,
+        "second run must resume, not restart from 0"
+    );
     assert_same_file(&local, &remote);
 }
 
 #[test]
 fn e2e_download_via_jump_host() {
     let _guard = serial();
-    let Some(env) = env("jump-download").map(via_self_jump) else { return };
+    let Some(env) = env("jump-download").map(via_self_jump) else {
+        return;
+    };
     let remote = env.work.join("remote/dump.sql");
     std::fs::write(&remote, sample_bytes(FILE_SIZE, 43)).unwrap();
     let remote_str = remote.to_string_lossy().to_string();
     let local = env.work.join("local/dump.sql");
     let local_str = local.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(download_checkpoint(&env, &remote_str, &local_str, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(download_checkpoint(
+        &env,
+        &remote_str,
+        &local_str,
+        FILE_SIZE as u64,
+    )));
     let (result, _) = download(&env, &remote_str, &local_str, &cp, None);
     result.expect("download through the jump host should succeed");
     assert_same_file(&remote, &local);
@@ -402,10 +497,14 @@ fn e2e_download_via_jump_host() {
 #[test]
 fn e2e_jump_host_key_check_and_connection_test() {
     let _guard = serial();
-    let Some(env) = env("jump-hostkey").map(via_self_jump) else { return };
+    let Some(env) = env("jump-hostkey").map(via_self_jump) else {
+        return;
+    };
     let jump = env.config.jump.as_deref();
-    let (session, _) = crate::sftp::open_handshake(&env.config.host, env.config.port, jump).expect("handshake via jump");
-    let info = crate::sftp::inspect_host_key(&session, &env.config.host, env.config.port).expect("inspect");
+    let (session, _) = crate::sftp::open_handshake(&env.config.host, env.config.port, jump)
+        .expect("handshake via jump");
+    let info = crate::sftp::inspect_host_key(&session, &env.config.host, env.config.port)
+        .expect("inspect");
     assert_eq!(serde_json::to_value(&info).unwrap()["status"], "trusted");
     let message = crate::sftp::test_connection(&env.config).expect("connection test via jump");
     assert!(message.contains(&env.config.host), "{message}");
@@ -418,14 +517,20 @@ fn e2e_abort_breaks_jump_connection_quickly() {
     /// 远小于 socket 读超时（90 秒），足以区分「被打断」与「等到超时」。
     const ABORT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
     let _guard = serial();
-    let Some(env) = env("jump-abort").map(via_self_jump) else { return };
+    let Some(env) = env("jump-abort").map(via_self_jump) else {
+        return;
+    };
     let (session, abort) = crate::sftp::connect_session(&env.config).expect("connect via jump");
     let sftp = session.sftp().expect("sftp");
     crate::sftp::abort_socket(&abort);
     let started = std::time::Instant::now();
     let result = sftp.stat(&env.work);
     assert!(result.is_err(), "operation after abort must fail");
-    assert!(started.elapsed() < ABORT_DEADLINE, "abort took {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < ABORT_DEADLINE,
+        "abort took {:?}",
+        started.elapsed()
+    );
 }
 
 /// 弱网下会无限次重连；每次断开后转发线程必须退出并关闭它持有的 socket，否则长时间运行会耗尽文件描述符。
@@ -438,18 +543,24 @@ fn e2e_jump_tunnel_releases_resources_after_disconnect() {
     const TOLERANCE: usize = 2;
     let open_fds = || std::fs::read_dir("/dev/fd").map(|d| d.count()).unwrap_or(0);
     let _guard = serial();
-    let Some(env) = env("jump-leak").map(via_self_jump) else { return };
+    let Some(env) = env("jump-leak").map(via_self_jump) else {
+        return;
+    };
     // 先连一次，让一次性初始化（日志、known_hosts 读取等）占用的描述符不计入。
     drop(crate::sftp::connect_session(&env.config).expect("warm-up"));
     std::thread::sleep(SETTLE);
     let before = open_fds();
     for _ in 0..CYCLES {
-        let (session, _abort) = crate::sftp::connect_session(&env.config).expect("connect via jump");
+        let (session, _abort) =
+            crate::sftp::connect_session(&env.config).expect("connect via jump");
         session.sftp().expect("sftp").stat(&env.work).expect("stat");
     }
     std::thread::sleep(SETTLE);
     let after = open_fds();
-    assert!(after <= before + TOLERANCE, "fds grew from {before} to {after} after {CYCLES} jump connections");
+    assert!(
+        after <= before + TOLERANCE,
+        "fds grew from {before} to {after} after {CYCLES} jump connections"
+    );
 }
 
 /// 部署场景的关键保证：上传中途（含被取消、断线）目标路径上始终是完整的旧文件，
@@ -468,20 +579,41 @@ fn e2e_staged_upload_never_exposes_partial_file() {
     std::fs::set_permissions(&remote, std::fs::Permissions::from_mode(EXECUTABLE)).unwrap();
     let remote_str = remote.to_string_lossy().to_string();
     let part = PathBuf::from(crate::sftp::staging_path(&remote_str));
-    let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &remote_str, &env, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        FILE_SIZE as u64,
+    )));
 
     let (first, _) = upload(&env, &local, &remote_str, true, &cp, Some(CANCEL_AT));
-    assert!(matches!(first, Err(UploadError::Cancelled)), "first run should be cancelled");
-    assert_eq!(std::fs::read(&remote).unwrap(), old, "target must still be the old file mid-upload");
+    assert!(
+        matches!(first, Err(UploadError::Cancelled)),
+        "first run should be cancelled"
+    );
+    assert_eq!(
+        std::fs::read(&remote).unwrap(),
+        old,
+        "target must still be the old file mid-upload"
+    );
     assert!(part.exists(), "progress must live in the staging file");
 
     let (second, resumed_from) = upload(&env, &local, &remote_str, true, &cp, None);
     second.expect("resumed staged upload should succeed");
-    assert!(resumed_from > 0, "second run must resume from the staging file");
+    assert!(
+        resumed_from > 0,
+        "second run must resume from the staging file"
+    );
     assert_same_file(&local, &remote);
-    assert!(!part.exists(), "staging file must be gone after the replace");
+    assert!(
+        !part.exists(),
+        "staging file must be gone after the replace"
+    );
     let mode = std::fs::metadata(&remote).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, EXECUTABLE, "replaced file must keep the old file's permissions");
+    assert_eq!(
+        mode, EXECUTABLE,
+        "replaced file must keep the old file's permissions"
+    );
 }
 
 /// 弱网下「改名成功但回复丢失」后会重试替换：第二次必须识别为已完成，而不是报错或重传；
@@ -505,16 +637,26 @@ fn e2e_promote_is_idempotent() {
         file.read_to_end(&mut actual).unwrap();
         Ok(actual == data)
     };
-    crate::sftp::promote_staged_file(&session, &part, &remote_str, size, verify, || {}).expect("first promote");
-    crate::sftp::promote_staged_file(&session, &part, &remote_str, size, verify, || {}).expect("repeat promote is a no-op");
+    crate::sftp::promote_staged_file(&session, &part, &remote_str, size, verify, || {})
+        .expect("first promote");
+    crate::sftp::promote_staged_file(&session, &part, &remote_str, size, verify, || {})
+        .expect("repeat promote is a no-op");
     assert_eq!(std::fs::read(&remote).unwrap(), data);
-    let missing = crate::sftp::promote_staged_file(&session, &part, &remote_str, size + 1, verify, || {});
-    assert!(matches!(missing, Err(UploadError::InvalidRemotePath(_))), "{missing:?}");
+    let missing =
+        crate::sftp::promote_staged_file(&session, &part, &remote_str, size + 1, verify, || {});
+    assert!(
+        matches!(missing, Err(UploadError::InvalidRemotePath(_))),
+        "{missing:?}"
+    );
     // 临时文件消失时，等长的旧版本不能伪装成成功提交；也不能被验证逻辑删除。
     let old = sample_bytes(data.len(), 62);
     std::fs::write(&remote, &old).unwrap();
-    let mismatch = crate::sftp::promote_staged_file(&session, &part, &remote_str, size, verify, || {});
-    assert!(matches!(mismatch, Err(UploadError::InvalidRemotePath(_))), "{mismatch:?}");
+    let mismatch =
+        crate::sftp::promote_staged_file(&session, &part, &remote_str, size, verify, || {});
+    assert!(
+        matches!(mismatch, Err(UploadError::InvalidRemotePath(_))),
+        "{mismatch:?}"
+    );
     assert_eq!(std::fs::read(&remote).unwrap(), old);
 }
 
@@ -536,10 +678,28 @@ fn e2e_sftp_only_replace_preserves_original() {
     // 强制 SFTP 服务不会回答 shell 命令；缩短测试等待，不改变生产超时。
     const TEST_COMMAND_TIMEOUT_MS: u32 = 500;
     session.set_timeout(TEST_COMMAND_TIMEOUT_MS);
-    let result = crate::sftp::promote_staged_file(&session, &part, &remote_str, new.len() as u64, || Ok(false), || {});
-    assert!(matches!(result, Err(UploadError::InvalidRemotePath(_))), "{result:?}");
-    assert_eq!(std::fs::read(&remote).unwrap(), old, "original must survive unsupported replacement");
-    assert_eq!(std::fs::read(&part).unwrap(), new, "verified staging data must remain resumable");
+    let result = crate::sftp::promote_staged_file(
+        &session,
+        &part,
+        &remote_str,
+        new.len() as u64,
+        || Ok(false),
+        || {},
+    );
+    assert!(
+        matches!(result, Err(UploadError::InvalidRemotePath(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        std::fs::read(&remote).unwrap(),
+        old,
+        "original must survive unsupported replacement"
+    );
+    assert_eq!(
+        std::fs::read(&part).unwrap(),
+        new,
+        "verified staging data must remain resumable"
+    );
 }
 
 /// 升级前留下的断点（没有 staged 标记）数据就在目标文件里，必须按原方式续传完。
@@ -574,7 +734,12 @@ fn e2e_remote_paths_exist_lists_each_directory_once() {
     std::fs::write(dir.join("index.html"), b"x").unwrap();
     std::fs::write(dir.join("js/app.js"), b"y").unwrap();
     let path = |p: &str| dir.join(p).to_string_lossy().to_string();
-    let paths = [path("index.html"), path("about.html"), path("js/app.js"), path("css/site.css")];
+    let paths = [
+        path("index.html"),
+        path("about.html"),
+        path("js/app.js"),
+        path("css/site.css"),
+    ];
     let exists = crate::sftp::remote_paths_exist(&env.config, &paths).expect("check");
     assert_eq!(exists, vec![true, false, true, false]);
 }
@@ -583,7 +748,9 @@ fn e2e_remote_paths_exist_lists_each_directory_once() {
 #[test]
 fn e2e_staged_download_never_exposes_partial_file() {
     let _guard = serial();
-    let Some(env) = env("staged-download") else { return };
+    let Some(env) = env("staged-download") else {
+        return;
+    };
     let remote = env.work.join("remote/report.pdf");
     std::fs::write(&remote, sample_bytes(FILE_SIZE, 81)).unwrap();
     let remote_str = remote.to_string_lossy().to_string();
@@ -592,24 +759,44 @@ fn e2e_staged_download_never_exposes_partial_file() {
     std::fs::write(&local, &old).unwrap();
     let local_str = local.to_string_lossy().to_string();
     let part = PathBuf::from(crate::sftp::staging_path(&local_str));
-    let cp = Arc::new(Mutex::new(download_checkpoint(&env, &remote_str, &local_str, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(download_checkpoint(
+        &env,
+        &remote_str,
+        &local_str,
+        FILE_SIZE as u64,
+    )));
 
     let (first, _) = download(&env, &remote_str, &local_str, &cp, Some(CANCEL_AT));
-    assert!(matches!(first, Err(DownloadError::Cancelled)), "first run should be cancelled");
-    assert_eq!(std::fs::read(&local).unwrap(), old, "local file must still be the old one mid-download");
+    assert!(
+        matches!(first, Err(DownloadError::Cancelled)),
+        "first run should be cancelled"
+    );
+    assert_eq!(
+        std::fs::read(&local).unwrap(),
+        old,
+        "local file must still be the old one mid-download"
+    );
     assert!(part.exists(), "progress must live in the staging file");
 
     let (second, resumed_from) = download(&env, &remote_str, &local_str, &cp, None);
     second.expect("resumed staged download should succeed");
-    assert!(resumed_from > 0, "second run must resume from the staging file");
+    assert!(
+        resumed_from > 0,
+        "second run must resume from the staging file"
+    );
     assert_same_file(&remote, &local);
-    assert!(!part.exists(), "staging file must be gone after the replace");
+    assert!(
+        !part.exists(),
+        "staging file must be gone after the replace"
+    );
 }
 
 #[test]
 fn e2e_legacy_download_checkpoint_resumes_in_place() {
     let _guard = serial();
-    let Some(env) = env("legacy-download") else { return };
+    let Some(env) = env("legacy-download") else {
+        return;
+    };
     let remote = env.work.join("remote/old.iso");
     std::fs::write(&remote, sample_bytes(FILE_SIZE, 91)).unwrap();
     let remote_str = remote.to_string_lossy().to_string();
@@ -659,8 +846,14 @@ fn e2e_clearing_checkpoints_removes_staging_files() {
     let mut other = connection_request(&env);
     other.username = "someone-else".into();
     let outcome = crate::discard_upload_checkpoint(Some(other)).expect("clear");
-    assert_eq!(outcome.leftover.as_deref(), Some(remote_part.to_string_lossy().as_ref()));
-    assert!(remote_part.exists(), "must not delete when connected to a different server");
+    assert_eq!(
+        outcome.leftover.as_deref(),
+        Some(remote_part.to_string_lossy().as_ref())
+    );
+    assert!(
+        remote_part.exists(),
+        "must not delete when connected to a different server"
+    );
 
     // 同一台服务器：删除临时文件，目标文件不动。
     crate::checkpoint::save_checkpoint(&upload_checkpoint(&local, &remote_str, &env, 100)).unwrap();
@@ -675,14 +868,23 @@ fn e2e_clearing_checkpoints_removes_staging_files() {
     legacy.staged = false;
     crate::checkpoint::save_checkpoint(&legacy).unwrap();
     crate::discard_upload_checkpoint(Some(connection_request(&env))).expect("clear");
-    assert!(remote.exists(), "legacy checkpoints must never delete the target file");
+    assert!(
+        remote.exists(),
+        "legacy checkpoints must never delete the target file"
+    );
 
     // 下载：删除本地临时文件，本地已有的同名文件不动。
     let local_str = local.to_string_lossy().to_string();
     let local_part = PathBuf::from(crate::sftp::staging_path(&local_str));
     std::fs::write(&local, b"old copy").unwrap();
     std::fs::write(&local_part, b"partial").unwrap();
-    crate::download_checkpoint::save_download_checkpoint(&download_checkpoint(&env, &remote_str, &local_str, 100)).unwrap();
+    crate::download_checkpoint::save_download_checkpoint(&download_checkpoint(
+        &env,
+        &remote_str,
+        &local_str,
+        100,
+    ))
+    .unwrap();
     crate::discard_download_checkpoint().expect("clear download");
     assert!(!local_part.exists(), "local staging file should be removed");
     assert_eq!(std::fs::read(&local).unwrap(), b"old copy");
@@ -698,7 +900,8 @@ fn e2e_remote_listing_hides_staging_files() {
     std::fs::write(dir.join("app.jar"), b"x").unwrap();
     std::fs::write(dir.join(".env"), b"y").unwrap();
     std::fs::write(dir.join(".app.jar.resiliss-part"), b"half").unwrap();
-    let listing = crate::sftp::list_remote_directory(&env.config, Some(&dir.to_string_lossy())).expect("list");
+    let listing = crate::sftp::list_remote_directory(&env.config, Some(&dir.to_string_lossy()))
+        .expect("list");
     let mut names: Vec<String> = listing.entries.iter().map(|e| e.name.clone()).collect();
     names.sort();
     assert_eq!(names, vec![".env".to_string(), "app.jar".to_string()]);
@@ -710,27 +913,41 @@ fn e2e_remote_listing_hides_staging_files() {
 #[test]
 fn e2e_upload_into_existing_directory_without_trailing_slash() {
     let _guard = serial();
-    let Some(env) = env("upload-into-dir") else { return };
+    let Some(env) = env("upload-into-dir") else {
+        return;
+    };
     let local = env.work.join("local/data.bin");
     std::fs::write(&local, sample_bytes(FILE_SIZE, 91)).unwrap();
     let dir = env.work.join("remote/site");
     std::fs::create_dir_all(&dir).unwrap();
     let dir_str = dir.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &dir_str, &env, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &dir_str,
+        &env,
+        FILE_SIZE as u64,
+    )));
 
     let (result, _) = upload(&env, &local, &dir_str, true, &cp, None);
     result.expect("upload into a directory should succeed");
 
     let target = dir.join("data.bin");
     assert_same_file(&local, &target);
-    assert_eq!(cp.lock().unwrap().remote_path, target.to_string_lossy(), "checkpoint must record the real target");
+    assert_eq!(
+        cp.lock().unwrap().remote_path,
+        target.to_string_lossy(),
+        "checkpoint must record the real target"
+    );
     let leftovers: Vec<_> = [env.work.join("remote"), dir.clone()]
         .iter()
         .flat_map(|d| std::fs::read_dir(d).unwrap())
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .filter(|name| crate::sftp::is_staging_file(name))
         .collect();
-    assert!(leftovers.is_empty(), "no staging file may be left behind: {leftovers:?}");
+    assert!(
+        leftovers.is_empty(),
+        "no staging file may be left behind: {leftovers:?}"
+    );
 }
 
 /// 命令安静的时间超过会话的单次读取超时 / keepalive 间隔（30 秒）时不能被当成超时：
@@ -740,17 +957,25 @@ fn e2e_remote_command_survives_a_quiet_period() {
     /// 略长于会话超时与 keepalive 间隔。
     const QUIET_SECS: u32 = 35;
     let _guard = serial();
-    let Some(env) = env("command-quiet") else { return };
+    let Some(env) = env("command-quiet") else {
+        return;
+    };
     let outcome = crate::sftp::run_remote_command(
         &env.config,
         &format!("sleep {QUIET_SECS}; echo 完成 {{file_name}}"),
-        &crate::sftp::CommandContext { file_name: "a b.jar".into(), ..Default::default() },
+        &crate::sftp::CommandContext {
+            file_name: "a b.jar".into(),
+            ..Default::default()
+        },
         &AtomicBool::new(false),
         &Arc::new(Mutex::new(None)),
         |_| {},
     )
     .expect("command should run");
-    assert!(!outcome.timed_out, "a quiet command must not be reported as timed out");
+    assert!(
+        !outcome.timed_out,
+        "a quiet command must not be reported as timed out"
+    );
     assert_eq!(outcome.exit_code, Some(0));
     assert_eq!(outcome.output_tail, vec!["完成 a b.jar".to_string()]);
 }
@@ -803,7 +1028,9 @@ fn observing_upload(
 #[test]
 fn e2e_fully_staged_upload_only_needs_verify_and_replace() {
     let _guard = serial();
-    let Some(env) = env("staged-complete") else { return };
+    let Some(env) = env("staged-complete") else {
+        return;
+    };
     let local = env.work.join("local/app.jar");
     let data = sample_bytes(FILE_SIZE, 101);
     std::fs::write(&local, &data).unwrap();
@@ -828,26 +1055,47 @@ fn e2e_fully_staged_upload_only_needs_verify_and_replace() {
 #[test]
 fn e2e_full_hash_is_skipped_only_when_every_chunk_was_read_back() {
     let _guard = serial();
-    let Some(env) = env("mixed-modes") else { return };
+    let Some(env) = env("mixed-modes") else {
+        return;
+    };
     let local = env.work.join("local/mixed.bin");
     std::fs::write(&local, sample_bytes(FILE_SIZE, 111)).unwrap();
     let remote = env.work.join("remote/mixed.bin");
     let remote_str = remote.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &remote_str, &env, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        FILE_SIZE as u64,
+    )));
 
     let (first, _) = upload(&env, &local, &remote_str, false, &cp, Some(CANCEL_AT));
-    assert!(matches!(first, Err(UploadError::Cancelled)), "fast-mode run should be cancelled");
+    assert!(
+        matches!(first, Err(UploadError::Cancelled)),
+        "fast-mode run should be cancelled"
+    );
     let (second, statuses) = observing_upload(&env, &local, &remote_str, true, &cp, None);
     second.expect("resumed upload should succeed");
-    assert!(statuses.iter().any(|s| s == "verifying"), "mixed-mode upload must hash the whole file: {statuses:?}");
+    assert!(
+        statuses.iter().any(|s| s == "verifying"),
+        "mixed-mode upload must hash the whole file: {statuses:?}"
+    );
     assert_same_file(&local, &remote);
 
     let remote = env.work.join("remote/strict.bin");
     let remote_str = remote.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &remote_str, &env, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        FILE_SIZE as u64,
+    )));
     let (strict, statuses) = observing_upload(&env, &local, &remote_str, true, &cp, None);
     strict.expect("strict upload should succeed");
-    assert!(!statuses.iter().any(|s| s == "verifying"), "all-strict upload can skip the full hash: {statuses:?}");
+    assert!(
+        !statuses.iter().any(|s| s == "verifying"),
+        "all-strict upload can skip the full hash: {statuses:?}"
+    );
 }
 
 /// 上传途中本地文件被改写（如构建脚本重新生成了产物）：各块来自不同版本、逐块校验却都能通过，
@@ -855,31 +1103,59 @@ fn e2e_full_hash_is_skipped_only_when_every_chunk_was_read_back() {
 #[test]
 fn e2e_upload_stops_when_local_file_changes_midway() {
     let _guard = serial();
-    let Some(env) = env("local-changed") else { return };
+    let Some(env) = env("local-changed") else {
+        return;
+    };
     let local = env.work.join("local/build.bin");
     std::fs::write(&local, sample_bytes(FILE_SIZE, 121)).unwrap();
     let remote = env.work.join("remote/build.bin");
     let remote_str = remote.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &remote_str, &env, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        FILE_SIZE as u64,
+    )));
 
     let rewritten = local.clone();
-    let rewrite = Box::new(move || std::fs::write(&rewritten, sample_bytes(FILE_SIZE, 122)).unwrap());
-    let (result, _) = observing_upload(&env, &local, &remote_str, true, &cp, Some((CANCEL_AT, rewrite)));
-    assert!(matches!(result, Err(UploadError::LocalFileChanged)), "{result:?}");
-    assert!(!remote.exists(), "a file stitched from two versions must never reach the target path");
+    let rewrite =
+        Box::new(move || std::fs::write(&rewritten, sample_bytes(FILE_SIZE, 122)).unwrap());
+    let (result, _) = observing_upload(
+        &env,
+        &local,
+        &remote_str,
+        true,
+        &cp,
+        Some((CANCEL_AT, rewrite)),
+    );
+    assert!(
+        matches!(result, Err(UploadError::LocalFileChanged)),
+        "{result:?}"
+    );
+    assert!(
+        !remote.exists(),
+        "a file stitched from two versions must never reach the target path"
+    );
 }
 
 /// 文件夹里常有空文件（`__init__.py`、`.gitkeep`）：下载必须和上传一样支持，而不是逐个报错。
 #[test]
 fn e2e_download_empty_file() {
     let _guard = serial();
-    let Some(env) = env("download-empty") else { return };
+    let Some(env) = env("download-empty") else {
+        return;
+    };
     let remote = env.work.join("remote/__init__.py");
     std::fs::write(&remote, b"").unwrap();
     let remote_str = remote.to_string_lossy().to_string();
     let local = env.work.join("local/__init__.py");
     let local_str = local.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(download_checkpoint(&env, &remote_str, &local_str, 0)));
+    let cp = Arc::new(Mutex::new(download_checkpoint(
+        &env,
+        &remote_str,
+        &local_str,
+        0,
+    )));
 
     let (result, _) = download(&env, &remote_str, &local_str, &cp, None);
     result.expect("empty file download should succeed");
@@ -891,23 +1167,41 @@ fn e2e_download_empty_file() {
 #[test]
 fn e2e_download_stops_when_remote_file_changed_since_checkpoint() {
     let _guard = serial();
-    let Some(env) = env("remote-changed") else { return };
+    let Some(env) = env("remote-changed") else {
+        return;
+    };
     let remote = env.work.join("remote/data.tar");
     std::fs::write(&remote, sample_bytes(FILE_SIZE, 131)).unwrap();
     let remote_str = remote.to_string_lossy().to_string();
     let local = env.work.join("local/data.tar");
     let local_str = local.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(download_checkpoint(&env, &remote_str, &local_str, FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(download_checkpoint(
+        &env,
+        &remote_str,
+        &local_str,
+        FILE_SIZE as u64,
+    )));
 
     let (first, _) = download(&env, &remote_str, &local_str, &cp, Some(CANCEL_AT));
-    assert!(matches!(first, Err(DownloadError::Cancelled)), "first run should be cancelled");
+    assert!(
+        matches!(first, Err(DownloadError::Cancelled)),
+        "first run should be cancelled"
+    );
     // 同样大小、不同内容；把修改时间拨到明显不同，避免与第一次写入落在同一秒。
     std::fs::write(&remote, sample_bytes(FILE_SIZE, 132)).unwrap();
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
-    std::fs::File::options().write(true).open(&remote).unwrap().set_modified(later).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&remote)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
 
     let (second, _) = download(&env, &remote_str, &local_str, &cp, None);
-    assert!(matches!(second, Err(DownloadError::RemoteFileChanged)), "{second:?}");
+    assert!(
+        matches!(second, Err(DownloadError::RemoteFileChanged)),
+        "{second:?}"
+    );
     assert!(!local.exists(), "no file may appear at the destination");
 }
 
@@ -917,16 +1211,26 @@ fn e2e_short_operations_reuse_one_connection() {
     let _guard = serial();
     let Some(env) = env("pool") else { return };
     crate::sftp::test_connection(&env.config).expect("test connection");
-    assert!(crate::sftp::session_pool_has_idle(), "a successful test must leave a warm session");
-    let listing = crate::sftp::list_remote_directory(&env.config, Some(&env.work.to_string_lossy()))
-        .expect("listing on the warm session");
+    assert!(
+        crate::sftp::session_pool_has_idle(),
+        "a successful test must leave a warm session"
+    );
+    let listing =
+        crate::sftp::list_remote_directory(&env.config, Some(&env.work.to_string_lossy()))
+            .expect("listing on the warm session");
     assert!(listing.entries.iter().any(|e| e.name == "remote"));
-    assert!(crate::sftp::session_pool_has_idle(), "the session must be handed back after the operation");
+    assert!(
+        crate::sftp::session_pool_has_idle(),
+        "the session must be handed back after the operation"
+    );
     // 换了凭据（这里是另一个用户名）就不能复用别人的会话。
     let mut other = env.config.clone();
     other.username = format!("{}-other", other.username);
     assert!(crate::sftp::list_remote_directory(&other, None).is_err());
-    assert!(crate::sftp::session_pool_has_idle(), "a mismatching request must not consume the warm session");
+    assert!(
+        crate::sftp::session_pool_has_idle(),
+        "a mismatching request must not consume the warm session"
+    );
 }
 
 /// 用户报告的卡顿来源：测试连接、预检、传输各自握手一次。现在整条链路——以及批量里的下一个文件——
@@ -934,7 +1238,9 @@ fn e2e_short_operations_reuse_one_connection() {
 #[test]
 fn e2e_test_then_transfer_then_next_file_share_one_connection() {
     let _guard = serial();
-    let Some(env) = env("pool-transfer") else { return };
+    let Some(env) = env("pool-transfer") else {
+        return;
+    };
     let connects = || {
         crate::activity::entries()
             .iter()
@@ -948,12 +1254,21 @@ fn e2e_test_then_transfer_then_next_file_share_one_connection() {
         std::fs::write(&local, sample_bytes(2 * MB as usize, 141)).unwrap();
         let remote = env.work.join("remote").join(name);
         let remote_str = remote.to_string_lossy().to_string();
-        let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &remote_str, &env, 2 * MB)));
+        let cp = Arc::new(Mutex::new(upload_checkpoint(
+            &local,
+            &remote_str,
+            &env,
+            2 * MB,
+        )));
         let (result, _) = upload(&env, &local, &remote_str, true, &cp, None);
         result.expect("upload on the warm session");
         assert_same_file(&local, &remote);
     }
-    assert_eq!(connects(), 1, "test + two uploads must run over a single SSH connection");
+    assert_eq!(
+        connects(),
+        1,
+        "test + two uploads must run over a single SSH connection"
+    );
 }
 
 /// 大到足以启用并行的文件大小（不是块大小的整数倍，覆盖末尾不满一块的情况）。
@@ -1004,25 +1319,44 @@ fn parallel_upload(
 #[test]
 fn e2e_parallel_upload_and_resume() {
     let _guard = serial();
-    let Some(env) = env("parallel-upload") else { return };
+    let Some(env) = env("parallel-upload") else {
+        return;
+    };
     let local = env.work.join("local/big.iso");
     std::fs::write(&local, sample_bytes(PARALLEL_FILE_SIZE, 151)).unwrap();
     let remote = env.work.join("remote/big.iso");
     let remote_str = remote.to_string_lossy().to_string();
     let part = PathBuf::from(crate::sftp::staging_path(&remote_str));
-    let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &remote_str, &env, PARALLEL_FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        PARALLEL_FILE_SIZE as u64,
+    )));
 
     let (first, peak) = parallel_upload(&env, &local, &remote_str, true, &cp, Some(20 * MB));
-    assert!(matches!(first, Err(UploadError::Cancelled)), "first run should be cancelled: {first:?}");
-    assert!(peak > 1, "a large file must use more than one connection (peak {peak})");
+    assert!(
+        matches!(first, Err(UploadError::Cancelled)),
+        "first run should be cancelled: {first:?}"
+    );
+    assert!(
+        peak > 1,
+        "a large file must use more than one connection (peak {peak})"
+    );
     let (done_before, ranges) = {
         let cp = cp.lock().unwrap();
         (cp.verified_bytes, cp.done_ranges.ranges().len())
     };
     // 取消点按「含各连接正在传的那一块」的进度触发，已完成并记入断点的会略少于它。
-    assert!(done_before >= 10 * MB && done_before < PARALLEL_FILE_SIZE as u64, "partial progress: {done_before}");
+    assert!(
+        done_before >= 10 * MB && done_before < PARALLEL_FILE_SIZE as u64,
+        "partial progress: {done_before}"
+    );
     assert!(ranges > 1, "parallel progress is not one contiguous prefix");
-    assert!(part.exists() && !remote.exists(), "data lives in the staging file until verified");
+    assert!(
+        part.exists() && !remote.exists(),
+        "data lives in the staging file until verified"
+    );
 
     let (second, _) = parallel_upload(&env, &local, &remote_str, true, &cp, None);
     second.expect("resumed parallel upload should succeed");
@@ -1034,12 +1368,19 @@ fn e2e_parallel_upload_and_resume() {
 #[test]
 fn e2e_parallel_upload_fast_mode() {
     let _guard = serial();
-    let Some(env) = env("parallel-fast") else { return };
+    let Some(env) = env("parallel-fast") else {
+        return;
+    };
     let local = env.work.join("local/fast.iso");
     std::fs::write(&local, sample_bytes(PARALLEL_FILE_SIZE, 161)).unwrap();
     let remote = env.work.join("remote/fast.iso");
     let remote_str = remote.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &remote_str, &env, PARALLEL_FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        PARALLEL_FILE_SIZE as u64,
+    )));
     let (result, _) = parallel_upload(&env, &local, &remote_str, false, &cp, None);
     result.expect("parallel fast upload should succeed");
     assert_same_file(&local, &remote);
@@ -1048,13 +1389,20 @@ fn e2e_parallel_upload_fast_mode() {
 #[test]
 fn e2e_parallel_download_and_resume() {
     let _guard = serial();
-    let Some(env) = env("parallel-download") else { return };
+    let Some(env) = env("parallel-download") else {
+        return;
+    };
     let remote = env.work.join("remote/dump.sql");
     std::fs::write(&remote, sample_bytes(PARALLEL_FILE_SIZE, 171)).unwrap();
     let remote_str = remote.to_string_lossy().to_string();
     let local = env.work.join("local/dump.sql");
     let local_str = local.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(download_checkpoint(&env, &remote_str, &local_str, PARALLEL_FILE_SIZE as u64)));
+    let cp = Arc::new(Mutex::new(download_checkpoint(
+        &env,
+        &remote_str,
+        &local_str,
+        PARALLEL_FILE_SIZE as u64,
+    )));
 
     let run = |cancel_at: Option<u64>| {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1082,9 +1430,18 @@ fn e2e_parallel_download_and_resume() {
         )
     };
     let first = run(Some(20 * MB));
-    assert!(matches!(first, Err(DownloadError::Cancelled)), "first run should be cancelled: {first:?}");
-    assert!(cp.lock().unwrap().done_ranges.ranges().len() > 1, "parallel progress is not one contiguous prefix");
-    assert!(!local.exists(), "no half-downloaded file at the destination");
+    assert!(
+        matches!(first, Err(DownloadError::Cancelled)),
+        "first run should be cancelled: {first:?}"
+    );
+    assert!(
+        cp.lock().unwrap().done_ranges.ranges().len() > 1,
+        "parallel progress is not one contiguous prefix"
+    );
+    assert!(
+        !local.exists(),
+        "no half-downloaded file at the destination"
+    );
     run(None).expect("resumed parallel download should succeed");
     assert_same_file(&remote, &local);
 }
@@ -1095,7 +1452,9 @@ fn e2e_parallel_download_and_resume() {
 fn e2e_server_side_hashing_matches_local() {
     use sha2::{Digest, Sha256};
     let _guard = serial();
-    let Some(env) = env("remote-hash") else { return };
+    let Some(env) = env("remote-hash") else {
+        return;
+    };
     let file = env.work.join("remote/hash me.bin");
     let data = sample_bytes(FILE_SIZE, 181);
     std::fs::write(&file, &data).unwrap();
@@ -1103,15 +1462,25 @@ fn e2e_server_side_hashing_matches_local() {
     let (session, _) = crate::sftp::connect_session(&env.config).expect("connect");
     let never = AtomicBool::new(false);
 
-    let whole = crate::sftp::remote_file_sha256(&session, &path, FILE_SIZE as u64, &never).expect("whole-file hash");
+    let whole = crate::sftp::remote_file_sha256(&session, &path, FILE_SIZE as u64, &never)
+        .expect("whole-file hash");
     assert_eq!(whole.as_slice(), Sha256::digest(&data).as_slice());
 
     let mut hasher = crate::sftp::BlockHasher::start(&session, &path).expect("block hasher");
     // 中间的整块、以及末尾不满一块的那一段。
     let tail_start = 5 * MB as usize;
-    for (offset, len) in [(2 * MB as usize, MB as usize), (tail_start, FILE_SIZE - tail_start)] {
-        let hash = hasher.hash(offset as u64, len as u64, &never).expect("block hash");
-        assert_eq!(hash.as_slice(), Sha256::digest(&data[offset..offset + len]).as_slice(), "block at {offset}");
+    for (offset, len) in [
+        (2 * MB as usize, MB as usize),
+        (tail_start, FILE_SIZE - tail_start),
+    ] {
+        let hash = hasher
+            .hash(offset as u64, len as u64, &never)
+            .expect("block hash");
+        assert_eq!(
+            hash.as_slice(),
+            Sha256::digest(&data[offset..offset + len]).as_slice(),
+            "block at {offset}"
+        );
     }
 }
 
@@ -1133,7 +1502,8 @@ fn transferred_bytes<F: FnOnce(Box<dyn Fn(u64, u64, &str, u32) + Send + Sync>)>(
         let _ = first_seen.compare_exchange(u64::MAX, done, Ordering::Relaxed, Ordering::Relaxed);
         last_seen.fetch_max(done, Ordering::Relaxed);
     }));
-    last.load(Ordering::Relaxed).saturating_sub(first.load(Ordering::Relaxed))
+    last.load(Ordering::Relaxed)
+        .saturating_sub(first.load(Ordering::Relaxed))
 }
 
 /// 目标位置已有旧版本、新版本只改了其中一块：只应传变化的部分，结果仍须逐字节一致。
@@ -1141,7 +1511,9 @@ fn transferred_bytes<F: FnOnce(Box<dyn Fn(u64, u64, &str, u32) + Send + Sync>)>(
 fn e2e_upload_sends_only_changed_blocks() {
     const SIZE: usize = (12 * MB + 4321) as usize;
     let _guard = serial();
-    let Some(env) = env("delta-upload") else { return };
+    let Some(env) = env("delta-upload") else {
+        return;
+    };
     let old = sample_bytes(SIZE, 191);
     let new = altered(&old, 5 * MB as usize + 100, 1000);
     let remote = env.work.join("remote/image.raw");
@@ -1149,7 +1521,12 @@ fn e2e_upload_sends_only_changed_blocks() {
     let local = env.work.join("local/image.raw");
     std::fs::write(&local, &new).unwrap();
     let remote_str = remote.to_string_lossy().to_string();
-    let cp = Arc::new(Mutex::new(upload_checkpoint(&local, &remote_str, &env, SIZE as u64)));
+    let cp = Arc::new(Mutex::new(upload_checkpoint(
+        &local,
+        &remote_str,
+        &env,
+        SIZE as u64,
+    )));
 
     let sent = transferred_bytes(|on_progress| {
         upload_with_resume(
@@ -1161,29 +1538,46 @@ fn e2e_upload_sends_only_changed_blocks() {
             Arc::new(AtomicBool::new(true)),
             Arc::new(AbortHandles::default()),
             cp.clone(),
-            UploadCallbacks { on_progress, on_retry: Box::new(|_, _, _| {}), on_activity: Box::new(|| {}) },
+            UploadCallbacks {
+                on_progress,
+                on_retry: Box::new(|_, _, _| {}),
+                on_activity: Box::new(|| {}),
+            },
             SINGLE_CONNECTION,
         )
         .expect("delta upload should succeed");
     });
     assert_same_file(&local, &remote);
     // 变化的那一块，加上末尾不满一块的部分。
-    assert!(sent <= 2 * MB, "only the changed block and the tail should be sent, got {sent} bytes");
+    assert!(
+        sent <= 2 * MB,
+        "only the changed block and the tail should be sent, got {sent} bytes"
+    );
 }
 
 #[test]
 fn e2e_download_fetches_only_changed_blocks() {
     const SIZE: usize = (12 * MB + 4321) as usize;
     let _guard = serial();
-    let Some(env) = env("delta-download") else { return };
+    let Some(env) = env("delta-download") else {
+        return;
+    };
     let old = sample_bytes(SIZE, 201);
     let new = altered(&old, 7 * MB as usize + 5, 2000);
     let remote = env.work.join("remote/db.dump");
     std::fs::write(&remote, &new).unwrap();
     let local = env.work.join("local/db.dump");
     std::fs::write(&local, &old).unwrap();
-    let (remote_str, local_str) = (remote.to_string_lossy().to_string(), local.to_string_lossy().to_string());
-    let cp = Arc::new(Mutex::new(download_checkpoint(&env, &remote_str, &local_str, SIZE as u64)));
+    let (remote_str, local_str) = (
+        remote.to_string_lossy().to_string(),
+        local.to_string_lossy().to_string(),
+    );
+    let cp = Arc::new(Mutex::new(download_checkpoint(
+        &env,
+        &remote_str,
+        &local_str,
+        SIZE as u64,
+    )));
 
     let received = transferred_bytes(|on_progress| {
         download_with_resume(
@@ -1195,31 +1589,54 @@ fn e2e_download_fetches_only_changed_blocks() {
             Arc::new(AtomicBool::new(true)),
             Arc::new(AbortHandles::default()),
             cp.clone(),
-            DownloadCallbacks { on_progress, on_retry: Box::new(|_, _, _| {}), on_activity: Box::new(|| {}) },
+            DownloadCallbacks {
+                on_progress,
+                on_retry: Box::new(|_, _, _| {}),
+                on_activity: Box::new(|| {}),
+            },
             SINGLE_CONNECTION,
         )
         .expect("delta download should succeed");
     });
     assert_same_file(&remote, &local);
-    assert!(received <= 2 * MB, "only the changed block and the tail should be fetched, got {received} bytes");
+    assert!(
+        received <= 2 * MB,
+        "only the changed block and the tail should be fetched, got {received} bytes"
+    );
 }
 
 #[test]
 fn e2e_preflight_errors_keep_protocol_identity() {
     use std::os::unix::fs::PermissionsExt;
     let _serial = serial();
-    let Some(env) = env("preflight-errors") else { return; };
-    let AuthMethod::PrivateKey { key_path, .. } = &env.config.auth else { unreachable!() };
+    let Some(env) = env("preflight-errors") else {
+        return;
+    };
+    let AuthMethod::PrivateKey { key_path, .. } = &env.config.auth else {
+        unreachable!()
+    };
     let local = env.work.join("local/source.bin");
     std::fs::write(&local, b"source").unwrap();
     let missing = env.work.join("remote/auth-missing.bin");
     let download = crate::probe_remote_download(crate::ProbeDownloadRequest {
-        host: env.config.host.clone(), port: env.config.port, username: env.config.username.clone(),
-        auth_type: "key".into(), password: None, key_path: Some(key_path.clone()), key_passphrase: None, jump: None,
-        local_path: env.work.join("local/result.bin").to_string_lossy().into_owned(),
+        host: env.config.host.clone(),
+        port: env.config.port,
+        username: env.config.username.clone(),
+        auth_type: "key".into(),
+        password: None,
+        key_path: Some(key_path.clone()),
+        key_passphrase: None,
+        jump: None,
+        local_path: env
+            .work
+            .join("local/result.bin")
+            .to_string_lossy()
+            .into_owned(),
         remote_path: missing.to_string_lossy().into_owned(),
     });
-    let error = download.err().expect("missing remote file must fail preflight");
+    let error = download
+        .err()
+        .expect("missing remote file must fail preflight");
     assert_eq!(error.failure.code, "remote_not_found");
     assert!(!error.failure.retryable);
 
@@ -1228,14 +1645,22 @@ fn e2e_preflight_errors_keep_protocol_identity() {
     let permissions = std::fs::metadata(&protected).unwrap().permissions();
     std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o000)).unwrap();
     let upload = crate::probe_remote_upload(crate::ProbeUploadRequest {
-        host: env.config.host.clone(), port: env.config.port, username: env.config.username.clone(),
-        auth_type: "key".into(), password: None, key_path: Some(key_path.clone()), key_passphrase: None, jump: None,
+        host: env.config.host.clone(),
+        port: env.config.port,
+        username: env.config.username.clone(),
+        auth_type: "key".into(),
+        password: None,
+        key_path: Some(key_path.clone()),
+        key_passphrase: None,
+        jump: None,
         local_path: local.to_string_lossy().into_owned(),
         remote_path: protected.join("target.bin").to_string_lossy().into_owned(),
     });
     // 在断言之前恢复测试目录权限，失败也不留下不可清理的测试目录。
     std::fs::set_permissions(&protected, permissions).unwrap();
-    let error = upload.err().expect("permission failure must not look like an absent destination");
+    let error = upload
+        .err()
+        .expect("permission failure must not look like an absent destination");
     assert_eq!(error.failure.code, "remote_permission_denied");
     assert!(!error.failure.retryable);
 }

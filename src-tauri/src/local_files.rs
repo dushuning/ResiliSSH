@@ -48,7 +48,9 @@ pub fn expand_local_paths(paths: &[String]) -> ExpandedPaths {
         // 用户亲手选中的条目跟随符号链接：拖进来一个指向文件或目录的链接，意图就是传它指向的内容，
         // 不跟随的话它既不是文件也不是目录，会被一声不响地丢掉。递归进入目录后不再跟随（见 walk），
         // 避免链接成环或把树外的内容带进来。
-        let Ok(meta) = fs::metadata(&path) else { continue };
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
         if meta.is_file() {
             push_file(&mut entries, &path, String::new(), meta.len());
         } else if meta.is_dir() {
@@ -56,11 +58,21 @@ pub fn expand_local_paths(paths: &[String]) -> ExpandedPaths {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            walk(&path, &root_name, &mut entries, &mut truncated, &mut unreadable_dirs);
+            walk(
+                &path,
+                &root_name,
+                &mut entries,
+                &mut truncated,
+                &mut unreadable_dirs,
+            );
         }
     }
     entries.truncate(MAX_EXPANDED_FILES);
-    ExpandedPaths { entries, truncated, unreadable_dirs }
+    ExpandedPaths {
+        entries,
+        truncated,
+        unreadable_dirs,
+    }
 }
 
 fn push_file(entries: &mut Vec<LocalEntry>, path: &Path, rel_dir: String, size: u64) {
@@ -99,12 +111,20 @@ fn walk(
             *truncated = true;
             return;
         }
-        let Ok(meta) = child.path().symlink_metadata() else { continue };
+        let Ok(meta) = child.path().symlink_metadata() else {
+            continue;
+        };
         let name = child.file_name().to_string_lossy().to_string();
         if meta.is_file() {
             push_file(entries, &child.path(), rel_dir.to_string(), meta.len());
         } else if meta.is_dir() {
-            walk(&child.path(), &format!("{rel_dir}/{name}"), entries, truncated, unreadable_dirs);
+            walk(
+                &child.path(),
+                &format!("{rel_dir}/{name}"),
+                entries,
+                truncated,
+                unreadable_dirs,
+            );
         }
     }
 }
@@ -132,7 +152,16 @@ mod tests {
         let rel: Vec<(&str, String)> = result
             .entries
             .iter()
-            .map(|e| (e.rel_dir.as_str(), Path::new(&e.path).file_name().unwrap().to_string_lossy().to_string()))
+            .map(|e| {
+                (
+                    e.rel_dir.as_str(),
+                    Path::new(&e.path)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string(),
+                )
+            })
             .collect();
         assert_eq!(
             rel,

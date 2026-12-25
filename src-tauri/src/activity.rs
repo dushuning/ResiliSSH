@@ -126,14 +126,26 @@ pub fn clear() {
 /// 把底层错误文本归到用户能理解的类别：用户最关心的是「是网络问题、权限问题还是密码问题」。
 pub fn classify_failure(message: &str) -> Category {
     let lower = message.to_ascii_lowercase();
-    if ["permission denied", "access denied", "read-only file system", "权限", "permission"]
+    if [
+        "permission denied",
+        "access denied",
+        "read-only file system",
+        "权限",
+        "permission",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        Category::Permission
+    } else if ["auth", "认证", "凭据", "credential"]
         .iter()
         .any(|k| lower.contains(k))
     {
-        Category::Permission
-    } else if ["auth", "认证", "凭据", "credential"].iter().any(|k| lower.contains(k)) {
         Category::Auth
-    } else if ["指纹", "host key", "主机密钥", "fingerprint"].iter().any(|k| lower.contains(k)) {
+    } else if ["指纹", "host key", "主机密钥", "fingerprint"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
         Category::HostKey
     } else if [
         "timed out",
@@ -181,10 +193,19 @@ mod tests {
 
     #[test]
     fn classifies_common_failures() {
-        assert_eq!(classify_failure("SFTP 错误: Permission denied"), Category::Permission);
+        assert_eq!(
+            classify_failure("SFTP 错误: Permission denied"),
+            Category::Permission
+        );
         assert_eq!(classify_failure("认证失败: [Session(-18)]"), Category::Auth);
-        assert_eq!(classify_failure("Timed out waiting on socket"), Category::Network);
-        assert_eq!(classify_failure("Connection reset by peer"), Category::Network);
+        assert_eq!(
+            classify_failure("Timed out waiting on socket"),
+            Category::Network
+        );
+        assert_eq!(
+            classify_failure("Connection reset by peer"),
+            Category::Network
+        );
         assert_eq!(classify_failure("SHA-256 校验未通过"), Category::Transfer);
     }
 
@@ -221,6 +242,9 @@ mod tests {
         }
         let all = entries();
         assert_eq!(all.len(), MAX_ENTRIES);
-        assert_eq!(all.last().unwrap().message, format!("entry {}", MAX_ENTRIES + 19));
+        assert_eq!(
+            all.last().unwrap().message,
+            format!("entry {}", MAX_ENTRIES + 19)
+        );
     }
 }

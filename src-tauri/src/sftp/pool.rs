@@ -8,7 +8,9 @@
 //! 这里只留一个空闲会话（应用同一时间只面向一台服务器），按连接配置的摘要匹配：
 //! 主机、用户、凭据或跳板机链任何一项不同都不会复用。空闲超过 IDLE_TTL 自动断开。
 
-use super::client::{connect_session, hurry_failed_session, is_responsive, ConnectError, ConnectionConfig};
+use super::client::{
+    connect_session, hurry_failed_session, is_responsive, ConnectError, ConnectionConfig,
+};
 use sha2::{Digest, Sha256};
 use ssh2::Session;
 use std::net::TcpStream;
@@ -24,7 +26,6 @@ struct Idle {
     session: Session,
     abort: TcpStream,
     stored_at: Instant,
-
 }
 
 struct Pool {
@@ -32,7 +33,10 @@ struct Pool {
     expiry_running: bool,
 }
 
-static POOL: Mutex<Pool> = Mutex::new(Pool { idle: None, expiry_running: false });
+static POOL: Mutex<Pool> = Mutex::new(Pool {
+    idle: None,
+    expiry_running: false,
+});
 
 fn lock() -> std::sync::MutexGuard<'static, Pool> {
     // 持锁期间只做取放，不会 panic；即便锁中毒，里面的数据也仍然一致。
@@ -43,7 +47,13 @@ fn lock() -> std::sync::MutexGuard<'static, Pool> {
 fn config_key(config: &ConnectionConfig) -> [u8; 32] {
     fn feed(hasher: &mut Sha256, config: &ConnectionConfig) {
         // Debug 输出包含全部字段（含凭据），字段之间有结构分隔，不会因拼接产生歧义。
-        hasher.update(format!("{:?}|{}|{:?}|{:?}", config.host, config.port, config.username, config.auth).as_bytes());
+        hasher.update(
+            format!(
+                "{:?}|{}|{:?}|{:?}",
+                config.host, config.port, config.username, config.auth
+            )
+            .as_bytes(),
+        );
         if let Some(jump) = &config.jump {
             hasher.update(b"|via|");
             feed(hasher, jump);
@@ -66,7 +76,10 @@ fn take(config: &ConnectionConfig) -> Option<(Session, TcpStream)> {
     }?;
     // 探活要走网络，必须在释放锁之后做。
     if idle.stored_at.elapsed() > IDLE_TTL || !is_responsive(&idle.session) {
-        log::debug!("pooled session for {} is stale, reconnecting", config.endpoint());
+        log::debug!(
+            "pooled session for {} is stale, reconnecting",
+            config.endpoint()
+        );
         return None;
     }
     log::info!("reusing warm session for {}", config.endpoint());
@@ -87,27 +100,46 @@ pub fn release(config: &ConnectionConfig, session: Session, abort: TcpStream) {
         let mut pool = lock();
         let start = !pool.expiry_running;
         pool.expiry_running = true;
-        let idle = Idle { key: config_key(config), session, abort, stored_at: Instant::now() };
+        let idle = Idle {
+            key: config_key(config),
+            session,
+            abort,
+            stored_at: Instant::now(),
+        };
         (pool.idle.replace(idle), start)
     };
     drop(previous);
-    if !start_worker { return; }
+    if !start_worker {
+        return;
+    }
 
     // 同一时间最多一个清理线程；新会话只延长期限，不为每个小文件再建一条睡眠线程。
-    let spawned = thread::Builder::new().name("ssh-pool-expiry".into()).spawn(move || loop {
-        let (expired, delay) = {
-            let mut pool = lock();
-            match pool.idle.as_ref().map(|idle| idle.stored_at.elapsed()) {
-                Some(elapsed) if elapsed < IDLE_TTL => (None, Some(IDLE_TTL - elapsed)),
-                _ => { pool.expiry_running = false; (pool.idle.take(), None) }
+    let spawned = thread::Builder::new()
+        .name("ssh-pool-expiry".into())
+        .spawn(move || loop {
+            let (expired, delay) = {
+                let mut pool = lock();
+                match pool.idle.as_ref().map(|idle| idle.stored_at.elapsed()) {
+                    Some(elapsed) if elapsed < IDLE_TTL => (None, Some(IDLE_TTL - elapsed)),
+                    _ => {
+                        pool.expiry_running = false;
+                        (pool.idle.take(), None)
+                    }
+                }
+            };
+            drop(expired); // SSH 析构不得持有池锁。
+            match delay {
+                Some(delay) => thread::sleep(delay),
+                None => break,
             }
-        };
-        drop(expired); // SSH 析构不得持有池锁。
-        match delay { Some(delay) => thread::sleep(delay), None => break }
-    });
+        });
     if let Err(e) = spawned {
         log::warn!("cannot start pool expiry thread, dropping session: {e}");
-        let idle = { let mut pool = lock(); pool.expiry_running = false; pool.idle.take() };
+        let idle = {
+            let mut pool = lock();
+            pool.expiry_running = false;
+            pool.idle.take()
+        };
         drop(idle);
     }
 }
@@ -117,8 +149,10 @@ pub fn with_session<T>(
     config: &ConnectionConfig,
     operation: impl FnOnce(&Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    with_session_typed(config, |session| operation(session).map_err(crate::command_error::CommandError::from))
-        .map_err(|error| error.to_string())
+    with_session_typed(config, |session| {
+        operation(session).map_err(crate::command_error::CommandError::from)
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// 保留连接/协议错误类型供 IPC 分类，旧字符串调用者经上面的适配器兼容。
@@ -168,7 +202,15 @@ mod tests {
     fn key_changes_with_any_connection_detail() {
         let base = config_key(&config("a", None));
         assert_eq!(base, config_key(&config("a", None)));
-        assert_ne!(base, config_key(&config("b", None)), "credentials must be part of the key");
-        assert_ne!(base, config_key(&config("a", Some(config("a", None)))), "jump chain must be part of the key");
+        assert_ne!(
+            base,
+            config_key(&config("b", None)),
+            "credentials must be part of the key"
+        );
+        assert_ne!(
+            base,
+            config_key(&config("a", Some(config("a", None)))),
+            "jump chain must be part of the key"
+        );
     }
 }

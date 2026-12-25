@@ -23,11 +23,18 @@ pub struct BatchFile {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum FileStatus { Pending, Done, Failed }
+pub enum FileStatus {
+    Pending,
+    Done,
+    Failed,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Direction { Upload, Download }
+pub enum Direction {
+    Upload,
+    Download,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -49,14 +56,27 @@ pub struct SavedBatch {
 impl SavedBatch {
     /// 拒绝不完整清单，防止带着错位状态继续文件；未知格式由用户保留处理，不静默删除。
     fn validate(&self) -> Result<(), String> {
-        if self.version != FORMAT_VERSION || self.files.is_empty()
+        if self.version != FORMAT_VERSION
+            || self.files.is_empty()
             || self.files.len() > crate::local_files::MAX_EXPANDED_FILES
             || self.excluded.len() > crate::local_files::MAX_EXPANDED_FILES
             || self.files.len() != self.statuses.len()
-            || self.server.profile_id.is_empty() || self.server.host.is_empty()
-            || self.server.username.is_empty() || self.server.port == 0 || self.base_dir.is_empty()
-            || self.files.iter().any(|f| f.path.is_empty() || std::path::Path::new(&f.rel_dir).components()
-                .any(|p| matches!(p, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))))
+            || self.server.profile_id.is_empty()
+            || self.server.host.is_empty()
+            || self.server.username.is_empty()
+            || self.server.port == 0
+            || self.base_dir.is_empty()
+            || self.files.iter().any(|f| {
+                f.path.is_empty()
+                    || std::path::Path::new(&f.rel_dir).components().any(|p| {
+                        matches!(
+                            p,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+            })
         {
             return Err(crate::tr!("批量恢复记录不完整或版本不兼容，原文件已保留。", "The batch recovery record is incomplete or incompatible; the original file was preserved.").into());
         }
@@ -90,7 +110,10 @@ pub fn load_batch() -> Result<Option<SavedBatch>, String> {
 pub fn clear_batch() -> Result<(), String> {
     let _guard = crate::storage::lock_store()?;
     match std::fs::remove_file(crate::storage::app_data_dir().join(FILE_NAME)) {
-        Ok(()) => { log::info!("batch_cleared"); Ok(()) },
+        Ok(()) => {
+            log::info!("batch_cleared");
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.to_string()),
     }
@@ -108,10 +131,16 @@ mod tests {
         valid.validate().unwrap();
         let mut wrong = record();
         wrong["statuses"] = serde_json::json!([]);
-        assert!(serde_json::from_value::<SavedBatch>(wrong).unwrap().validate().is_err());
+        assert!(serde_json::from_value::<SavedBatch>(wrong)
+            .unwrap()
+            .validate()
+            .is_err());
         let mut traversal = record();
         traversal["files"][0]["rel_dir"] = serde_json::json!("../escape");
-        assert!(serde_json::from_value::<SavedBatch>(traversal).unwrap().validate().is_err());
+        assert!(serde_json::from_value::<SavedBatch>(traversal)
+            .unwrap()
+            .validate()
+            .is_err());
     }
     #[test]
     fn old_records_default_to_no_exclusions_and_new_records_round_trip() {
@@ -121,7 +150,10 @@ mod tests {
         value["excluded"] = serde_json::json!(["/tmp/removed"]);
         let parsed: SavedBatch = serde_json::from_value(value).unwrap();
         parsed.validate().unwrap();
-        assert_eq!(serde_json::to_value(parsed).unwrap()["excluded"], serde_json::json!(["/tmp/removed"]));
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap()["excluded"],
+            serde_json::json!(["/tmp/removed"])
+        );
     }
 
     #[test]

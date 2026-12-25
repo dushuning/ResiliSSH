@@ -74,7 +74,9 @@ mod tests {
     #[test]
     fn network_errors_stay_retryable() {
         assert!(!is_permanent_sftp_error("Timed out waiting on socket"));
-        assert!(!is_permanent_sftp_error("[Session(-7)] Unable to send FXP_OPEN*"));
+        assert!(!is_permanent_sftp_error(
+            "[Session(-7)] Unable to send FXP_OPEN*"
+        ));
         assert!(!is_permanent_sftp_error("Failure"));
     }
 
@@ -112,7 +114,11 @@ mod tests {
             ("块校验失败（offset=0，len=1），将重传该块", "Chunk verification failed (offset=0, len=1); resending the chunk"),
         ];
         for (zh, en) in pairs {
-            assert_eq!(is_permanent_sftp_error(zh), is_permanent_sftp_error(en), "{zh} vs {en}");
+            assert_eq!(
+                is_permanent_sftp_error(zh),
+                is_permanent_sftp_error(en),
+                "{zh} vs {en}"
+            );
         }
     }
 

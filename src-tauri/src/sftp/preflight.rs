@@ -60,7 +60,9 @@ fn nearest_existing_dir(sftp: &Sftp, remote_file: &str) -> Option<String> {
 
 fn df_available(session: &Session, dir: &str) -> Option<u64> {
     let mut channel = session.channel_session().ok()?;
-    channel.exec(&format!("df -Pk -- {} 2>/dev/null", shell_quote(dir))).ok()?;
+    channel
+        .exec(&format!("df -Pk -- {} 2>/dev/null", shell_quote(dir)))
+        .ok()?;
     let mut output = String::new();
     channel.read_to_string(&mut output).ok()?;
     let _ = channel.wait_close();
@@ -107,9 +109,8 @@ pub fn local_free_bytes(local_file: &Path) -> Option<u64> {
 /// Linux 一般有 sha256sum，macOS/BSD 是 shasum -a 256；都没有或无执行权限时返回 None。
 pub fn remote_sha256(session: &Session, remote_path: &str) -> Option<String> {
     let quoted = shell_quote(remote_path);
-    let command = format!(
-        "sha256sum -- {quoted} 2>/dev/null || shasum -a 256 -- {quoted} 2>/dev/null"
-    );
+    let command =
+        format!("sha256sum -- {quoted} 2>/dev/null || shasum -a 256 -- {quoted} 2>/dev/null");
     let mut channel = session.channel_session().ok()?;
     channel.exec(&command).ok()?;
     let mut output = String::new();
@@ -136,7 +137,11 @@ fn local_hash_cache() -> &'static Mutex<HashMap<HashKey, String>> {
 /// 大文件每次重算要好几秒，所以按「路径+大小+修改时间」缓存。
 pub fn local_sha256(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
-    let key = (path.to_string_lossy().to_string(), meta.len(), meta.modified().ok());
+    let key = (
+        path.to_string_lossy().to_string(),
+        meta.len(),
+        meta.modified().ok(),
+    );
     if let Some(hit) = local_hash_cache().lock().ok()?.get(&key).cloned() {
         return Some(hit);
     }
@@ -150,7 +155,11 @@ pub fn local_sha256(path: &Path) -> Option<String> {
         }
         hasher.update(&buffer[..n]);
     }
-    let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     if let Ok(mut cache) = local_hash_cache().lock() {
         cache.insert(key, hex.clone());
     }
@@ -169,7 +178,10 @@ mod tests {
     #[test]
     fn parses_sha256sum_and_shasum_output() {
         let hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        assert_eq!(parse_sha256_output(&format!("{hash}  /tmp/a.jar\n")).as_deref(), Some(hash));
+        assert_eq!(
+            parse_sha256_output(&format!("{hash}  /tmp/a.jar\n")).as_deref(),
+            Some(hash)
+        );
         assert_eq!(
             parse_sha256_output(&format!("{}  x\n", hash.to_uppercase())).as_deref(),
             Some(hash)
@@ -179,7 +191,10 @@ mod tests {
     #[test]
     fn rejects_unexpected_output() {
         assert_eq!(parse_sha256_output(""), None);
-        assert_eq!(parse_sha256_output("sh: sha256sum: command not found"), None);
+        assert_eq!(
+            parse_sha256_output("sh: sha256sum: command not found"),
+            None
+        );
         assert_eq!(parse_sha256_output("abc123  file"), None);
     }
 
@@ -189,7 +204,10 @@ mod tests {
         assert_eq!(parse_df_available_kb(linux), Some(29_152_345));
         let spaced = "Filesystem 1024-blocks Used Available Capacity Mounted on\nmy disk 100 40 60 40% /Volumes/my disk\n";
         assert_eq!(parse_df_available_kb(spaced), Some(60));
-        assert_eq!(parse_df_available_kb("df: /nope: No such file or directory"), None);
+        assert_eq!(
+            parse_df_available_kb("df: /nope: No such file or directory"),
+            None
+        );
     }
 
     #[test]

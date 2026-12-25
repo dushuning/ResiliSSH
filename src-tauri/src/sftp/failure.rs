@@ -1,5 +1,5 @@
-use serde::Serialize;
 use super::{ConnectError, DownloadError, UploadError};
+use serde::Serialize;
 
 /// IPC 错误语义独立于 Display 文案；旧断点和历史格式不在此次迁移中改写。
 #[derive(Clone, Debug, Serialize)]
@@ -11,7 +11,11 @@ pub struct TransferFailure {
 
 impl TransferFailure {
     pub(crate) fn new(code: &'static str, retryable: bool, action: &'static str) -> Self {
-        Self { code, retryable, action }
+        Self {
+            code,
+            retryable,
+            action,
+        }
     }
 }
 
@@ -30,11 +34,25 @@ pub fn protocol_failure(error: &ssh2::Error) -> TransferFailure {
     const SSH_FX_NO_SPACE_ON_FILESYSTEM: i32 = 14;
     const SSH_FX_QUOTA_EXCEEDED: i32 = 15;
     match error.code() {
-        ssh2::ErrorCode::SFTP(SSH_FX_NO_SUCH_FILE | SSH_FX_NO_SUCH_PATH) => TransferFailure::new("remote_not_found", false, "check_remote_path"),
-        ssh2::ErrorCode::SFTP(SSH_FX_PERMISSION_DENIED | SSH_FX_WRITE_PROTECT) => TransferFailure::new("remote_permission_denied", false, "check_remote_path"),
-        ssh2::ErrorCode::SFTP(SSH_FX_FILE_ALREADY_EXISTS | SSH_FX_DIR_NOT_EMPTY | SSH_FX_NOT_A_DIRECTORY | SSH_FX_INVALID_FILENAME | SSH_FX_LINK_LOOP) => TransferFailure::new("invalid_remote_path", false, "check_remote_path"),
-        ssh2::ErrorCode::SFTP(SSH_FX_OP_UNSUPPORTED) => TransferFailure::new("remote_unsupported", false, "check_remote_path"),
-        ssh2::ErrorCode::SFTP(SSH_FX_NO_SPACE_ON_FILESYSTEM | SSH_FX_QUOTA_EXCEEDED) => TransferFailure::new("remote_storage_full", false, "check_remote_space"),
+        ssh2::ErrorCode::SFTP(SSH_FX_NO_SUCH_FILE | SSH_FX_NO_SUCH_PATH) => {
+            TransferFailure::new("remote_not_found", false, "check_remote_path")
+        }
+        ssh2::ErrorCode::SFTP(SSH_FX_PERMISSION_DENIED | SSH_FX_WRITE_PROTECT) => {
+            TransferFailure::new("remote_permission_denied", false, "check_remote_path")
+        }
+        ssh2::ErrorCode::SFTP(
+            SSH_FX_FILE_ALREADY_EXISTS
+            | SSH_FX_DIR_NOT_EMPTY
+            | SSH_FX_NOT_A_DIRECTORY
+            | SSH_FX_INVALID_FILENAME
+            | SSH_FX_LINK_LOOP,
+        ) => TransferFailure::new("invalid_remote_path", false, "check_remote_path"),
+        ssh2::ErrorCode::SFTP(SSH_FX_OP_UNSUPPORTED) => {
+            TransferFailure::new("remote_unsupported", false, "check_remote_path")
+        }
+        ssh2::ErrorCode::SFTP(SSH_FX_NO_SPACE_ON_FILESYSTEM | SSH_FX_QUOTA_EXCEEDED) => {
+            TransferFailure::new("remote_storage_full", false, "check_remote_space")
+        }
         _ => TransferFailure::new("protocol_failure", true, "retry"),
     }
 }
@@ -44,9 +62,17 @@ fn remote_io_failure(error: &std::io::Error) -> TransferFailure {
     use std::io::ErrorKind;
     match error.kind() {
         ErrorKind::NotFound => TransferFailure::new("remote_not_found", false, "check_remote_path"),
-        ErrorKind::PermissionDenied => TransferFailure::new("remote_permission_denied", false, "check_remote_path"),
-        ErrorKind::AlreadyExists | ErrorKind::InvalidInput => TransferFailure::new("invalid_remote_path", false, "check_remote_path"),
-        ErrorKind::Other => TransferFailure::new("remote_io_unclassified", !super::errors::is_permanent_sftp_error(&error.to_string()), "inspect_error"),
+        ErrorKind::PermissionDenied => {
+            TransferFailure::new("remote_permission_denied", false, "check_remote_path")
+        }
+        ErrorKind::AlreadyExists | ErrorKind::InvalidInput => {
+            TransferFailure::new("invalid_remote_path", false, "check_remote_path")
+        }
+        ErrorKind::Other => TransferFailure::new(
+            "remote_io_unclassified",
+            !super::errors::is_permanent_sftp_error(&error.to_string()),
+            "inspect_error",
+        ),
         _ => TransferFailure::new("remote_io_interrupted", true, "retry"),
     }
 }
@@ -78,13 +104,23 @@ impl UploadError {
             Self::SftpProtocol(error) => return protocol_failure(error),
             Self::RemoteIo(error) => return remote_io_failure(error),
             Self::VerifyReadFailed(error) => return error.failure(),
-            Self::Sftp(raw) => return TransferFailure::new("legacy_sftp_failure", !super::errors::is_permanent_sftp_error(raw), "inspect_error"),
+            Self::Sftp(raw) => {
+                return TransferFailure::new(
+                    "legacy_sftp_failure",
+                    !super::errors::is_permanent_sftp_error(raw),
+                    "inspect_error",
+                )
+            }
             Self::Cancelled => ("cancelled", "none"),
-            Self::InvalidRemotePath(_) | Self::RemoteLargerThanLocal { .. } => ("invalid_remote_path", "check_remote_path"),
+            Self::InvalidRemotePath(_) | Self::RemoteLargerThanLocal { .. } => {
+                ("invalid_remote_path", "check_remote_path")
+            }
             Self::ResumeBoundaryMismatch { .. } => ("resume_boundary_mismatch", "restart_transfer"),
             Self::SizeMismatch { .. } => ("size_mismatch", "restart_transfer"),
             Self::HashMismatch => ("hash_mismatch", "restart_transfer"),
-            Self::ChunkVerifyMismatch { .. } => return TransferFailure::new("chunk_mismatch", true, "retry"),
+            Self::ChunkVerifyMismatch { .. } => {
+                return TransferFailure::new("chunk_mismatch", true, "retry")
+            }
             Self::LocalIo(_) => ("local_io", "check_local_path"),
             Self::LocalFileChanged => ("source_changed", "restart_transfer"),
         };
@@ -99,14 +135,26 @@ impl DownloadError {
             Self::SftpProtocol(error) => return protocol_failure(error),
             Self::RemoteIo(error) => return remote_io_failure(error),
             Self::VerifyReadFailed(error) => return error.failure(),
-            Self::Sftp(raw) => return TransferFailure::new("legacy_sftp_failure", !super::errors::is_permanent_sftp_error(raw), "inspect_error"),
+            Self::Sftp(raw) => {
+                return TransferFailure::new(
+                    "legacy_sftp_failure",
+                    !super::errors::is_permanent_sftp_error(raw),
+                    "inspect_error",
+                )
+            }
             Self::Cancelled => ("cancelled", "none"),
-            Self::InvalidRemotePath(_) | Self::RemoteNotAFile(_) => ("invalid_remote_path", "check_remote_path"),
-            Self::InvalidLocalPath(_) | Self::LocalLargerThanRemote { .. } => ("invalid_local_path", "check_local_path"),
+            Self::InvalidRemotePath(_) | Self::RemoteNotAFile(_) => {
+                ("invalid_remote_path", "check_remote_path")
+            }
+            Self::InvalidLocalPath(_) | Self::LocalLargerThanRemote { .. } => {
+                ("invalid_local_path", "check_local_path")
+            }
             Self::ResumeBoundaryMismatch { .. } => ("resume_boundary_mismatch", "restart_transfer"),
             Self::SizeMismatch { .. } => ("size_mismatch", "restart_transfer"),
             Self::HashMismatch => ("hash_mismatch", "restart_transfer"),
-            Self::ChunkVerifyMismatch { .. } => return TransferFailure::new("chunk_mismatch", true, "retry"),
+            Self::ChunkVerifyMismatch { .. } => {
+                return TransferFailure::new("chunk_mismatch", true, "retry")
+            }
             Self::LocalIo(_) => ("local_io", "check_local_path"),
             Self::RemoteFileChanged => ("source_changed", "restart_transfer"),
         };
@@ -128,8 +176,14 @@ mod tests {
             assert!(protocol_failure(&network).retryable);
         }
         for status in [2, 3, 8, 10, 11, 12, 14, 15, 18, 19, 20, 21] {
-            let error = ssh2::Error::new(ssh2::ErrorCode::SFTP(status), "Translated server diagnostic");
-            assert!(!protocol_failure(&error).retryable, "status {status} must stop retrying");
+            let error = ssh2::Error::new(
+                ssh2::ErrorCode::SFTP(status),
+                "Translated server diagnostic",
+            );
+            assert!(
+                !protocol_failure(&error).retryable,
+                "status {status} must stop retrying"
+            );
         }
         let ambiguous = ssh2::Error::new(ssh2::ErrorCode::SFTP(4), "Failure");
         assert!(protocol_failure(&ambiguous).retryable);
@@ -138,13 +192,20 @@ mod tests {
     #[test]
     fn remote_io_and_verification_context_keep_type_based_retry_decisions() {
         use std::io::{Error, ErrorKind};
-        let timeout = UploadError::VerifyReadFailed(Box::new(UploadError::RemoteIo(Error::new(ErrorKind::TimedOut, "Permission denied in /auth"))));
+        let timeout = UploadError::VerifyReadFailed(Box::new(UploadError::RemoteIo(Error::new(
+            ErrorKind::TimedOut,
+            "Permission denied in /auth",
+        ))));
         assert!(timeout.failure().retryable);
         assert_eq!(timeout.failure().code, "remote_io_interrupted");
-        let denied = DownloadError::VerifyReadFailed(Box::new(DownloadError::RemoteIo(Error::new(ErrorKind::PermissionDenied, "Timed out"))));
+        let denied = DownloadError::VerifyReadFailed(Box::new(DownloadError::RemoteIo(
+            Error::new(ErrorKind::PermissionDenied, "Timed out"),
+        )));
         assert!(!denied.failure().retryable);
         assert_eq!(denied.failure().code, "remote_permission_denied");
-        let protocol = UploadError::VerifyReadFailed(Box::new(UploadError::SftpProtocol(ssh2::Error::new(ssh2::ErrorCode::SFTP(3), "different language"))));
+        let protocol = UploadError::VerifyReadFailed(Box::new(UploadError::SftpProtocol(
+            ssh2::Error::new(ssh2::ErrorCode::SFTP(3), "different language"),
+        )));
         assert_eq!(protocol.failure().code, "remote_permission_denied");
         // ssh2 currently loses codes when producing Other: preserve the legacy stop rule until the dependency can retain them.
         assert!(!remote_io_failure(&Error::other("Permission denied")).retryable);
@@ -152,11 +213,25 @@ mod tests {
 
     #[test]
     fn typed_failures_preserve_local_remote_and_jump_semantics() {
-        assert_eq!(UploadError::LocalIo("No such file /auth".into()).failure().code, "local_io");
-        assert_eq!(DownloadError::RemoteFileChanged.failure().code, "source_changed");
-        let auth = UploadError::Connect(ConnectError::Jump { hop: "jump".into(), source: Box::new(ConnectError::AuthRejected("timeout".into())) });
+        assert_eq!(
+            UploadError::LocalIo("No such file /auth".into())
+                .failure()
+                .code,
+            "local_io"
+        );
+        assert_eq!(
+            DownloadError::RemoteFileChanged.failure().code,
+            "source_changed"
+        );
+        let auth = UploadError::Connect(ConnectError::Jump {
+            hop: "jump".into(),
+            source: Box::new(ConnectError::AuthRejected("timeout".into())),
+        });
         assert_eq!(auth.failure().action, "check_credentials");
         assert!(!auth.failure().retryable);
-        assert_eq!(serde_json::to_value(UploadError::HashMismatch.failure()).unwrap(), serde_json::json!({"code":"hash_mismatch","retryable":false,"action":"restart_transfer"}));
+        assert_eq!(
+            serde_json::to_value(UploadError::HashMismatch.failure()).unwrap(),
+            serde_json::json!({"code":"hash_mismatch","retryable":false,"action":"restart_transfer"})
+        );
     }
 }

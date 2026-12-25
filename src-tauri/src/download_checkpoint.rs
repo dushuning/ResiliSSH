@@ -56,7 +56,8 @@ pub fn load_download_checkpoint() -> Result<Option<DownloadCheckpoint>, String> 
         return Ok(None);
     }
     let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let checkpoint: DownloadCheckpoint = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+    let checkpoint: DownloadCheckpoint =
+        serde_json::from_str(&content).map_err(|e| e.to_string())?;
     Ok(Some(checkpoint))
 }
 

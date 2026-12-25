@@ -14,14 +14,19 @@ pub fn remove_local_staging(final_local: &str) {
     match std::fs::remove_file(&part) {
         Ok(()) => activity::info(
             Category::Transfer,
-            crate::tr!(format!("已删除未完成下载的临时文件 {part}"), format!("Removed the temporary file of an unfinished download: {part}")),
+            crate::tr!(
+                format!("已删除未完成下载的临时文件 {part}"),
+                format!("Removed the temporary file of an unfinished download: {part}")
+            ),
         ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => activity::warn(
             Category::Transfer,
             crate::tr!(
                 format!("未能删除临时文件 {part}：{e}，可手动删除"),
-                format!("Could not remove the temporary file {part}: {e}; you can delete it manually")
+                format!(
+                    "Could not remove the temporary file {part}: {e}; you can delete it manually"
+                )
             ),
         ),
     }
@@ -45,7 +50,9 @@ pub fn remove_remote_staging(config: &ConnectionConfig, final_remote: &str) -> O
                 Category::Transfer,
                 crate::tr!(
                     format!("已删除服务器上未完成上传的临时文件 {part}"),
-                    format!("Removed the temporary file of an unfinished upload on the server: {part}")
+                    format!(
+                        "Removed the temporary file of an unfinished upload on the server: {part}"
+                    )
                 ),
             );
             None

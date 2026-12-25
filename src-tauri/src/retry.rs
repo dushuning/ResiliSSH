@@ -23,12 +23,18 @@ pub struct Backoff {
 
 impl Backoff {
     pub fn new() -> Self {
-        Self { current_ms: INITIAL_BACKOFF_MS, bytes_at_last_failure: None }
+        Self {
+            current_ms: INITIAL_BACKOFF_MS,
+            bytes_at_last_failure: None,
+        }
     }
 
     /// 记录一次失败并返回这次该等多久。`transferred_bytes` 是失败时断点里的已传字节数。
     pub fn next_delay_ms(&mut self, transferred_bytes: u64) -> u64 {
-        if self.bytes_at_last_failure.is_some_and(|previous| transferred_bytes > previous) {
+        if self
+            .bytes_at_last_failure
+            .is_some_and(|previous| transferred_bytes > previous)
+        {
             self.current_ms = INITIAL_BACKOFF_MS;
         }
         self.bytes_at_last_failure = Some(transferred_bytes);

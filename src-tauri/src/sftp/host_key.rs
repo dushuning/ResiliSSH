@@ -1,7 +1,9 @@
 use super::client::ConnectError;
 use crate::storage::app_data_dir;
 use serde::Serialize;
-use ssh2::{CheckResult, HashType, HostKeyType, KnownHostFileKind, KnownHosts, MethodType, Session};
+use ssh2::{
+    CheckResult, HashType, HostKeyType, KnownHostFileKind, KnownHosts, MethodType, Session,
+};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -68,7 +70,10 @@ fn load_lines<'a>(
         .map_err(|e| ConnectError::HostKeyCheck(e.to_string()))?;
     let mut skipped = 0_usize;
     for line in lines {
-        if known_hosts.read_str(line, KnownHostFileKind::OpenSSH).is_err() {
+        if known_hosts
+            .read_str(line, KnownHostFileKind::OpenSSH)
+            .is_err()
+        {
             skipped += 1;
         }
     }
@@ -105,7 +110,12 @@ const HOST_KEY_ALGORITHMS: &[(&str, &[&str])] = &[
 ];
 
 /// 已有记录的密钥类型排在前面的协商顺序；这台主机没有任何记录时返回 None（保持 libssh2 默认）。
-fn preferred_host_key_algorithms(session: &Session, lines: &[String], host: &str, port: u16) -> Option<String> {
+fn preferred_host_key_algorithms(
+    session: &Session,
+    lines: &[String],
+    host: &str,
+    port: u16,
+) -> Option<String> {
     let known_types: Vec<&str> = HOST_KEY_ALGORITHMS
         .iter()
         .map(|(key_type, _)| *key_type)
@@ -115,16 +125,25 @@ fn preferred_host_key_algorithms(session: &Session, lines: &[String], host: &str
                 .iter()
                 .map(String::as_str)
                 .filter(|line| line.split_whitespace().nth(1) == Some(*key_type));
-            load_lines(session, same_type)
-                .is_ok_and(|known| !matches!(check_known_host(&known, host, port, PROBE_KEY), CheckResult::NotFound))
+            load_lines(session, same_type).is_ok_and(|known| {
+                !matches!(
+                    check_known_host(&known, host, port, PROBE_KEY),
+                    CheckResult::NotFound
+                )
+            })
         })
         .collect();
     if known_types.is_empty() {
         return None;
     }
-    let (known, others): (Vec<_>, Vec<_>) =
-        HOST_KEY_ALGORITHMS.iter().partition(|(key_type, _)| known_types.contains(key_type));
-    let order: Vec<&str> = known.iter().chain(&others).flat_map(|(_, algorithms)| algorithms.iter().copied()).collect();
+    let (known, others): (Vec<_>, Vec<_>) = HOST_KEY_ALGORITHMS
+        .iter()
+        .partition(|(key_type, _)| known_types.contains(key_type));
+    let order: Vec<&str> = known
+        .iter()
+        .chain(&others)
+        .flat_map(|(_, algorithms)| algorithms.iter().copied())
+        .collect();
     Some(order.join(","))
 }
 
@@ -132,7 +151,8 @@ fn preferred_host_key_algorithms(session: &Session, lines: &[String], host: &str
 /// 否则 known_hosts 里只有 ecdsa / rsa 记录、而协商默认选了 ed25519 时，一台没变过的服务器
 /// 会被报成「指纹已变化」，而且这种状态在应用内无法解除。
 pub fn prefer_known_host_key_types(session: &Session, host: &str, port: u16) {
-    let Some(order) = preferred_host_key_algorithms(session, &known_hosts_lines(), host, port) else {
+    let Some(order) = preferred_host_key_algorithms(session, &known_hosts_lines(), host, port)
+    else {
         return;
     };
     if let Err(e) = session.method_pref(MethodType::HostKey, &order) {
@@ -194,15 +214,29 @@ fn known_hosts_line(host: &str, port: u16, type_name: &str, key: &[u8]) -> Strin
 }
 
 /// 握手后、发送任何凭据之前调用：在这一步拒绝冒充者，密码才不会被中间人拿到。
-pub fn inspect_host_key(session: &Session, host: &str, port: u16) -> Result<HostKeyInfo, ConnectError> {
-    let (key, key_type) = session
-        .host_key()
-        .ok_or_else(|| ConnectError::HostKeyCheck(crate::tr!("服务器未提供主机密钥", "The server did not provide a host key").into()))?;
-    let digest = session
-        .host_key_hash(HashType::Sha256)
-        .ok_or_else(|| ConnectError::HostKeyCheck(
-            crate::tr!("无法计算主机密钥指纹", "Cannot compute the host key fingerprint").into(),
-        ))?;
+pub fn inspect_host_key(
+    session: &Session,
+    host: &str,
+    port: u16,
+) -> Result<HostKeyInfo, ConnectError> {
+    let (key, key_type) = session.host_key().ok_or_else(|| {
+        ConnectError::HostKeyCheck(
+            crate::tr!(
+                "服务器未提供主机密钥",
+                "The server did not provide a host key"
+            )
+            .into(),
+        )
+    })?;
+    let digest = session.host_key_hash(HashType::Sha256).ok_or_else(|| {
+        ConnectError::HostKeyCheck(
+            crate::tr!(
+                "无法计算主机密钥指纹",
+                "Cannot compute the host key fingerprint"
+            )
+            .into(),
+        )
+    })?;
     let fingerprint = format!("SHA256:{}", base64_encode(digest, false));
     let key_type = key_type_name(key_type).unwrap_or("unknown").to_string();
 
@@ -231,11 +265,17 @@ pub fn verify_host_key(session: &Session, host: &str, port: u16) -> Result<(), C
     match info.status {
         HostKeyStatus::Trusted => Ok(()),
         HostKeyStatus::Unknown => {
-            log::warn!("unknown host key: host={host}:{port} fp={}", info.fingerprint);
+            log::warn!(
+                "unknown host key: host={host}:{port} fp={}",
+                info.fingerprint
+            );
             Err(ConnectError::HostKeyUnknown(info.fingerprint))
         }
         HostKeyStatus::Changed => {
-            log::error!("HOST KEY CHANGED: host={host}:{port} fp={}", info.fingerprint);
+            log::error!(
+                "HOST KEY CHANGED: host={host}:{port} fp={}",
+                info.fingerprint
+            );
             Err(ConnectError::HostKeyChanged(info.fingerprint))
         }
     }
@@ -274,10 +314,16 @@ pub fn trust_host_key(
         HostKeyStatus::Unknown => {}
     }
 
-    let (key, key_type) = session
-        .host_key()
-        .ok_or_else(|| crate::tr!("服务器未提供主机密钥", "The server did not provide a host key").to_string())?;
-    let type_name = key_type_name(key_type).ok_or_else(|| crate::tr!("不支持的主机密钥类型", "Unsupported host key type").to_string())?;
+    let (key, key_type) = session.host_key().ok_or_else(|| {
+        crate::tr!(
+            "服务器未提供主机密钥",
+            "The server did not provide a host key"
+        )
+        .to_string()
+    })?;
+    let type_name = key_type_name(key_type).ok_or_else(|| {
+        crate::tr!("不支持的主机密钥类型", "Unsupported host key type").to_string()
+    })?;
     let line = known_hosts_line(host, port, type_name, key);
 
     let path = app_known_hosts_path();
@@ -289,15 +335,31 @@ pub fn trust_host_key(
         .append(true)
         .mode(KNOWN_HOSTS_FILE_MODE)
         .open(&path)
-        .map_err(|e| crate::tr!(format!("写入 known_hosts 失败: {e}"), format!("Failed to write known_hosts: {e}")))?;
+        .map_err(|e| {
+            crate::tr!(
+                format!("写入 known_hosts 失败: {e}"),
+                format!("Failed to write known_hosts: {e}")
+            )
+        })?;
     file.write_all(line.as_bytes())
         .and_then(|_| file.sync_all())
-        .map_err(|e| crate::tr!(format!("写入 known_hosts 失败: {e}"), format!("Failed to write known_hosts: {e}")))?;
+        .map_err(|e| {
+            crate::tr!(
+                format!("写入 known_hosts 失败: {e}"),
+                format!("Failed to write known_hosts: {e}")
+            )
+        })?;
     crate::activity::success(
         crate::activity::Category::HostKey,
         crate::tr!(
-            format!("已信任 {host}:{port} 的指纹 {type_name} {}", info.fingerprint),
-            format!("Trusted host key fingerprint for {host}:{port}: {type_name} {}", info.fingerprint)
+            format!(
+                "已信任 {host}:{port} 的指纹 {type_name} {}",
+                info.fingerprint
+            ),
+            format!(
+                "Trusted host key fingerprint for {host}:{port}: {type_name} {}",
+                info.fingerprint
+            )
         ),
     );
     Ok(())
@@ -344,11 +406,24 @@ mod tests {
                 .unwrap();
         }
 
-        let check = |host: &str, port: u16, key: &[u8]| check_known_host(&known_hosts, host, port, key);
-        assert!(matches!(check("example.com", 22, &trusted), CheckResult::Match));
-        assert!(matches!(check("example.com", 22, &other), CheckResult::Mismatch));
-        assert!(matches!(check("unknown.example", 22, &trusted), CheckResult::NotFound));
-        assert!(matches!(check("10.0.0.1", 2222, &trusted), CheckResult::Match));
+        let check =
+            |host: &str, port: u16, key: &[u8]| check_known_host(&known_hosts, host, port, key);
+        assert!(matches!(
+            check("example.com", 22, &trusted),
+            CheckResult::Match
+        ));
+        assert!(matches!(
+            check("example.com", 22, &other),
+            CheckResult::Mismatch
+        ));
+        assert!(matches!(
+            check("unknown.example", 22, &trusted),
+            CheckResult::NotFound
+        ));
+        assert!(matches!(
+            check("10.0.0.1", 2222, &trusted),
+            CheckResult::Match
+        ));
     }
 
     /// 同一主机名的非默认端口没有记录时：裸主机名的记录匹配就信任，不匹配只算「未知」，
@@ -360,20 +435,38 @@ mod tests {
         let other = ed25519_blob(2);
         let line = known_hosts_line("example.com", 22, "ssh-ed25519", &trusted);
         let known_hosts = load_lines(&session, [line.trim_end()]).unwrap();
-        assert!(matches!(check_known_host(&known_hosts, "example.com", 2222, &other), CheckResult::NotFound));
-        assert!(matches!(check_known_host(&known_hosts, "example.com", 2222, &trusted), CheckResult::Match));
-        assert!(matches!(check_known_host(&known_hosts, "example.com", 22, &other), CheckResult::Mismatch));
+        assert!(matches!(
+            check_known_host(&known_hosts, "example.com", 2222, &other),
+            CheckResult::NotFound
+        ));
+        assert!(matches!(
+            check_known_host(&known_hosts, "example.com", 2222, &trusted),
+            CheckResult::Match
+        ));
+        assert!(matches!(
+            check_known_host(&known_hosts, "example.com", 22, &other),
+            CheckResult::Mismatch
+        ));
     }
 
     #[test]
     fn known_key_type_is_negotiated_first() {
         let session = Session::new().unwrap();
         // 密钥内容在这里无关紧要，只看类型字段。
-        let rsa_line = format!("example.com ssh-rsa {}", base64_encode(&ed25519_blob(3), true));
+        let rsa_line = format!(
+            "example.com ssh-rsa {}",
+            base64_encode(&ed25519_blob(3), true)
+        );
         let lines = vec![rsa_line];
         let order = preferred_host_key_algorithms(&session, &lines, "example.com", 22).unwrap();
-        assert!(order.starts_with("rsa-sha2-512,rsa-sha2-256,ssh-rsa,ssh-ed25519"), "{order}");
-        assert_eq!(preferred_host_key_algorithms(&session, &lines, "other.example", 22), None);
+        assert!(
+            order.starts_with("rsa-sha2-512,rsa-sha2-256,ssh-rsa,ssh-ed25519"),
+            "{order}"
+        );
+        assert_eq!(
+            preferred_host_key_algorithms(&session, &lines, "other.example", 22),
+            None
+        );
     }
 
     #[test]

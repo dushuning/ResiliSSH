@@ -1,4 +1,4 @@
-use serde::{Serialize};
+use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
 
@@ -31,7 +31,9 @@ pub fn resolve_host(alias: &str) -> Result<Option<SshHostEntry>, String> {
 }
 
 fn ssh_config_path() -> Result<PathBuf, String> {
-    let home = dirs::home_dir().ok_or_else(|| crate::tr!("无法定位用户主目录", "Cannot locate the home directory").to_string())?;
+    let home = dirs::home_dir().ok_or_else(|| {
+        crate::tr!("无法定位用户主目录", "Cannot locate the home directory").to_string()
+    })?;
     Ok(home.join(".ssh").join("config"))
 }
 
@@ -55,7 +57,11 @@ fn last_jump_hop(value: &str) -> Option<String> {
     if value.eq_ignore_ascii_case("none") {
         return None;
     }
-    value.rsplit(',').map(str::trim).find(|hop| !hop.is_empty()).map(str::to_string)
+    value
+        .rsplit(',')
+        .map(str::trim)
+        .find(|hop| !hop.is_empty())
+        .map(str::to_string)
 }
 
 /// 一个 `Host` 块：适用的主机名模式，以及块里出现的选项（同一选项只记第一次出现的值）。
@@ -81,12 +87,17 @@ fn split_option(raw_line: &str) -> Option<(String, String)> {
     }
     let key_end = line.find(|c: char| c.is_whitespace() || c == '=')?;
     let keyword = line[..key_end].to_ascii_lowercase();
-    let value = line[key_end..].trim_start_matches(|c: char| c.is_whitespace() || c == '=').trim();
+    let value = line[key_end..]
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '=')
+        .trim();
     (!keyword.is_empty() && !value.is_empty()).then(|| (keyword, value.to_string()))
 }
 
 fn unquote(value: &str) -> &str {
-    value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value)
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value)
 }
 
 /// ssh_config 的通配：`*` 匹配任意多个字符，`?` 匹配一个字符。
@@ -99,14 +110,20 @@ fn pattern_matches(pattern: &str, host: &str) -> bool {
             Some((c, rest)) => host.first() == Some(c) && matches(rest, &host[1..]),
         }
     }
-    matches(&pattern.chars().collect::<Vec<_>>(), &host.chars().collect::<Vec<_>>())
+    matches(
+        &pattern.chars().collect::<Vec<_>>(),
+        &host.chars().collect::<Vec<_>>(),
+    )
 }
 
 impl HostBlock {
     /// 这个块是否适用于某个主机别名：至少命中一个模式，且没有命中任何 `!` 开头的排除模式。
     fn applies_to(&self, alias: &str) -> bool {
-        let (negated, positive): (Vec<&str>, Vec<&str>) =
-            self.patterns.iter().map(String::as_str).partition(|p| p.starts_with('!'));
+        let (negated, positive): (Vec<&str>, Vec<&str>) = self
+            .patterns
+            .iter()
+            .map(String::as_str)
+            .partition(|p| p.starts_with('!'));
         positive.iter().any(|p| pattern_matches(p, alias))
             && !negated.iter().any(|p| pattern_matches(&p[1..], alias))
     }
@@ -121,24 +138,37 @@ fn is_concrete(pattern: &str) -> bool {
 /// （多个 IdentityFile 时 ssh 也是从第一个开始试）。`Match` 块的条件无法在这里求值，整块跳过。
 fn parse_ssh_config(content: &str) -> Vec<SshHostEntry> {
     // 第一个 Host 之前的选项对所有主机生效，等同于放在一个 `Host *` 块里。
-    let mut blocks = vec![HostBlock { patterns: vec!["*".into()], ..Default::default() }];
+    let mut blocks = vec![HostBlock {
+        patterns: vec!["*".into()],
+        ..Default::default()
+    }];
     let mut in_match_block = false;
     for (keyword, value) in content.lines().filter_map(split_option) {
         match keyword.as_str() {
             "host" => {
                 in_match_block = false;
-                let patterns = value.split_whitespace().map(|p| unquote(p).to_string()).collect();
-                blocks.push(HostBlock { patterns, ..Default::default() });
+                let patterns = value
+                    .split_whitespace()
+                    .map(|p| unquote(p).to_string())
+                    .collect();
+                blocks.push(HostBlock {
+                    patterns,
+                    ..Default::default()
+                });
             }
             "match" => in_match_block = true,
             _ if in_match_block => {}
             _ => {
-                let Some(block) = blocks.last_mut() else { continue };
+                let Some(block) = blocks.last_mut() else {
+                    continue;
+                };
                 let value = unquote(&value);
                 match keyword.as_str() {
                     "hostname" => block.hostname.get_or_insert_with(|| value.to_string()),
                     "user" => block.user.get_or_insert_with(|| value.to_string()),
-                    "identityfile" => block.identity_file.get_or_insert_with(|| expand_home(value)),
+                    "identityfile" => block
+                        .identity_file
+                        .get_or_insert_with(|| expand_home(value)),
                     "proxyjump" => {
                         if block.proxy_jump.is_none() {
                             block.proxy_jump = last_jump_hop(value);
@@ -205,7 +235,11 @@ Host myserver
         assert_eq!(hosts[0].hostname.as_deref(), Some("192.168.1.10"));
         assert_eq!(hosts[0].user.as_deref(), Some("deploy"));
         assert_eq!(hosts[0].port, Some(2222));
-        assert!(hosts[0].identity_file.as_ref().unwrap().ends_with(".ssh/id_ed25519"));
+        assert!(hosts[0]
+            .identity_file
+            .as_ref()
+            .unwrap()
+            .ends_with(".ssh/id_ed25519"));
         assert_eq!(hosts[0].proxy_jump, None);
     }
 
@@ -233,11 +267,27 @@ Host *
   Port 22
 ";
         let hosts = parse_ssh_config(content);
-        let get = |alias: &str| hosts.iter().find(|h| h.alias == alias).unwrap_or_else(|| panic!("{alias} missing"));
-        assert_eq!(hosts.len(), 3, "web1, web2 and db; patterns and negations are not hosts");
+        let get = |alias: &str| {
+            hosts
+                .iter()
+                .find(|h| h.alias == alias)
+                .unwrap_or_else(|| panic!("{alias} missing"))
+        };
+        assert_eq!(
+            hosts.len(),
+            3,
+            "web1, web2 and db; patterns and negations are not hosts"
+        );
         // `Host a b` 是两台主机，共用同一组选项；Key=Value 与带引号的值都能读。
         assert_eq!(get("web2").hostname.as_deref(), Some("10.0.0.%h"));
-        assert!(get("web1").identity_file.as_deref().unwrap().ends_with("/.ssh/first key"), "first IdentityFile wins");
+        assert!(
+            get("web1")
+                .identity_file
+                .as_deref()
+                .unwrap()
+                .ends_with("/.ssh/first key"),
+            "first IdentityFile wins"
+        );
         // 文件开头的选项和 `Host *` 都是缺省值，先出现的优先。
         assert_eq!(get("web1").user.as_deref(), Some("early-default"));
         assert_eq!(get("web1").port, Some(22));
@@ -255,7 +305,8 @@ Host *
 
     #[test]
     fn proxy_jump_keeps_hop_nearest_to_target() {
-        let content = "Host app\n  HostName 10.0.0.5\n  ProxyJump ops@gate.example.com:2222,bastion\n\
+        let content =
+            "Host app\n  HostName 10.0.0.5\n  ProxyJump ops@gate.example.com:2222,bastion\n\
                        Host direct\n  ProxyJump none\n";
         let hosts = parse_ssh_config(content);
         assert_eq!(hosts[0].proxy_jump.as_deref(), Some("bastion"));

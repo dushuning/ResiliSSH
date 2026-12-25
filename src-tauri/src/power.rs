@@ -25,7 +25,10 @@ impl SleepGuard {
             .spawn();
         match spawned {
             Ok(child) => {
-                log::info!("preventing idle sleep during {reason} (caffeinate pid {})", child.id());
+                log::info!(
+                    "preventing idle sleep during {reason} (caffeinate pid {})",
+                    child.id()
+                );
                 Some(SleepGuard { child })
             }
             Err(e) => {
@@ -63,8 +66,14 @@ mod tests {
     fn guard_holds_caffeinate_until_dropped() {
         let guard = SleepGuard::acquire("test").expect("caffeinate should be available on macOS");
         let pid = guard.pid();
-        assert!(is_running(pid), "caffeinate should run while the guard is held");
+        assert!(
+            is_running(pid),
+            "caffeinate should run while the guard is held"
+        );
         drop(guard);
-        assert!(!is_running(pid), "caffeinate must be gone after the guard is dropped");
+        assert!(
+            !is_running(pid),
+            "caffeinate must be gone after the guard is dropped"
+        );
     }
 }

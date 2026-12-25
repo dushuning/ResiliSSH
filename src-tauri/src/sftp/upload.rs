@@ -1,23 +1,23 @@
+use super::browse::join_remote_path;
+use super::client::{
+    connect_session, hurry_failed_session, is_responsive, is_sftp_not_found, keepalive_while_idle,
+    AbortHandles, AbortUnlessDone, ConnectError, ConnectionConfig,
+};
 #[cfg(test)]
 use super::errors::is_permanent_sftp_error;
-use super::transfer_common::{
-    align_down, bounded_read_len, current_retry_count, effective_verified_bytes, ensure_not_cancelled,
-    increment_retry_count, sha256_bytes, sha256_local_file, sha256_remote_file,
-    should_skip_full_file_hash, sleep_backoff, TransferCheckpoint, TransferError, CHUNK_SIZE,
-    HASH_READ_BUFFER_SIZE, hex_encode,
-};
-use super::client::{
-    connect_session, is_sftp_not_found, hurry_failed_session, is_responsive, keepalive_while_idle, AbortHandles, AbortUnlessDone, ConnectError,
-    ConnectionConfig,
-};
 use super::plan::{
-    effective_connections, watch_for_stalls, Claim, PlanStatus, RangeSet, TransferPlan, DELTA_MIN_BYTES,
-    PIECE_BYTES,
+    effective_connections, watch_for_stalls, Claim, PlanStatus, RangeSet, TransferPlan,
+    DELTA_MIN_BYTES, PIECE_BYTES,
 };
-use super::remote_hash::{remote_block_hashes, remote_copy, remote_file_sha256, BlockHasher};
-use super::browse::join_remote_path;
 use super::pool;
 use super::preflight::shell_quote;
+use super::remote_hash::{remote_block_hashes, remote_copy, remote_file_sha256, BlockHasher};
+use super::transfer_common::{
+    align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
+    ensure_not_cancelled, hex_encode, increment_retry_count, sha256_bytes, sha256_local_file,
+    sha256_remote_file, should_skip_full_file_hash, sleep_backoff, TransferCheckpoint,
+    TransferError, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
+};
 pub use super::transfer_common::{is_staging_file, staging_path};
 use crate::checkpoint::{save_checkpoint, CheckpointStatus, UploadCheckpoint};
 use crate::retry::{whole_seconds, Backoff};
@@ -78,11 +78,22 @@ pub struct UploadCallbacks {
 pub enum UploadError {
     Cancelled,
     InvalidRemotePath(String),
-    RemoteLargerThanLocal { remote: u64, local: u64 },
-    ResumeBoundaryMismatch { offset: u64 },
-    SizeMismatch { local: u64, remote: u64 },
+    RemoteLargerThanLocal {
+        remote: u64,
+        local: u64,
+    },
+    ResumeBoundaryMismatch {
+        offset: u64,
+    },
+    SizeMismatch {
+        local: u64,
+        remote: u64,
+    },
     HashMismatch,
-    ChunkVerifyMismatch { offset: u64, len: u64 },
+    ChunkVerifyMismatch {
+        offset: u64,
+        len: u64,
+    },
     LocalIo(String),
     /// 本地文件在传输途中被改写：已传的部分和后传的部分来自不同版本，结果不可信。
     LocalFileChanged,
@@ -163,8 +174,12 @@ impl TransferError for UploadError {
     fn sftp(detail: String) -> Self {
         UploadError::Sftp(detail)
     }
-    fn protocol(error: ssh2::Error) -> Self { Self::SftpProtocol(error) }
-    fn remote_io(error: std::io::Error) -> Self { Self::RemoteIo(error) }
+    fn protocol(error: ssh2::Error) -> Self {
+        Self::SftpProtocol(error)
+    }
+    fn remote_io(error: std::io::Error) -> Self {
+        Self::RemoteIo(error)
+    }
     fn local_io(detail: String) -> Self {
         UploadError::LocalIo(detail)
     }
@@ -218,9 +233,11 @@ fn append_local_filename(dir_path: &str, local_path: &Path) -> Result<String, Up
     let file_name = local_path
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| UploadError::InvalidRemotePath(
+        .ok_or_else(|| {
+            UploadError::InvalidRemotePath(
                 crate::tr!("无法读取本地文件名", "Cannot read the local file name").into(),
-            ))?;
+            )
+        })?;
     Ok(format!("{dir_path}{file_name}"))
 }
 
@@ -367,13 +384,14 @@ pub fn remote_parent_status(sftp: &Sftp, remote_file: &str) -> Option<String> {
     ))
 }
 
-
 /// 权限位（含 setuid/setgid/sticky），不含文件类型位。
 const PERMISSION_BITS: u32 = 0o7777;
 
 /// 大小只是快速排除条件；回复丢失后的提交结果必须由内容校验确认。
 fn already_promoted(
-    sftp: &Sftp, final_path: &str, size: u64,
+    sftp: &Sftp,
+    final_path: &str,
+    size: u64,
     verify_committed: &impl Fn() -> Result<bool, UploadError>,
 ) -> Result<bool, UploadError> {
     match sftp.stat(Path::new(final_path)) {
@@ -427,8 +445,19 @@ pub(crate) fn promote_staged_file(
         )));
     }
     // 覆盖已有文件时沿用它的权限（如脚本的可执行位），否则替换后会变成新建文件的默认权限。
-    if let Some(mode) = existing.as_ref().and_then(|st| st.perm).map(|perm| perm & PERMISSION_BITS) {
-        let attrs = FileStat { size: None, uid: None, gid: None, perm: Some(mode), atime: None, mtime: None };
+    if let Some(mode) = existing
+        .as_ref()
+        .and_then(|st| st.perm)
+        .map(|perm| perm & PERMISSION_BITS)
+    {
+        let attrs = FileStat {
+            size: None,
+            uid: None,
+            gid: None,
+            perm: Some(mode),
+            atime: None,
+            mtime: None,
+        };
         if let Err(e) = sftp.setstat(Path::new(part), attrs) {
             log::warn!("cannot copy permissions {mode:o} from {final_path} to staged file: {e}");
             on_permission_warning();
@@ -450,12 +479,19 @@ pub(crate) fn promote_staged_file(
     // mv 失败也可能是「其实已执行成功、只是结果没传回来」：此时再删目标就会删掉新文件。
     match sftp.stat(Path::new(part)) {
         Ok(_) => {}
-        Err(e) if is_sftp_not_found(&e) && already_promoted(&sftp, final_path, size, &verify_committed)? => return Ok(()),
+        Err(e)
+            if is_sftp_not_found(&e)
+                && already_promoted(&sftp, final_path, size, &verify_committed)? =>
+        {
+            return Ok(())
+        }
         Err(e) => return Err(UploadError::SftpProtocol(e)),
     }
     // ssh2 的 ATOMIC 标记只是偏好而非保证。不能退回 unlink + rename：
     // 删除后断线会丢失旧正式文件。保留两份文件，让用户更换目标或启用安全替换能力。
-    log::error!("safe_replace_unavailable target={final_path} staging={part}; preserving both files");
+    log::error!(
+        "safe_replace_unavailable target={final_path} staging={part}; preserving both files"
+    );
     Err(UploadError::InvalidRemotePath(crate::tr!(
         "无法安全替换已有文件：服务器不允许原子替换命令。旧文件和已校验的临时文件均已保留，请使用新的目标文件名，或联系管理员启用安全替换。",
         "Cannot safely replace the existing file: the server does not allow atomic replacement. The original and verified staging file are preserved. Use a new destination name or ask the administrator to enable safe replacement."
@@ -464,8 +500,14 @@ pub(crate) fn promote_staged_file(
 
 fn replace_with_mv(session: &Session, part: &str, final_path: &str) -> bool {
     // 合并 stderr：失败原因（如 Permission denied）只出现在 stderr 上，不合并日志里就是空的。
-    let command = format!("mv -f -- {} {} 2>&1", shell_quote(part), shell_quote(final_path));
-    let Ok(mut channel) = session.channel_session() else { return false };
+    let command = format!(
+        "mv -f -- {} {} 2>&1",
+        shell_quote(part),
+        shell_quote(final_path)
+    );
+    let Ok(mut channel) = session.channel_session() else {
+        return false;
+    };
     if channel.exec(&command).is_err() {
         return false;
     }
@@ -515,7 +557,10 @@ impl UploadShared<'_> {
 
     /// 一轮数据已写入（并按当前模式校验过）：记入断点并落盘。
     fn complete_range(&self, offset: u64, len: u64, read_back: bool) -> Result<(), UploadError> {
-        let mut cp = self.checkpoint.lock().map_err(|e| UploadError::Sftp(e.to_string()))?;
+        let mut cp = self
+            .checkpoint
+            .lock()
+            .map_err(|e| UploadError::Sftp(e.to_string()))?;
         cp.done_ranges.insert(offset, offset + len);
         let total = cp.done_ranges.total();
         cp.uploaded_bytes = total;
@@ -525,7 +570,10 @@ impl UploadShared<'_> {
     }
 
     fn transferred(&self) -> u64 {
-        self.checkpoint.lock().map(|cp| cp.uploaded_bytes).unwrap_or(0)
+        self.checkpoint
+            .lock()
+            .map(|cp| cp.uploaded_bytes)
+            .unwrap_or(0)
     }
 }
 
@@ -571,7 +619,9 @@ pub fn upload_with_resume(
     let local_size = started_fingerprint.0;
 
     let staged = {
-        let mut cp = checkpoint.lock().map_err(|e| UploadError::Sftp(e.to_string()))?;
+        let mut cp = checkpoint
+            .lock()
+            .map_err(|e| UploadError::Sftp(e.to_string()))?;
         cp.file_size = local_size;
         cp.remote_path = resolved_remote_path.clone();
         cp.status = CheckpointStatus::InProgress;
@@ -610,8 +660,14 @@ pub fn upload_with_resume(
             let shared = &shared;
             scope.spawn(move || watch_for_stalls(&shared.plan, shared.aborts, watch_stopped));
         }
-        let result =
-            lead_loop(&config, &shared, &resolved_remote_path, staged, started_fingerprint, &force_overwrite);
+        let result = lead_loop(
+            &config,
+            &shared,
+            &resolved_remote_path,
+            staged,
+            started_fingerprint,
+            &force_overwrite,
+        );
         drop(stop_watch);
         shared.plan.finish();
         // 无论成败都打断还登记着的连接（成功时主连接已交还连接池、不在其中，剩下的只有辅助连接）：
@@ -630,10 +686,17 @@ fn lead_loop(
     started_fingerprint: (u64, Option<std::time::SystemTime>),
     force_overwrite: &AtomicBool,
 ) -> Result<(), UploadError> {
-    let (checkpoint, callbacks, local_size) = (shared.checkpoint, shared.callbacks, shared.local_size);
+    let (checkpoint, callbacks, local_size) =
+        (shared.checkpoint, shared.callbacks, shared.local_size);
     // 临时文件路径必须由「连接后解析出的最终目标」推出，不能用用户填的路径算：
     // 用户填的若是已存在的目录，临时文件会建到上一级，替换时被 mv 挪进目录里却报告成功。
-    let write_path_for = |final_path: &str| if staged { staging_path(final_path) } else { final_path.to_string() };
+    let write_path_for = |final_path: &str| {
+        if staged {
+            staging_path(final_path)
+        } else {
+            final_path.to_string()
+        }
+    };
     // 已校验通过、只差替换这一步时记下最终目标。替换失败（多为断网）时只重试替换，不重传数据。
     let mut verified_target: Option<String> = None;
     let mut backoff = Backoff::new();
@@ -691,51 +754,101 @@ fn lead_loop(
 
         let (active_session, connection) = session.as_ref().unwrap();
         let transfer_result = if let Some(final_path) = &verified_target {
-            (callbacks.on_progress)(local_size, local_size, "committing", current_retry_count(checkpoint));
-            promote_staged_file(active_session, &write_path_for(final_path), final_path, local_size, || {
-                // 仅在提交回复不明确时读回摘要；不能复用会删除校验失败目标的验证函数。
-                if local_fingerprint(shared.local_path)? != started_fingerprint {
-                    return Err(UploadError::LocalFileChanged);
-                }
-                let local_hash = sha256_local_file(active_session, shared.local_path, shared.cancel, checkpoint)?;
-                let sftp = active_session.sftp().map_err(UploadError::SftpProtocol)?;
-                let remote_hash = match remote_file_sha256(active_session, final_path, local_size, shared.cancel) {
-                    Some(hash) => hash,
-                    None => sha256_remote_file(&sftp, final_path, local_size, shared.cancel, checkpoint)?,
-                };
-                if local_fingerprint(shared.local_path)? != started_fingerprint {
-                    return Err(UploadError::LocalFileChanged);
-                }
-                Ok(local_hash == remote_hash)
-            }, || {
-                (callbacks.on_progress)(local_size, local_size, "permission_warning", current_retry_count(checkpoint));
-            }).map(|()| final_path.clone())
-        } else {
-            lead_transfer(active_session, shared, resolved_remote_path, staged, force_overwrite, &mut write_slice, *connection)
-                // 校验与传输放在同一个结果里：校验阶段的网络错误和传输中的一样，交给下面的重试分支
-                // 重连后再校验一次，而不是让一个已经传完的文件以失败告终。
-                .and_then(|final_path| {
-                    // 逐块校验只能证明「写进去的等于当时读到的」。文件若在途中被改写，各块来自不同版本，
-                    // 每一块都能通过校验，拼起来却不是任何一个版本；所以必须先确认源文件没变。
+            (callbacks.on_progress)(
+                local_size,
+                local_size,
+                "committing",
+                current_retry_count(checkpoint),
+            );
+            promote_staged_file(
+                active_session,
+                &write_path_for(final_path),
+                final_path,
+                local_size,
+                || {
+                    // 仅在提交回复不明确时读回摘要；不能复用会删除校验失败目标的验证函数。
                     if local_fingerprint(shared.local_path)? != started_fingerprint {
-                        log::error!("local file changed during upload: {}", shared.local_path.display());
                         return Err(UploadError::LocalFileChanged);
                     }
-                    if should_skip_full_file_hash(shared.strict, checkpoint, local_size)? {
-                        log::info!("all {local_size} bytes chunk-verified, skip full-file SHA-256");
-                    } else {
-                        (callbacks.on_progress)(local_size, local_size, "verifying", current_retry_count(checkpoint));
-                        verify_upload_integrity(
-                            active_session,
-                            shared.local_path,
-                            &write_path_for(&final_path),
+                    let local_hash = sha256_local_file(
+                        active_session,
+                        shared.local_path,
+                        shared.cancel,
+                        checkpoint,
+                    )?;
+                    let sftp = active_session.sftp().map_err(UploadError::SftpProtocol)?;
+                    let remote_hash = match remote_file_sha256(
+                        active_session,
+                        final_path,
+                        local_size,
+                        shared.cancel,
+                    ) {
+                        Some(hash) => hash,
+                        None => sha256_remote_file(
+                            &sftp,
+                            final_path,
                             local_size,
                             shared.cancel,
                             checkpoint,
-                        )?;
+                        )?,
+                    };
+                    if local_fingerprint(shared.local_path)? != started_fingerprint {
+                        return Err(UploadError::LocalFileChanged);
                     }
-                    Ok(final_path)
-                })
+                    Ok(local_hash == remote_hash)
+                },
+                || {
+                    (callbacks.on_progress)(
+                        local_size,
+                        local_size,
+                        "permission_warning",
+                        current_retry_count(checkpoint),
+                    );
+                },
+            )
+            .map(|()| final_path.clone())
+        } else {
+            lead_transfer(
+                active_session,
+                shared,
+                resolved_remote_path,
+                staged,
+                force_overwrite,
+                &mut write_slice,
+                *connection,
+            )
+            // 校验与传输放在同一个结果里：校验阶段的网络错误和传输中的一样，交给下面的重试分支
+            // 重连后再校验一次，而不是让一个已经传完的文件以失败告终。
+            .and_then(|final_path| {
+                // 逐块校验只能证明「写进去的等于当时读到的」。文件若在途中被改写，各块来自不同版本，
+                // 每一块都能通过校验，拼起来却不是任何一个版本；所以必须先确认源文件没变。
+                if local_fingerprint(shared.local_path)? != started_fingerprint {
+                    log::error!(
+                        "local file changed during upload: {}",
+                        shared.local_path.display()
+                    );
+                    return Err(UploadError::LocalFileChanged);
+                }
+                if should_skip_full_file_hash(shared.strict, checkpoint, local_size)? {
+                    log::info!("all {local_size} bytes chunk-verified, skip full-file SHA-256");
+                } else {
+                    (callbacks.on_progress)(
+                        local_size,
+                        local_size,
+                        "verifying",
+                        current_retry_count(checkpoint),
+                    );
+                    verify_upload_integrity(
+                        active_session,
+                        shared.local_path,
+                        &write_path_for(&final_path),
+                        local_size,
+                        shared.cancel,
+                        checkpoint,
+                    )?;
+                }
+                Ok(final_path)
+            })
         };
 
         match transfer_result {
@@ -745,7 +858,12 @@ fn lead_loop(
                 verified_target = Some(final_path);
             }
             Ok(_) => {
-                finish_upload(checkpoint, callbacks, local_size, current_retry_count(checkpoint))?;
+                finish_upload(
+                    checkpoint,
+                    callbacks,
+                    local_size,
+                    current_retry_count(checkpoint),
+                )?;
                 // 会话还完好：留给紧接着的下一步（批量中的下一个文件、传完后命令）复用。
                 if let Some((session, abort_id)) = session.take() {
                     if let Some(abort) = shared.aborts.remove(abort_id) {
@@ -755,7 +873,10 @@ fn lead_loop(
                 return Ok(());
             }
             Err(UploadError::Cancelled) => {
-                checkpoint.lock().map_err(|e| UploadError::Sftp(e.to_string()))?.status = CheckpointStatus::Failed;
+                checkpoint
+                    .lock()
+                    .map_err(|e| UploadError::Sftp(e.to_string()))?
+                    .status = CheckpointStatus::Failed;
                 return Err(UploadError::Cancelled);
             }
             Err(err) => {
@@ -763,8 +884,10 @@ fn lead_loop(
                     return Err(UploadError::Cancelled);
                 }
                 if is_permanent(&err) {
-                    checkpoint.lock().map_err(|e| UploadError::Sftp(e.to_string()))?.status =
-                        CheckpointStatus::Failed;
+                    checkpoint
+                        .lock()
+                        .map_err(|e| UploadError::Sftp(e.to_string()))?
+                        .status = CheckpointStatus::Failed;
                     return Err(err);
                 }
 
@@ -804,12 +927,24 @@ fn lead_transfer(
     let sftp = session.sftp().map_err(UploadError::SftpProtocol)?;
     // 在 sftp 之后声明：出错时先打断连接，sftp 的析构才不会在一条死连接上空等。
     let teardown = AbortUnlessDone::new(shared.aborts, session, connection);
-    let lock_target = || shared.target.lock().map_err(|e| UploadError::Sftp(e.to_string()));
+    let lock_target = || {
+        shared
+            .target
+            .lock()
+            .map_err(|e| UploadError::Sftp(e.to_string()))
+    };
     let existing = lock_target()?.clone();
     let (final_path, write_path) = match existing {
         Some(target) => target,
         None => {
-            let target = prepare_upload(session, &sftp, shared, resolved_remote_path, staged, force_overwrite)?;
+            let target = prepare_upload(
+                session,
+                &sftp,
+                shared,
+                resolved_remote_path,
+                staged,
+                force_overwrite,
+            )?;
             *lock_target()? = Some(target.clone());
             target
         }
@@ -822,11 +957,15 @@ fn lead_transfer(
 
     // 所有块都已完成：用路径 stat 核对最终大小。
     let final_size = sftp
-        .stat(Path::new(&write_path)).map_err(UploadError::SftpProtocol)?
+        .stat(Path::new(&write_path))
+        .map_err(UploadError::SftpProtocol)?
         .size
         .unwrap_or(0);
     if final_size != shared.local_size {
-        return Err(UploadError::SizeMismatch { local: shared.local_size, remote: final_size });
+        return Err(UploadError::SizeMismatch {
+            local: shared.local_size,
+            remote: final_size,
+        });
     }
     teardown.done();
     Ok(final_path)
@@ -843,7 +982,11 @@ fn prepare_upload(
     force_overwrite: &AtomicBool,
 ) -> Result<(String, String), UploadError> {
     let (checkpoint, local_size) = (shared.checkpoint, shared.local_size);
-    let lock = || checkpoint.lock().map_err(|e| UploadError::Sftp(e.to_string()));
+    let lock = || {
+        checkpoint
+            .lock()
+            .map_err(|e| UploadError::Sftp(e.to_string()))
+    };
 
     let final_path = resolve_upload_target(sftp, resolved_remote_path, shared.local_path)?;
     if final_path != resolved_remote_path {
@@ -853,7 +996,11 @@ fn prepare_upload(
         log::info!("resolved upload target: {final_path}");
     }
     ensure_remote_parent_directories(sftp, &final_path)?;
-    let write_path = if staged { staging_path(&final_path) } else { final_path.clone() };
+    let write_path = if staged {
+        staging_path(&final_path)
+    } else {
+        final_path.clone()
+    };
 
     // 只有「不存在」才视为没有数据；其他 stat 失败交给重试循环重连，
     // 否则一次超时就会把断点归零、把已传的数据清掉。
@@ -861,7 +1008,9 @@ fn prepare_upload(
     let asked = Instant::now();
     let stat_result = sftp.stat(Path::new(&write_path));
     let round_secs = round_secs_for(asked.elapsed());
-    shared.round_millis.store((round_secs * 1000.0) as u64, Ordering::Relaxed);
+    shared
+        .round_millis
+        .store((round_secs * 1000.0) as u64, Ordering::Relaxed);
     let remote_size = match stat_result {
         Ok(stat) => Some(stat.size.unwrap_or(0)),
         Err(e) if is_sftp_not_found(&e) => None,
@@ -872,10 +1021,17 @@ fn prepare_upload(
     };
 
     let force = force_overwrite.swap(false, Ordering::Relaxed);
-    let mut done = if force { RangeSet::default() } else { checkpoint_ranges(&*lock()?) };
+    let mut done = if force {
+        RangeSet::default()
+    } else {
+        checkpoint_ranges(&*lock()?)
+    };
     // 旧版断点直接写目标文件：目标比本地还大，说明它不是这次上传留下的，不能在上面接着写。
     if !staged && !force && remote_size.is_some_and(|size| size > local_size) {
-        return Err(UploadError::RemoteLargerThanLocal { remote: remote_size.unwrap_or(0), local: local_size });
+        return Err(UploadError::RemoteLargerThanLocal {
+            remote: remote_size.unwrap_or(0),
+            local: local_size,
+        });
     }
     // 远端实际没有那么多数据（文件被外部删改、断点过期）：超出的进度作废。
     done.truncate(remote_size.unwrap_or(0));
@@ -955,23 +1111,42 @@ fn seed_from_existing_target(
     info(
         Category::Transfer,
         crate::tr!(
-            format!("目标位置已有旧版本，正在比对哪些部分没有变化（{}）", format_bytes(blocks * CHUNK_SIZE)),
-            format!("An older version exists at the target; checking which parts are unchanged ({})", format_bytes(blocks * CHUNK_SIZE))
+            format!(
+                "目标位置已有旧版本，正在比对哪些部分没有变化（{}）",
+                format_bytes(blocks * CHUNK_SIZE)
+            ),
+            format!(
+                "An older version exists at the target; checking which parts are unchanged ({})",
+                format_bytes(blocks * CHUNK_SIZE)
+            )
         ),
     );
-    if !remote_copy(session, final_path, write_path, existing_size, shared.cancel, on_activity) {
+    if !remote_copy(
+        session,
+        final_path,
+        write_path,
+        existing_size,
+        shared.cancel,
+        on_activity,
+    ) {
         log::info!("server-side copy unavailable, uploading {final_path} in full");
         return nothing;
     }
-    let Some(remote_hashes) = remote_block_hashes(session, write_path, blocks, shared.cancel, on_activity) else {
+    let Some(remote_hashes) =
+        remote_block_hashes(session, write_path, blocks, shared.cancel, on_activity)
+    else {
         return nothing;
     };
     // 临时文件不能比新文件长：多出来的尾巴是旧版本的内容。
-    if existing_size > shared.local_size && truncate_remote_file(sftp, write_path, shared.local_size).is_err() {
+    if existing_size > shared.local_size
+        && truncate_remote_file(sftp, write_path, shared.local_size).is_err()
+    {
         return nothing;
     }
 
-    let Ok(mut local_file) = File::open(shared.local_path) else { return nothing };
+    let Ok(mut local_file) = File::open(shared.local_path) else {
+        return nothing;
+    };
     let mut buffer = vec![0_u8; CHUNK_SIZE as usize];
     let mut same = RangeSet::default();
     for (index, remote_hash) in remote_hashes.iter().enumerate() {
@@ -988,7 +1163,10 @@ fn seed_from_existing_target(
         Category::Transfer,
         crate::tr!(
             format!("{} 与旧版本相同，无需重传", format_bytes(same.total())),
-            format!("{} unchanged from the older version; no need to send it again", format_bytes(same.total()))
+            format!(
+                "{} unchanged from the older version; no need to send it again",
+                format_bytes(same.total())
+            )
         ),
     );
     same
@@ -1003,17 +1181,24 @@ fn verify_resume_boundaries(
     write_path: &str,
     done: &RangeSet,
 ) -> Result<(), UploadError> {
-    let mut local_file = File::open(shared.local_path).map_err(|e| UploadError::LocalIo(e.to_string()))?;
+    let mut local_file =
+        File::open(shared.local_path).map_err(|e| UploadError::LocalIo(e.to_string()))?;
     let mut remote_file = sftp
-        .open_mode(Path::new(write_path), OpenFlags::READ, 0, OpenType::File).map_err(UploadError::SftpProtocol)?;
+        .open_mode(Path::new(write_path), OpenFlags::READ, 0, OpenType::File)
+        .map_err(UploadError::SftpProtocol)?;
     let mut hasher = BlockHasher::start(session, write_path);
     let mut buffer = vec![0_u8; CHUNK_SIZE as usize];
     for &(_, end) in done.ranges() {
         let start = align_down(end - 1);
         let len = (end - start) as usize;
-        local_file.seek(SeekFrom::Start(start)).map_err(|e| UploadError::LocalIo(e.to_string()))?;
-        local_file.read_exact(&mut buffer[..len]).map_err(|e| UploadError::LocalIo(e.to_string()))?;
-        let remote_hash = remote_block_hash(&mut remote_file, &mut hasher, start, len as u64, shared)?;
+        local_file
+            .seek(SeekFrom::Start(start))
+            .map_err(|e| UploadError::LocalIo(e.to_string()))?;
+        local_file
+            .read_exact(&mut buffer[..len])
+            .map_err(|e| UploadError::LocalIo(e.to_string()))?;
+        let remote_hash =
+            remote_block_hash(&mut remote_file, &mut hasher, start, len as u64, shared)?;
         if sha256_bytes(&buffer[..len]) != remote_hash {
             return Err(UploadError::ResumeBoundaryMismatch { offset: end });
         }
@@ -1063,7 +1248,10 @@ fn verify_written_run(
         .collect();
     on_activity();
     let from_server = hasher.as_mut().and_then(|active| {
-        let ranges: Vec<(u64, u64)> = blocks.iter().map(|(start, bytes)| (*start, bytes.len() as u64)).collect();
+        let ranges: Vec<(u64, u64)> = blocks
+            .iter()
+            .map(|(start, bytes)| (*start, bytes.len() as u64))
+            .collect();
         match active.hash_many(&ranges, shared.cancel) {
             Ok(hashes) => Some(hashes),
             Err(e) => {
@@ -1088,7 +1276,9 @@ fn verify_written_run(
             // 问题（例如工具输出异常）把好数据判成坏的；确认是它的问题就不再用它。
             remote_hash = sha256_remote_handle_range(remote_file, *start, len, Some(on_activity))?;
             if local_hash == remote_hash {
-                log::warn!("remote block hasher disagreed with read-back at offset {start}; disabling it");
+                log::warn!(
+                    "remote block hasher disagreed with read-back at offset {start}; disabling it"
+                );
                 *hasher = None;
             }
         }
@@ -1098,9 +1288,15 @@ fn verify_written_run(
                 hex_encode(&local_hash),
                 hex_encode(&remote_hash)
             );
-            return Err(UploadError::ChunkVerifyMismatch { offset: *start, len });
+            return Err(UploadError::ChunkVerifyMismatch {
+                offset: *start,
+                len,
+            });
         }
-        log::debug!("chunk verified offset={start} len={len} hash={}", hex_encode(&local_hash));
+        log::debug!(
+            "chunk verified offset={start} len={len} hash={}",
+            hex_encode(&local_hash)
+        );
     }
     Ok(())
 }
@@ -1116,7 +1312,8 @@ fn pump_pieces(
     write_slice: &mut usize,
     connection: u64,
 ) -> Result<(), UploadError> {
-    let mut local_file = File::open(shared.local_path).map_err(|e| UploadError::LocalIo(e.to_string()))?;
+    let mut local_file =
+        File::open(shared.local_path).map_err(|e| UploadError::LocalIo(e.to_string()))?;
     let mut remote_file: Option<RemoteFile> = None;
     // 服务器端哈希进程按需启动（只有逐块校验才用得到），每个连接一个。
     let mut hasher: Option<BlockHasher> = None;
@@ -1138,7 +1335,11 @@ fn pump_pieces(
         {
             if !is_responsive(session) {
                 return Err(UploadError::Sftp(
-                    crate::tr!("连接在空闲期间已经失效", "The connection was lost while it was idle").into(),
+                    crate::tr!(
+                        "连接在空闲期间已经失效",
+                        "The connection was lost while it was idle"
+                    )
+                    .into(),
                 ));
             }
             idle_since = None;
@@ -1164,10 +1365,17 @@ fn pump_pieces(
             }
             let offset = piece.next;
             let run_len = run_length(*write_slice, piece.end - offset) as usize;
-            log::debug!("connection {connection}: writing {run_len} bytes at {offset} (slice {})", *write_slice);
+            log::debug!(
+                "connection {connection}: writing {run_len} bytes at {offset} (slice {})",
+                *write_slice
+            );
             let run = &mut run_buffer[..run_len];
-            local_file.seek(SeekFrom::Start(offset)).map_err(|e| UploadError::LocalIo(e.to_string()))?;
-            local_file.read_exact(run).map_err(|e| UploadError::LocalIo(e.to_string()))?;
+            local_file
+                .seek(SeekFrom::Start(offset))
+                .map_err(|e| UploadError::LocalIo(e.to_string()))?;
+            local_file
+                .read_exact(run)
+                .map_err(|e| UploadError::LocalIo(e.to_string()))?;
 
             let write_started = Instant::now();
             write_remote_chunk(remote, offset, run, *write_slice, |absolute| {
@@ -1177,8 +1385,8 @@ fn pump_pieces(
             // 每轮最多比上一轮翻一倍：一次测速偏高（刚连上、缓冲区还空）就直接跳到上限的话，
             // 下一轮可能一口气写出好几秒的数据，取消要等它写完才生效，断线时白传的也多。
             let round_secs = shared.round_millis.load(Ordering::Relaxed) as f64 / 1000.0;
-            *write_slice =
-                next_write_slice(run_len, write_started.elapsed(), round_secs).min(run_len * SLICE_GROWTH_LIMIT);
+            *write_slice = next_write_slice(run_len, write_started.elapsed(), round_secs)
+                .min(run_len * SLICE_GROWTH_LIMIT);
 
             let read_back = shared.strict.load(Ordering::Relaxed);
             if read_back {
@@ -1227,24 +1435,40 @@ fn helper_loop(config: &ConnectionConfig, shared: &UploadShared<'_>, index: usiz
             }
             PlanStatus::Work => {}
         }
-        let Some((_, write_path)) = shared.target.lock().ok().and_then(|target| target.clone()) else {
+        let Some((_, write_path)) = shared.target.lock().ok().and_then(|target| target.clone())
+        else {
             return;
         };
 
-        let result = connect_session(config).map_err(UploadError::Connect).and_then(|(session, abort)| {
-            let abort_id = shared.aborts.register(abort);
-            log::debug!("parallel upload thread {index} now uses connection {abort_id}");
-            let result = session.sftp().map_err(UploadError::SftpProtocol).and_then(|sftp| {
-                let result = pump_pieces(&session, &sftp, &write_path, shared, &mut write_slice, abort_id);
-                log::debug!("connection {abort_id}: pump returned (ok={})", result.is_ok());
+        let result = connect_session(config)
+            .map_err(UploadError::Connect)
+            .and_then(|(session, abort)| {
+                let abort_id = shared.aborts.register(abort);
+                log::debug!("parallel upload thread {index} now uses connection {abort_id}");
+                let result = session
+                    .sftp()
+                    .map_err(UploadError::SftpProtocol)
+                    .and_then(|sftp| {
+                        let result = pump_pieces(
+                            &session,
+                            &sftp,
+                            &write_path,
+                            shared,
+                            &mut write_slice,
+                            abort_id,
+                        );
+                        log::debug!(
+                            "connection {abort_id}: pump returned (ok={})",
+                            result.is_ok()
+                        );
+                        result
+                    });
+                log::debug!("connection {abort_id}: sftp channel released");
+                shared.aborts.remove(abort_id);
+                drop(session);
+                log::debug!("connection {abort_id}: session released");
                 result
             });
-            log::debug!("connection {abort_id}: sftp channel released");
-            shared.aborts.remove(abort_id);
-            drop(session);
-            log::debug!("connection {abort_id}: session released");
-            result
-        });
         match result {
             Ok(()) | Err(UploadError::Cancelled) => return,
             Err(err) if is_permanent(&err) => {
@@ -1259,7 +1483,9 @@ fn helper_loop(config: &ConnectionConfig, shared: &UploadShared<'_>, index: usiz
             Err(err) => {
                 let delay = backoff.next_delay_ms(shared.transferred());
                 write_slice = (write_slice / SLICE_SHRINK_ON_ERROR).max(MIN_WRITE_SLICE);
-                log::warn!("parallel upload thread {index} interrupted ({err}), retrying in {delay}ms");
+                log::warn!(
+                    "parallel upload thread {index} interrupted ({err}), retrying in {delay}ms"
+                );
                 if sleep_backoff::<UploadError>(shared.cancel, delay).is_err() {
                     return;
                 }
@@ -1275,7 +1501,9 @@ fn finish_upload(
     retry_count: u32,
 ) -> Result<(), UploadError> {
     {
-        let mut cp = checkpoint.lock().map_err(|e| UploadError::Sftp(e.to_string()))?;
+        let mut cp = checkpoint
+            .lock()
+            .map_err(|e| UploadError::Sftp(e.to_string()))?;
         cp.uploaded_bytes = local_size;
         cp.status = CheckpointStatus::Completed;
     }
@@ -1303,9 +1531,14 @@ fn verify_upload_integrity(
     };
     let remote_hash = match remote_result {
         Ok(hash) => hash,
-        Err(error @ (UploadError::Sftp(_) | UploadError::SftpProtocol(_) | UploadError::RemoteIo(_))) => {
+        Err(
+            error
+            @ (UploadError::Sftp(_) | UploadError::SftpProtocol(_) | UploadError::RemoteIo(_)),
+        ) => {
             log::warn!("full-file remote read failed during verify: {error}");
-            let mut cp = checkpoint.lock().map_err(|e| UploadError::Sftp(e.to_string()))?;
+            let mut cp = checkpoint
+                .lock()
+                .map_err(|e| UploadError::Sftp(e.to_string()))?;
             cp.failure_reason = Some("verify_read_failed".into());
             cp.status = CheckpointStatus::Failed;
             let _ = save_checkpoint(&cp);
@@ -1323,7 +1556,9 @@ fn verify_upload_integrity(
         );
         let _ = sftp.unlink(Path::new(remote_path));
         {
-            let mut cp = checkpoint.lock().map_err(|e| UploadError::Sftp(e.to_string()))?;
+            let mut cp = checkpoint
+                .lock()
+                .map_err(|e| UploadError::Sftp(e.to_string()))?;
             cp.uploaded_bytes = 0;
             cp.verified_bytes = 0;
             cp.done_ranges = RangeSet::default();
@@ -1400,15 +1635,29 @@ pub(super) fn log_resume_point(offset: u64, total: u64) {
         info(
             Category::Transfer,
             crate::tr!(
-                format!("从 {} 处续传（共 {}）", format_bytes(offset), format_bytes(total)),
-                format!("Resuming from {} (of {})", format_bytes(offset), format_bytes(total))
+                format!(
+                    "从 {} 处续传（共 {}）",
+                    format_bytes(offset),
+                    format_bytes(total)
+                ),
+                format!(
+                    "Resuming from {} (of {})",
+                    format_bytes(offset),
+                    format_bytes(total)
+                )
             ),
         );
     } else {
-        info(Category::Transfer, crate::tr!(
+        info(
+            Category::Transfer,
+            crate::tr!(
                 format!("从头开始传输，共 {}", format_bytes(total)),
-                format!("Starting transfer from the beginning, {} total", format_bytes(total))
-            ));
+                format!(
+                    "Starting transfer from the beginning, {} total",
+                    format_bytes(total)
+                )
+            ),
+        );
     }
 }
 
@@ -1423,7 +1672,8 @@ fn open_remote_for_upload(sftp: &Sftp, remote_path: &str) -> Result<RemoteFile, 
         OpenFlags::WRITE | OpenFlags::READ | OpenFlags::CREATE,
         NEW_FILE_MODE,
         OpenType::File,
-    ).map_err(UploadError::SftpProtocol)
+    )
+    .map_err(UploadError::SftpProtocol)
 }
 
 /// 根据上一轮的实测写入速度决定下一个分片的大小（取 2 的幂，避免尺寸频繁抖动）。
@@ -1435,7 +1685,9 @@ fn next_write_slice(bytes: usize, elapsed: std::time::Duration, round_secs: f64)
         return MAX_WRITE_SLICE;
     }
     let target = (bytes as f64 / secs * round_secs) as usize;
-    target.next_power_of_two().clamp(MIN_WRITE_SLICE, MAX_WRITE_SLICE)
+    target
+        .next_power_of_two()
+        .clamp(MIN_WRITE_SLICE, MAX_WRITE_SLICE)
 }
 
 fn write_remote_chunk<F: FnMut(u64)>(
@@ -1478,14 +1730,29 @@ mod tests {
     fn write_slice_adapts_to_measured_speed() {
         use std::time::Duration;
         // 快速链路：1 MB 只用 0.1 s → 用满上限，尽量多的数据在途。
-        assert_eq!(next_write_slice(1 << 20, Duration::from_millis(100), TARGET_SLICE_SECS), MAX_WRITE_SLICE);
+        assert_eq!(
+            next_write_slice(1 << 20, Duration::from_millis(100), TARGET_SLICE_SECS),
+            MAX_WRITE_SLICE
+        );
         // 约 300 KB/s：2 秒约 600 KB → 向上取 2 的幂，1 MB。
-        assert_eq!(next_write_slice(1 << 20, Duration::from_millis(3400), TARGET_SLICE_SECS), 1 << 20);
+        assert_eq!(
+            next_write_slice(1 << 20, Duration::from_millis(3400), TARGET_SLICE_SECS),
+            1 << 20
+        );
         // 弱网 20 KB/s：2 秒约 40 KB → 64 KB，进度仍然几秒刷新一次。
-        assert_eq!(next_write_slice(1 << 20, Duration::from_secs(50), TARGET_SLICE_SECS), 64 * 1024);
+        assert_eq!(
+            next_write_slice(1 << 20, Duration::from_secs(50), TARGET_SLICE_SECS),
+            64 * 1024
+        );
         // 每秒只有 1 KB 左右：退到下限，一个分片也只要十几秒，不会被当成卡死。
-        assert_eq!(next_write_slice(64 * 1024, Duration::from_secs(60), TARGET_SLICE_SECS), MIN_WRITE_SLICE);
-        assert_eq!(next_write_slice(1 << 20, Duration::ZERO, TARGET_SLICE_SECS), MAX_WRITE_SLICE);
+        assert_eq!(
+            next_write_slice(64 * 1024, Duration::from_secs(60), TARGET_SLICE_SECS),
+            MIN_WRITE_SLICE
+        );
+        assert_eq!(
+            next_write_slice(1 << 20, Duration::ZERO, TARGET_SLICE_SECS),
+            MAX_WRITE_SLICE
+        );
     }
 
     #[test]

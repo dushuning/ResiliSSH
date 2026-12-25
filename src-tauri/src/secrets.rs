@@ -39,18 +39,24 @@ fn remember(profile_id: &str, kind: SecretKind, value: Option<String>) {
 
 fn entry(profile_id: &str, kind: SecretKind) -> Result<Entry, String> {
     let account = format!("profile:{profile_id}:{}", kind.account_suffix());
-    Entry::new(KEYCHAIN_SERVICE, &account).map_err(|e| crate::tr!(format!("钥匙串不可用: {e}"), format!("Keychain unavailable: {e}")))
+    Entry::new(KEYCHAIN_SERVICE, &account).map_err(|e| {
+        crate::tr!(
+            format!("钥匙串不可用: {e}"),
+            format!("Keychain unavailable: {e}")
+        )
+    })
 }
 
 /// 写入钥匙串而不是 profiles.json：JSON 文件可被同机其他进程/用户读取，
 /// 而钥匙串条目受系统加密与访问控制保护。
 pub fn store_secret(profile_id: &str, kind: SecretKind, value: &str) -> Result<(), String> {
-    entry(profile_id, kind)?
-        .set_password(value)
-        .map_err(|e| {
-            log::error!("keychain write failed: profile={profile_id} kind={kind:?} err={e}");
-            crate::tr!(format!("写入钥匙串失败: {e}"), format!("Failed to write to Keychain: {e}"))
-        })?;
+    entry(profile_id, kind)?.set_password(value).map_err(|e| {
+        log::error!("keychain write failed: profile={profile_id} kind={kind:?} err={e}");
+        crate::tr!(
+            format!("写入钥匙串失败: {e}"),
+            format!("Failed to write to Keychain: {e}")
+        )
+    })?;
     remember(profile_id, kind, Some(value.to_string()));
     Ok(())
 }
@@ -82,7 +88,10 @@ pub fn read_secret(profile_id: &str, kind: SecretKind) -> Result<Option<String>,
         // 用户点了「拒绝」等错误不缓存：下次用户主动选择该服务器时允许再次请求授权。
         Err(e) => {
             log::warn!("keychain read failed: profile={profile_id} kind={kind:?} err={e}");
-            Err(crate::tr!(format!("无法读取钥匙串，请检查系统授权后重试：{e}"), format!("Could not read Keychain. Check system authorization and retry: {e}")))
+            Err(crate::tr!(
+                format!("无法读取钥匙串，请检查系统授权后重试：{e}"),
+                format!("Could not read Keychain. Check system authorization and retry: {e}")
+            ))
         }
     }
 }

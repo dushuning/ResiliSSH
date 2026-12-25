@@ -32,10 +32,18 @@ const FORWARD_PROHIBITED_MARKER: &str = "prohibited";
 
 /// 在跳板机上打开到 host:port 的转发，返回交给目标会话使用的本地 socket。
 /// `hop_fd` 是跳板机会话底层连接的一个副本，只用于 poll 等待可读/可写。
-pub fn open(hop: Session, hop_fd: OwnedFd, host: &str, port: u16) -> Result<UnixStream, ConnectError> {
+pub fn open(
+    hop: Session,
+    hop_fd: OwnedFd,
+    host: &str,
+    port: u16,
+) -> Result<UnixStream, ConnectError> {
     let channel = hop.channel_direct_tcpip(host, port, None).map_err(|e| {
         let detail = e.to_string();
-        if detail.to_ascii_lowercase().contains(FORWARD_PROHIBITED_MARKER) {
+        if detail
+            .to_ascii_lowercase()
+            .contains(FORWARD_PROHIBITED_MARKER)
+        {
             ConnectError::JumpForwardDenied(detail)
         } else {
             ConnectError::Tcp(crate::tr!(
@@ -135,7 +143,8 @@ fn pump(hop: Session, mut channel: Channel, mut local: UnixStream, hop_fd: Owned
         }
         // 目标会话已关闭、但待发缓冲还没写完（跳板机侧卡住）时，读端不会再被尝试，
         // 只能从 poll 的挂断标志得知，否则线程会一直等下去。
-        if wait_for_events(&hop, &hop_fd, &local, up.is_empty(), !down.is_empty()) && !up.is_empty() {
+        if wait_for_events(&hop, &hop_fd, &local, up.is_empty(), !down.is_empty()) && !up.is_empty()
+        {
             break "target session closed while data was pending".to_string();
         }
     };
@@ -181,8 +190,16 @@ fn wait_for_events(
         local_events |= libc::POLLOUT;
     }
     let mut fds = [
-        libc::pollfd { fd: hop_fd.as_raw_fd(), events: hop_events, revents: 0 },
-        libc::pollfd { fd: local.as_raw_fd(), events: local_events, revents: 0 },
+        libc::pollfd {
+            fd: hop_fd.as_raw_fd(),
+            events: hop_events,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: local.as_raw_fd(),
+            events: local_events,
+            revents: 0,
+        },
     ];
     // SAFETY: fds 是长度为 2 的有效 pollfd 数组，两个描述符在调用期间都由本线程持有、保持打开。
     let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, POLL_TIMEOUT_MS) };

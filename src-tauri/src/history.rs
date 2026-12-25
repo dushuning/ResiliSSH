@@ -46,12 +46,10 @@ fn default_direction() -> String {
     "upload".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct HistoryStore {
     entries: Vec<UploadHistoryEntry>,
 }
-
 
 fn load_store() -> Result<HistoryStore, String> {
     read_json_store(HISTORY_FILE)
@@ -166,7 +164,11 @@ pub fn record_batch(mut entry: UploadHistoryEntry) -> Result<(), String> {
 /// 超限时禁用整条历史的复用，不能只截断排除清单，否则被移除的文件会重新出现。
 fn limit_reusable_selection(batch: &mut BatchSummary) {
     if batch.roots.len() + batch.excluded.len() > MAX_BATCH_ROOTS {
-        log::info!("batch_history_reuse_disabled roots={} excluded={}", batch.roots.len(), batch.excluded.len());
+        log::info!(
+            "batch_history_reuse_disabled roots={} excluded={}",
+            batch.roots.len(),
+            batch.excluded.len()
+        );
         batch.roots.clear();
         batch.excluded.clear();
     }
@@ -181,7 +183,8 @@ mod tests {
         assert!(batch.excluded.is_empty());
         batch.excluded = vec!["/root/removed".into()];
         limit_reusable_selection(&mut batch);
-        let restored: BatchSummary = serde_json::from_value(serde_json::to_value(&batch).unwrap()).unwrap();
+        let restored: BatchSummary =
+            serde_json::from_value(serde_json::to_value(&batch).unwrap()).unwrap();
         assert_eq!(restored.excluded, batch.excluded);
         batch.excluded = vec!["/root/removed".into(); MAX_BATCH_ROOTS];
         limit_reusable_selection(&mut batch);

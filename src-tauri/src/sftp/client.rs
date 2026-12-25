@@ -55,7 +55,10 @@ pub enum ConnectError {
     /// 跳板机禁止端口转发（如 sshd 配置了 AllowTcpForwarding no）。
     JumpForwardDenied(String),
     /// 连接跳板机这一跳失败；保留原始错误，界面上要能看出是跳板机而不是目标服务器的问题。
-    Jump { hop: String, source: Box<ConnectError> },
+    Jump {
+        hop: String,
+        source: Box<ConnectError>,
+    },
 }
 
 impl std::fmt::Display for ConnectError {
@@ -186,13 +189,15 @@ pub(super) fn keepalive_while_idle(session: &Session) {
     disable_keepalive(session);
 }
 
-
 /// 域名可能解析出多个地址（IPv4/IPv6），逐个尝试，全部失败时报告最后一个错误。
 fn connect_with_timeout(host: &str, port: u16) -> Result<TcpStream, ConnectError> {
     let timeout = Duration::from_secs(TCP_CONNECT_TIMEOUT_SECS);
-    let addrs = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| ConnectError::Tcp(crate::tr!(format!("无法解析主机 {host}: {e}"), format!("Cannot resolve host {host}: {e}"))))?;
+    let addrs = (host, port).to_socket_addrs().map_err(|e| {
+        ConnectError::Tcp(crate::tr!(
+            format!("无法解析主机 {host}: {e}"),
+            format!("Cannot resolve host {host}: {e}")
+        ))
+    })?;
     let mut last_err = None;
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, timeout) {
@@ -203,9 +208,15 @@ fn connect_with_timeout(host: &str, port: u16) -> Result<TcpStream, ConnectError
             }
         }
     }
-    Err(ConnectError::Tcp(
-        last_err.map_or_else(|| crate::tr!(format!("主机 {host} 没有可用地址"), format!("Host {host} has no usable address")), |e| e.to_string()),
-    ))
+    Err(ConnectError::Tcp(last_err.map_or_else(
+        || {
+            crate::tr!(
+                format!("主机 {host} 没有可用地址"),
+                format!("Host {host} has no usable address")
+            )
+        },
+        |e| e.to_string(),
+    )))
 }
 
 /// 已完成 SSH 握手的会话及其底层连接。
@@ -218,7 +229,10 @@ struct Transport {
 }
 
 fn socket_error(e: std::io::Error) -> ConnectError {
-    ConnectError::Tcp(crate::tr!(format!("连接初始化失败: {e}"), format!("Socket setup failed: {e}")))
+    ConnectError::Tcp(crate::tr!(
+        format!("连接初始化失败: {e}"),
+        format!("Socket setup failed: {e}")
+    ))
 }
 
 /// libssh2 握手时会把连接切成非阻塞，socket 自身的读写超时对它不起作用；不设会话超时的话，
@@ -239,25 +253,48 @@ fn handshake_direct(host: &str, port: u16) -> Result<Transport, ConnectError> {
 
     let mut session = new_session(host, port)?;
     session.set_tcp_stream(tcp);
-    session.handshake().map_err(|e| ConnectError::Handshake(e.to_string()))?;
-    Ok(Transport { session, abort, poll_fd })
+    session
+        .handshake()
+        .map_err(|e| ConnectError::Handshake(e.to_string()))?;
+    Ok(Transport {
+        session,
+        abort,
+        poll_fd,
+    })
 }
 
 /// 先完整连上（含认证）跳板机，再经它的转发通道与目标做握手。跳板机出错时包装成 Jump，
 /// 让日志和界面指明是哪一跳的问题。
-fn handshake_via(jump: &ConnectionConfig, host: &str, port: u16) -> Result<Transport, ConnectError> {
-    let wrap = |source: ConnectError| ConnectError::Jump { hop: jump.endpoint(), source: Box::new(source) };
+fn handshake_via(
+    jump: &ConnectionConfig,
+    host: &str,
+    port: u16,
+) -> Result<Transport, ConnectError> {
+    let wrap = |source: ConnectError| ConnectError::Jump {
+        hop: jump.endpoint(),
+        source: Box::new(source),
+    };
     let (hop, _) = establish(jump).map_err(wrap)?;
     let stream = tunnel::open(hop.session, hop.poll_fd, host, port).map_err(wrap)?;
     let poll_fd = OwnedFd::from(stream.try_clone().map_err(socket_error)?);
 
     let mut session = new_session(host, port)?;
     session.set_tcp_stream(stream);
-    session.handshake().map_err(|e| ConnectError::Handshake(e.to_string()))?;
-    Ok(Transport { session, abort: hop.abort, poll_fd })
+    session
+        .handshake()
+        .map_err(|e| ConnectError::Handshake(e.to_string()))?;
+    Ok(Transport {
+        session,
+        abort: hop.abort,
+        poll_fd,
+    })
 }
 
-fn handshake(host: &str, port: u16, jump: Option<&ConnectionConfig>) -> Result<Transport, ConnectError> {
+fn handshake(
+    host: &str,
+    port: u16,
+    jump: Option<&ConnectionConfig>,
+) -> Result<Transport, ConnectError> {
     match jump {
         Some(jump) => handshake_via(jump, host, port),
         None => handshake_direct(host, port),
@@ -289,7 +326,9 @@ pub fn connect_session(config: &ConnectionConfig) -> Result<(Session, TcpStream)
                 match &via {
                     Some(via) => crate::tr!(
                         format!("已经跳板机 {via} 连接 {target} · 用时 {ms} ms · {auth_label}"),
-                        format!("Connected to {target} via jump host {via} · {ms} ms · {auth_label}")
+                        format!(
+                            "Connected to {target} via jump host {via} · {ms} ms · {auth_label}"
+                        )
                     ),
                     None => crate::tr!(
                         format!("已连接 {target} · 用时 {ms} ms · {auth_label}"),
@@ -350,14 +389,24 @@ fn establish(config: &ConnectionConfig) -> Result<(Transport, &'static str), Con
                 .map_err(auth_error)?;
             crate::tr!("密码认证", "password auth")
         }
-        AuthMethod::PrivateKey { key_path, passphrase } => {
-            authenticate_with_private_key(session, &config.username, key_path, passphrase.as_deref())?
-        }
+        AuthMethod::PrivateKey {
+            key_path,
+            passphrase,
+        } => authenticate_with_private_key(
+            session,
+            &config.username,
+            key_path,
+            passphrase.as_deref(),
+        )?,
     };
 
     if !session.authenticated() {
         return Err(ConnectError::AuthRejected(
-            crate::tr!("服务器拒绝了提供的凭据", "The server rejected the credentials").into(),
+            crate::tr!(
+                "服务器拒绝了提供的凭据",
+                "The server rejected the credentials"
+            )
+            .into(),
         ));
     }
 
@@ -432,7 +481,12 @@ pub(super) fn hurry_failed_session(session: &Session) {
 
 impl<'a> AbortUnlessDone<'a> {
     pub(super) fn new(aborts: &'a AbortHandles, session: &'a Session, connection: u64) -> Self {
-        Self { aborts, session, connection, done: false }
+        Self {
+            aborts,
+            session,
+            connection,
+            done: false,
+        }
     }
 
     /// 正常走完：连接完好，照常收尾。
@@ -444,7 +498,10 @@ impl<'a> AbortUnlessDone<'a> {
 impl Drop for AbortUnlessDone<'_> {
     fn drop(&mut self) {
         if !self.done {
-            log::debug!("connection {}: failed, aborting its socket before teardown", self.connection);
+            log::debug!(
+                "connection {}: failed, aborting its socket before teardown",
+                self.connection
+            );
             self.aborts.abort(self.connection);
             hurry_failed_session(self.session);
         }
@@ -467,7 +524,9 @@ impl AbortHandles {
 
     /// 登记一条连接，返回之后用来注销它的编号。
     pub fn register(&self, socket: TcpStream) -> u64 {
-        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.lock().push((id, socket));
         id
     }
@@ -494,7 +553,11 @@ impl AbortHandles {
 
     /// 各连接本机一侧的地址，用来判断网络切换后它们是否已经失效。
     pub fn local_addrs(&self) -> Vec<std::net::IpAddr> {
-        self.lock().iter().filter_map(|(_, socket)| socket.local_addr().ok()).map(|addr| addr.ip()).collect()
+        self.lock()
+            .iter()
+            .filter_map(|(_, socket)| socket.local_addr().ok())
+            .map(|addr| addr.ip())
+            .collect()
     }
 
     /// 当前登记的连接数（端到端测试用来确认并行确实发生）。
@@ -508,11 +571,18 @@ impl AbortHandles {
 pub fn test_connection(config: &ConnectionConfig) -> Result<String, ConnectError> {
     // 测试连接总是新建：用户要验证的正是「现在能不能连上」，复用旧会话会掩盖问题。
     let (session, abort) = connect_session(config)?;
-    let sftp = session
-        .sftp()
-        .map_err(|e| ConnectError::Handshake(crate::tr!(format!("SFTP 子系统不可用: {e}"), format!("SFTP subsystem unavailable: {e}"))))?;
-    sftp.stat(Path::new("."))
-        .map_err(|e| ConnectError::Handshake(crate::tr!(format!("SFTP 访问失败: {e}"), format!("SFTP access failed: {e}"))))?;
+    let sftp = session.sftp().map_err(|e| {
+        ConnectError::Handshake(crate::tr!(
+            format!("SFTP 子系统不可用: {e}"),
+            format!("SFTP subsystem unavailable: {e}")
+        ))
+    })?;
+    sftp.stat(Path::new(".")).map_err(|e| {
+        ConnectError::Handshake(crate::tr!(
+            format!("SFTP 访问失败: {e}"),
+            format!("SFTP access failed: {e}")
+        ))
+    })?;
     // 测试通过后用户多半紧接着就开始传输，把这条已认证的连接留给下一步用。
     drop(sftp);
     super::pool::release(config, session, abort);

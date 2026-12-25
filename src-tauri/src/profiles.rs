@@ -41,12 +41,10 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct ProfileStore {
     profiles: Vec<ConnectionProfile>,
 }
-
 
 fn load_store() -> Result<ProfileStore, String> {
     let mut store: ProfileStore = read_json_store(PROFILES_FILE)?;
@@ -71,7 +69,10 @@ fn migrate_plaintext_secrets(store: &mut ProfileStore) -> bool {
             };
             match store_secret(&profile.id, kind, value) {
                 Ok(()) => {
-                    log::info!("migrated plaintext {kind:?} to keychain: profile={}", profile.id);
+                    log::info!(
+                        "migrated plaintext {kind:?} to keychain: profile={}",
+                        profile.id
+                    );
                     *slot = None;
                     migrated = true;
                 }
@@ -164,13 +165,20 @@ fn validate_jump(
             .into());
         }
         let hop = profiles.iter().find(|p| p.id == id).ok_or_else(|| {
-            crate::tr!("所选的跳板机已不存在，请重新选择", "The selected jump host no longer exists; choose again").to_string()
+            crate::tr!(
+                "所选的跳板机已不存在，请重新选择",
+                "The selected jump host no longer exists; choose again"
+            )
+            .to_string()
         })?;
         seen.push(id.to_string());
         if seen.len() - 1 > crate::sftp::MAX_JUMP_HOPS {
             return Err(crate::tr!(
                 format!("跳板机最多 {} 级", crate::sftp::MAX_JUMP_HOPS),
-                format!("At most {} jump hosts are supported", crate::sftp::MAX_JUMP_HOPS)
+                format!(
+                    "At most {} jump hosts are supported",
+                    crate::sftp::MAX_JUMP_HOPS
+                )
             ));
         }
         next = hop.jump_profile_id.as_deref();
@@ -206,7 +214,11 @@ pub fn save_profile(request: SaveProfileRequest) -> Result<ConnectionProfile, St
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
             .ok_or_else(|| {
-                crate::tr!("私钥认证需要填写私钥路径", "Private key auth requires a private key path").to_string()
+                crate::tr!(
+                    "私钥认证需要填写私钥路径",
+                    "Private key auth requires a private key path"
+                )
+                .to_string()
             })?;
         if !std::path::Path::new(&crate::ssh_config::expand_home(key_path)).exists() {
             return Err(crate::tr!(
@@ -225,12 +237,18 @@ pub fn save_profile(request: SaveProfileRequest) -> Result<ConnectionProfile, St
                 .iter()
                 .find(|p| p.id == id)
                 .cloned()
-                .ok_or_else(|| crate::tr!("连接配置不存在", "Connection profile not found").to_string())?,
+                .ok_or_else(|| {
+                    crate::tr!("连接配置不存在", "Connection profile not found").to_string()
+                })?,
         ),
         None => None,
     };
     let editing_id = existing.as_ref().map(|p| p.id.as_str());
-    if store.profiles.iter().any(|p| p.name == name && Some(p.id.as_str()) != editing_id) {
+    if store
+        .profiles
+        .iter()
+        .any(|p| p.name == name && Some(p.id.as_str()) != editing_id)
+    {
         return Err(crate::tr!(
             format!("已有名为「{name}」的服务器，请换一个名称"),
             format!("A server named \"{name}\" already exists; choose a different name")
@@ -257,12 +275,16 @@ pub fn save_profile(request: SaveProfileRequest) -> Result<ConnectionProfile, St
     let uses_password = matches!(auth_kind, AuthKind::Password);
     let typed_password = non_empty(request.password).filter(|_| uses_password);
     let typed_passphrase = non_empty(request.key_passphrase).filter(|_| !uses_password);
-    let password = typed_password
-        .clone()
-        .or_else(|| uses_password.then(|| fallback(SecretKind::Password)).flatten());
-    let key_passphrase = typed_passphrase
-        .clone()
-        .or_else(|| (!uses_password).then(|| fallback(SecretKind::KeyPassphrase)).flatten());
+    let password = typed_password.clone().or_else(|| {
+        uses_password
+            .then(|| fallback(SecretKind::Password))
+            .flatten()
+    });
+    let key_passphrase = typed_passphrase.clone().or_else(|| {
+        (!uses_password)
+            .then(|| fallback(SecretKind::KeyPassphrase))
+            .flatten()
+    });
 
     // 只有要记住密码时才要求必须填写；不记住时允许先保存服务器，连接时再输入。
     if remember && matches!(auth_kind, AuthKind::Password) && password.is_none() {
@@ -289,13 +311,18 @@ pub fn save_profile(request: SaveProfileRequest) -> Result<ConnectionProfile, St
     // 三种情况：用户新输入了值 → 写入；不记住或这种认证方式用不到 → 删除旧条目
     // （「取消勾选」或换认证方式后旧密码不能残留）；沿用钥匙串里原有的值 → 不动它，
     // 原样重写一遍没有意义，还可能多弹一次系统授权框。
-    let sync_secret = |kind: SecretKind, typed: &Option<String>, effective: &Option<String>| match typed {
-        Some(value) if remember => persist_secret(&profile_id, kind, Some(value)),
-        _ if remember && effective.is_some() => Ok(()),
-        _ => persist_secret(&profile_id, kind, None),
-    };
+    let sync_secret =
+        |kind: SecretKind, typed: &Option<String>, effective: &Option<String>| match typed {
+            Some(value) if remember => persist_secret(&profile_id, kind, Some(value)),
+            _ if remember && effective.is_some() => Ok(()),
+            _ => persist_secret(&profile_id, kind, None),
+        };
     sync_secret(SecretKind::Password, &typed_password, &password)?;
-    sync_secret(SecretKind::KeyPassphrase, &typed_passphrase, &key_passphrase)?;
+    sync_secret(
+        SecretKind::KeyPassphrase,
+        &typed_passphrase,
+        &key_passphrase,
+    )?;
 
     let profile = ConnectionProfile {
         id: profile_id,
@@ -374,7 +401,9 @@ fn normalize_list(items: Vec<String>) -> Vec<String> {
 }
 
 /// 只更新收藏目录 / 常用命令，不触碰凭据：这些操作发生在传输页，不应要求重新输入密码。
-pub fn update_profile_extras(request: UpdateProfileExtrasRequest) -> Result<ConnectionProfile, String> {
+pub fn update_profile_extras(
+    request: UpdateProfileExtrasRequest,
+) -> Result<ConnectionProfile, String> {
     let _guard = lock_store()?;
     let mut store = load_store()?;
     let profile = store
@@ -440,7 +469,11 @@ mod tests {
 
     #[test]
     fn jump_chain_validation() {
-        let profiles = vec![profile("bastion", None), profile("mid", Some("bastion")), profile("app", Some("mid"))];
+        let profiles = vec![
+            profile("bastion", None),
+            profile("mid", Some("bastion")),
+            profile("app", Some("mid")),
+        ];
         assert!(validate_jump(&profiles, "new", None).is_ok());
         assert!(validate_jump(&profiles, "new", Some("mid")).is_ok());
         // 自己经由自己、或经由一台最终又经由自己的服务器，都是循环。

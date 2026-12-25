@@ -102,7 +102,13 @@ pub fn run_remote_command(
     mut on_line: impl FnMut(&str),
 ) -> Result<CommandOutcome, String> {
     let command = expand_template(template, ctx);
-    activity::info(Category::Command, crate::tr!(format!("开始执行：{command}"), format!("Running: {command}")));
+    activity::info(
+        Category::Command,
+        crate::tr!(
+            format!("开始执行：{command}"),
+            format!("Running: {command}")
+        ),
+    );
 
     // 传输刚结束时会话还留在池里，直接接着用，命令不必等一次新的握手。
     let (session, socket) = super::pool::acquire(config).map_err(|e| e.to_string())?;
@@ -113,12 +119,18 @@ pub fn run_remote_command(
     // 它带来的「读取提前超时」由下面的循环自己计时来消化。
     super::client::enable_keepalive(&session);
 
-    let mut channel = session
-        .channel_session()
-        .map_err(|e| crate::tr!(format!("无法打开命令通道: {e}"), format!("Cannot open command channel: {e}")))?;
-    channel
-        .exec(&wrap_for_exec(&command))
-        .map_err(|e| crate::tr!(format!("无法执行命令: {e}"), format!("Cannot run command: {e}")))?;
+    let mut channel = session.channel_session().map_err(|e| {
+        crate::tr!(
+            format!("无法打开命令通道: {e}"),
+            format!("Cannot open command channel: {e}")
+        )
+    })?;
+    channel.exec(&wrap_for_exec(&command)).map_err(|e| {
+        crate::tr!(
+            format!("无法执行命令: {e}"),
+            format!("Cannot run command: {e}")
+        )
+    })?;
 
     let mut tail: VecDeque<String> = VecDeque::with_capacity(OUTPUT_TAIL_LINES);
     let mut logged = 0_usize;
@@ -153,10 +165,18 @@ pub fn run_remote_command(
                 pending.extend_from_slice(&buffer[..n]);
                 while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
                     let line: Vec<u8> = pending.drain(..=pos).collect();
-                    emit(String::from_utf8_lossy(&line[..pos]).as_ref(), &mut tail, &mut logged);
+                    emit(
+                        String::from_utf8_lossy(&line[..pos]).as_ref(),
+                        &mut tail,
+                        &mut logged,
+                    );
                 }
                 if pending.len() > MAX_LINE_BYTES {
-                    emit(String::from_utf8_lossy(&pending).as_ref(), &mut tail, &mut logged);
+                    emit(
+                        String::from_utf8_lossy(&pending).as_ref(),
+                        &mut tail,
+                        &mut logged,
+                    );
                     pending.clear();
                 }
             }
@@ -182,14 +202,21 @@ pub fn run_remote_command(
         }
     }
     if !pending.is_empty() {
-        emit(String::from_utf8_lossy(&pending).as_ref(), &mut tail, &mut logged);
+        emit(
+            String::from_utf8_lossy(&pending).as_ref(),
+            &mut tail,
+            &mut logged,
+        );
     }
     if logged > MAX_LOGGED_LINES {
         activity::info(
             Category::Command,
             crate::tr!(
                 format!("…另有 {} 行输出未写入日志", logged - MAX_LOGGED_LINES),
-                format!("…{} more lines of output not logged", logged - MAX_LOGGED_LINES)
+                format!(
+                    "…{} more lines of output not logged",
+                    logged - MAX_LOGGED_LINES
+                )
             ),
         );
     }
@@ -201,11 +228,18 @@ pub fn run_remote_command(
         let _ = channel.wait_close();
         // 被信号结束的进程没有退出码，libssh2 此时给出的是默认值 0：不单独判断的话，
         // 一个被 kill 掉或崩溃的命令会被记成「执行成功」。
-        match channel.exit_signal().ok().and_then(|signal| signal.exit_signal) {
+        match channel
+            .exit_signal()
+            .ok()
+            .and_then(|signal| signal.exit_signal)
+        {
             Some(signal) => {
                 activity::error(
                     Category::Command,
-                    crate::tr!(format!("命令被信号 {signal} 终止"), format!("Command was terminated by signal {signal}")),
+                    crate::tr!(
+                        format!("命令被信号 {signal} 终止"),
+                        format!("Command was terminated by signal {signal}")
+                    ),
                 );
                 None
             }
@@ -226,22 +260,38 @@ pub fn run_remote_command(
 
 fn record_outcome(outcome: &CommandOutcome) {
     if outcome.cancelled {
-        activity::warn(Category::Command, crate::tr!(
+        activity::warn(
+            Category::Command,
+            crate::tr!(
                 "命令已取消（远端进程可能仍在运行）",
                 "Command cancelled (the remote process may still be running)"
-            ));
+            ),
+        );
     } else if outcome.timed_out {
         activity::error(Category::Command, crate::tr!(
                 format!("命令超过 {COMMAND_IDLE_TIMEOUT_MINUTES} 分钟没有任何输出，已停止等待"),
                 format!("Command produced no output for {COMMAND_IDLE_TIMEOUT_MINUTES} minutes; stopped waiting")
             ));
     } else if outcome.succeeded() {
-        activity::success(Category::Command, crate::tr!("命令执行成功（退出码 0）", "Command succeeded (exit code 0)"));
+        activity::success(
+            Category::Command,
+            crate::tr!(
+                "命令执行成功（退出码 0）",
+                "Command succeeded (exit code 0)"
+            ),
+        );
     } else {
-        let code = outcome
-            .exit_code
-            .map_or_else(|| crate::tr!("未知", "unknown").to_string(), |c| c.to_string());
-        activity::error(Category::Command, crate::tr!(format!("命令执行失败（退出码 {code}）"), format!("Command failed (exit code {code})")));
+        let code = outcome.exit_code.map_or_else(
+            || crate::tr!("未知", "unknown").to_string(),
+            |c| c.to_string(),
+        );
+        activity::error(
+            Category::Command,
+            crate::tr!(
+                format!("命令执行失败（退出码 {code}）"),
+                format!("Command failed (exit code {code})")
+            ),
+        );
     }
 }
 
@@ -266,7 +316,10 @@ mod tests {
 
     #[test]
     fn files_expand_to_separately_quoted_words() {
-        assert_eq!(expand_template("ls {files}", &ctx()), "ls 'a.jar' 'b c.jar'");
+        assert_eq!(
+            expand_template("ls {files}", &ctx()),
+            "ls 'a.jar' 'b c.jar'"
+        );
     }
 
     #[test]

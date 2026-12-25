@@ -142,7 +142,9 @@ pub fn ensure_not_cancelled<C: TransferCheckpoint>(
     Ok(())
 }
 
-pub fn increment_retry_count<C: TransferCheckpoint>(checkpoint: &Mutex<C>) -> Result<u32, C::Error> {
+pub fn increment_retry_count<C: TransferCheckpoint>(
+    checkpoint: &Mutex<C>,
+) -> Result<u32, C::Error> {
     let mut cp = checkpoint.lock().map_err(lock_error)?;
     let next = cp.retry_count().saturating_add(1);
     cp.set_retry_count(next);
@@ -173,7 +175,9 @@ pub fn should_skip_full_file_hash<C: TransferCheckpoint>(
         return Ok(false);
     }
     let cp = checkpoint.lock().map_err(lock_error)?;
-    Ok(cp.all_chunks_verified() && cp.verified_bytes() == file_size && cp.transferred_bytes() >= file_size)
+    Ok(cp.all_chunks_verified()
+        && cp.verified_bytes() == file_size
+        && cp.transferred_bytes() >= file_size)
 }
 
 /// 离开作用域时关掉 keepalive，包括中途出错或被取消提前返回的路径。
@@ -264,7 +268,10 @@ mod tests {
 
     #[test]
     fn staging_path_is_hidden_sibling() {
-        assert_eq!(staging_path("/opt/app/app.jar"), "/opt/app/.app.jar.resiliss-part");
+        assert_eq!(
+            staging_path("/opt/app/app.jar"),
+            "/opt/app/.app.jar.resiliss-part"
+        );
         assert_eq!(staging_path("app.jar"), ".app.jar.resiliss-part");
     }
 
@@ -310,11 +317,21 @@ mod tests {
         #[derive(Debug, PartialEq)]
         struct E(&'static str);
         impl TransferError for E {
-            fn cancelled() -> Self { E("cancelled") }
-            fn sftp(_: String) -> Self { E("sftp") }
-            fn protocol(_: ssh2::Error) -> Self { E("protocol") }
-            fn remote_io(_: std::io::Error) -> Self { E("remote_io") }
-            fn local_io(_: String) -> Self { E("io") }
+            fn cancelled() -> Self {
+                E("cancelled")
+            }
+            fn sftp(_: String) -> Self {
+                E("sftp")
+            }
+            fn protocol(_: ssh2::Error) -> Self {
+                E("protocol")
+            }
+            fn remote_io(_: std::io::Error) -> Self {
+                E("remote_io")
+            }
+            fn local_io(_: String) -> Self {
+                E("io")
+            }
         }
         let flag = AtomicBool::new(true);
         assert_eq!(sleep_backoff::<E>(&flag, 60_000), Err(E("cancelled")));

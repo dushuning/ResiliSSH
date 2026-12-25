@@ -53,7 +53,11 @@ pub struct RangeSet(Vec<(u64, u64)>);
 impl RangeSet {
     /// 文件开头连续的 `len` 字节已完成——旧版断点只记录了这一个数。
     pub fn prefix(len: u64) -> Self {
-        if len == 0 { Self::default() } else { Self(vec![(0, len)]) }
+        if len == 0 {
+            Self::default()
+        } else {
+            Self(vec![(0, len)])
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -218,8 +222,20 @@ impl<E> TransferPlan<E> {
                 state.in_flight += 1;
                 let id = state.next_piece_id;
                 state.next_piece_id += 1;
-                state.holders.insert(id, Holder { connection, last_progress: Instant::now() });
-                Claim::Piece(Piece { plan: self, id, next: start, end, partial: 0 })
+                state.holders.insert(
+                    id,
+                    Holder {
+                        connection,
+                        last_progress: Instant::now(),
+                    },
+                );
+                Claim::Piece(Piece {
+                    plan: self,
+                    id,
+                    next: start,
+                    end,
+                    partial: 0,
+                })
             }
             None if state.in_flight > 0 || !state.ready => Claim::Wait,
             None => Claim::Done,
@@ -327,9 +343,13 @@ impl<E> Piece<'_, E> {
     /// 当前块传到一半时更新平滑进度。
     pub fn set_partial(&mut self, bytes: u64) {
         if bytes >= self.partial {
-            self.plan.partial.fetch_add(bytes - self.partial, Ordering::Relaxed);
+            self.plan
+                .partial
+                .fetch_add(bytes - self.partial, Ordering::Relaxed);
         } else {
-            self.plan.partial.fetch_sub(self.partial - bytes, Ordering::Relaxed);
+            self.plan
+                .partial
+                .fetch_sub(self.partial - bytes, Ordering::Relaxed);
         }
         self.partial = bytes;
         if bytes > 0 {
@@ -407,15 +427,27 @@ mod tests {
     #[test]
     fn unfinished_part_of_a_piece_returns_to_the_queue() {
         let plan: TransferPlan<()> = TransferPlan::new();
-        assert!(matches!(plan.claim(0), Claim::Wait), "nothing to claim before the plan is ready");
+        assert!(
+            matches!(plan.claim(0), Claim::Wait),
+            "nothing to claim before the plan is ready"
+        );
         plan.start(&[(0, PIECE_BYTES + MB)]);
-        let Claim::Piece(mut first) = plan.claim(0) else { panic!("expected a piece") };
+        let Claim::Piece(mut first) = plan.claim(0) else {
+            panic!("expected a piece")
+        };
         assert_eq!((first.next, first.end), (0, PIECE_BYTES));
         first.advance(MB);
-        let Claim::Piece(second) = plan.claim(0) else { panic!("expected a piece") };
-        assert!(matches!(plan.claim(0), Claim::Wait), "others still hold pieces");
+        let Claim::Piece(second) = plan.claim(0) else {
+            panic!("expected a piece")
+        };
+        assert!(
+            matches!(plan.claim(0), Claim::Wait),
+            "others still hold pieces"
+        );
         drop(first);
-        let Claim::Piece(retry) = plan.claim(0) else { panic!("the rest of the dropped piece must come back") };
+        let Claim::Piece(retry) = plan.claim(0) else {
+            panic!("the rest of the dropped piece must come back")
+        };
         assert_eq!((retry.next, retry.end), (MB, PIECE_BYTES));
         let mut retry = retry;
         retry.next = retry.end;
@@ -430,25 +462,39 @@ mod tests {
     fn only_connections_without_progress_are_reported_as_stalled() {
         let plan: TransferPlan<()> = TransferPlan::new();
         plan.start(&[(0, 2 * PIECE_BYTES)]);
-        let Claim::Piece(mut busy) = plan.claim(7) else { panic!("expected a piece") };
-        let Claim::Piece(stuck) = plan.claim(9) else { panic!("expected a piece") };
+        let Claim::Piece(mut busy) = plan.claim(7) else {
+            panic!("expected a piece")
+        };
+        let Claim::Piece(stuck) = plan.claim(9) else {
+            panic!("expected a piece")
+        };
         std::thread::sleep(Duration::from_millis(30));
         busy.set_partial(MB);
         let threshold = Duration::from_millis(20);
         let stalled = TransferPlan::stalled_older_than(&mut plan.lock(), threshold);
-        assert_eq!(stalled, vec![9], "only the connection that made no progress");
+        assert_eq!(
+            stalled,
+            vec![9],
+            "only the connection that made no progress"
+        );
         // 报告过一次后重新计时，不会立刻再报。
         assert!(TransferPlan::stalled_older_than(&mut plan.lock(), threshold).is_empty());
         drop(stuck);
         drop(busy);
-        assert!(plan.lock().holders.is_empty(), "finished pieces are no longer tracked");
+        assert!(
+            plan.lock().holders.is_empty(),
+            "finished pieces are no longer tracked"
+        );
     }
 
     #[test]
     fn small_files_use_a_single_connection() {
         assert_eq!(effective_connections(4, PARALLEL_MIN_BYTES - 1), 1);
         assert_eq!(effective_connections(4, PARALLEL_MIN_BYTES), 4);
-        assert_eq!(effective_connections(64, PARALLEL_MIN_BYTES), MAX_CONNECTIONS);
+        assert_eq!(
+            effective_connections(64, PARALLEL_MIN_BYTES),
+            MAX_CONNECTIONS
+        );
         assert_eq!(effective_connections(0, PARALLEL_MIN_BYTES), 1);
     }
 }

@@ -50,14 +50,17 @@ fn is_comparable(address: &IpAddr) -> bool {
 
 /// `in_use` 中是否有地址已经不在本机任何网卡上了。
 pub fn any_address_gone(in_use: &[IpAddr], present: &HashSet<IpAddr>) -> bool {
-    in_use.iter().filter(|address| is_comparable(address)).any(|address| {
-        // 经 IPv4 建立的连接在双栈 socket 上可能表现为 ::ffff:a.b.c.d，还原后再比。
-        let canonical = match address {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(*address, IpAddr::V4),
-            IpAddr::V4(_) => *address,
-        };
-        !present.contains(&canonical)
-    })
+    in_use
+        .iter()
+        .filter(|address| is_comparable(address))
+        .any(|address| {
+            // 经 IPv4 建立的连接在双栈 socket 上可能表现为 ::ffff:a.b.c.d，还原后再比。
+            let canonical = match address {
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(*address, IpAddr::V4),
+                IpAddr::V4(_) => *address,
+            };
+            !present.contains(&canonical)
+        })
 }
 
 #[cfg(test)]
@@ -76,7 +79,10 @@ mod tests {
         let vpn: IpAddr = "10.8.0.2".parse().unwrap();
         let present: HashSet<IpAddr> = [wifi].into_iter().collect();
         assert!(!any_address_gone(&[wifi], &present));
-        assert!(any_address_gone(&[vpn], &present), "the VPN address is no longer configured");
+        assert!(
+            any_address_gone(&[vpn], &present),
+            "the VPN address is no longer configured"
+        );
         // 回环与链路本地地址不参与判断。
         let loopback: IpAddr = "127.0.0.1".parse().unwrap();
         let link_local: IpAddr = "fe80::1".parse().unwrap();

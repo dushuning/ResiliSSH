@@ -94,13 +94,17 @@ pub fn spawn_stall_watchdog(
 
             // 连接所用的本机地址没了（换网络、VPN 重连）：这些连接不可能再通，
             // 不必等到无响应阈值，立刻打断让重试循环在新网络上重连。
-            let network_changed = crate::netwatch::local_addresses()
-                .is_some_and(|present| crate::netwatch::any_address_gone(&aborts.local_addrs(), &present));
+            let network_changed = crate::netwatch::local_addresses().is_some_and(|present| {
+                crate::netwatch::any_address_gone(&aborts.local_addrs(), &present)
+            });
             if network_changed {
                 log::warn!("local address of an active connection disappeared, reconnecting now");
                 crate::activity::warn(
                     crate::activity::Category::Network,
-                    crate::tr!("检测到网络切换，立即重新连接", "Network change detected; reconnecting now"),
+                    crate::tr!(
+                        "检测到网络切换，立即重新连接",
+                        "Network change detected; reconnecting now"
+                    ),
                 );
                 aborts.abort_all();
                 heartbeat.defer_next_check();

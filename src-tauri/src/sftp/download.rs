@@ -1,21 +1,19 @@
-
-use super::pool;
-use super::transfer_common::{
-    staging_path,
-    align_down, bounded_read_len, current_retry_count, effective_verified_bytes, ensure_not_cancelled,
-    increment_retry_count, sha256_bytes, sha256_local_file, sha256_remote_file,
-    should_skip_full_file_hash, sleep_backoff, TransferCheckpoint, TransferError, CHUNK_SIZE,
-    HASH_READ_BUFFER_SIZE,
-};
 use super::client::{
-    connect_session, is_sftp_not_found, hurry_failed_session, is_responsive, keepalive_while_idle, AbortHandles, AbortUnlessDone, ConnectError,
-    ConnectionConfig,
+    connect_session, hurry_failed_session, is_responsive, is_sftp_not_found, keepalive_while_idle,
+    AbortHandles, AbortUnlessDone, ConnectError, ConnectionConfig,
 };
 use super::plan::{
-    effective_connections, watch_for_stalls, Claim, PlanStatus, RangeSet, TransferPlan, DELTA_MIN_BYTES,
-    MAX_CONNECTIONS,
+    effective_connections, watch_for_stalls, Claim, PlanStatus, RangeSet, TransferPlan,
+    DELTA_MIN_BYTES, MAX_CONNECTIONS,
 };
+use super::pool;
 use super::remote_hash::{remote_block_hashes, remote_file_sha256, BlockHasher};
+use super::transfer_common::{
+    align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
+    ensure_not_cancelled, increment_retry_count, sha256_bytes, sha256_local_file,
+    sha256_remote_file, should_skip_full_file_hash, sleep_backoff, staging_path,
+    TransferCheckpoint, TransferError, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
+};
 use crate::checkpoint::CheckpointStatus;
 use crate::download_checkpoint::{save_download_checkpoint, DownloadCheckpoint};
 use crate::retry::{whole_seconds, Backoff};
@@ -46,11 +44,22 @@ pub enum DownloadError {
     RemoteNotAFile(String),
     /// 字段只在 Debug 诊断输出里使用（用户文案不展示具体大小），先前由 thiserror 的展开隐式读取。
     #[allow(dead_code)]
-    LocalLargerThanRemote { local: u64, remote: u64 },
-    ResumeBoundaryMismatch { offset: u64 },
-    SizeMismatch { remote: u64, local: u64 },
+    LocalLargerThanRemote {
+        local: u64,
+        remote: u64,
+    },
+    ResumeBoundaryMismatch {
+        offset: u64,
+    },
+    SizeMismatch {
+        remote: u64,
+        local: u64,
+    },
     HashMismatch,
-    ChunkVerifyMismatch { offset: u64, len: u64 },
+    ChunkVerifyMismatch {
+        offset: u64,
+        len: u64,
+    },
     LocalIo(String),
     /// 远端文件在下载途中（或上次中断之后）被改写：已下载的部分属于旧版本，接着下只会拼出一个坏文件。
     RemoteFileChanged,
@@ -137,8 +146,12 @@ impl TransferError for DownloadError {
     fn sftp(detail: String) -> Self {
         DownloadError::Sftp(detail)
     }
-    fn protocol(error: ssh2::Error) -> Self { Self::SftpProtocol(error) }
-    fn remote_io(error: std::io::Error) -> Self { Self::RemoteIo(error) }
+    fn protocol(error: ssh2::Error) -> Self {
+        Self::SftpProtocol(error)
+    }
+    fn remote_io(error: std::io::Error) -> Self {
+        Self::RemoteIo(error)
+    }
     fn local_io(detail: String) -> Self {
         DownloadError::LocalIo(detail)
     }
@@ -166,7 +179,10 @@ impl TransferCheckpoint for DownloadCheckpoint {
     }
 }
 
-pub fn resolve_local_path(local_path: &str, remote_file_name: &str) -> Result<String, DownloadError> {
+pub fn resolve_local_path(
+    local_path: &str,
+    remote_file_name: &str,
+) -> Result<String, DownloadError> {
     let trimmed = local_path.trim();
     if trimmed.is_empty() {
         return Err(DownloadError::InvalidLocalPath(
@@ -187,9 +203,11 @@ pub fn remote_file_name(remote_path: &str) -> Result<String, DownloadError> {
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
-        .ok_or_else(|| DownloadError::InvalidRemotePath(
+        .ok_or_else(|| {
+            DownloadError::InvalidRemotePath(
                 crate::tr!("无法读取远端文件名", "Cannot read the remote file name").into(),
-            ))?;
+            )
+        })?;
     Ok(name.to_string())
 }
 
@@ -233,7 +251,10 @@ impl DownloadShared<'_> {
 
     /// 一块已写入本地并落盘（并按当前模式校验过）：记入断点。
     fn complete_block(&self, offset: u64, len: u64, read_back: bool) -> Result<(), DownloadError> {
-        let mut cp = self.checkpoint.lock().map_err(|e| DownloadError::Sftp(e.to_string()))?;
+        let mut cp = self
+            .checkpoint
+            .lock()
+            .map_err(|e| DownloadError::Sftp(e.to_string()))?;
         cp.done_ranges.insert(offset, offset + len);
         let total = cp.done_ranges.total();
         cp.downloaded_bytes = total;
@@ -243,7 +264,10 @@ impl DownloadShared<'_> {
     }
 
     fn transferred(&self) -> u64 {
-        self.checkpoint.lock().map(|cp| cp.downloaded_bytes).unwrap_or(0)
+        self.checkpoint
+            .lock()
+            .map(|cp| cp.downloaded_bytes)
+            .unwrap_or(0)
     }
 }
 
@@ -374,31 +398,50 @@ fn lead_loop(
         let (active_session, connection) = session.as_ref().unwrap();
         // 传输、校验、换成正式文件放在同一个结果里：校验阶段的网络错误与传输中的一样走下面的
         // 重试分支，重连后再校验，而不是让一个已经下完的文件以失败告终。
-        let transfer_result = lead_transfer(active_session, shared, remote_path, local_path, force_overwrite, *connection)
-            .and_then(|target| {
-                if !should_skip_full_file_hash(shared.strict, checkpoint, target.size)? {
-                    (callbacks.on_progress)(target.size, target.size, "verifying", current_retry_count(checkpoint));
-                    verify_download_integrity(
-                        active_session,
-                        Path::new(&target.write_path),
-                        &target.remote_path,
-                        target.size,
-                        shared.cancel,
-                        checkpoint,
-                    )?;
-                }
-                if target.write_path != target.final_local {
-                    (callbacks.on_progress)(target.size, target.size, "committing", current_retry_count(checkpoint));
-                    promote_local_file(&target.write_path, &target.final_local, target.size)?;
-                }
-                Ok(target.size)
-            });
+        let transfer_result = lead_transfer(
+            active_session,
+            shared,
+            remote_path,
+            local_path,
+            force_overwrite,
+            *connection,
+        )
+        .and_then(|target| {
+            if !should_skip_full_file_hash(shared.strict, checkpoint, target.size)? {
+                (callbacks.on_progress)(
+                    target.size,
+                    target.size,
+                    "verifying",
+                    current_retry_count(checkpoint),
+                );
+                verify_download_integrity(
+                    active_session,
+                    Path::new(&target.write_path),
+                    &target.remote_path,
+                    target.size,
+                    shared.cancel,
+                    checkpoint,
+                )?;
+            }
+            if target.write_path != target.final_local {
+                (callbacks.on_progress)(
+                    target.size,
+                    target.size,
+                    "committing",
+                    current_retry_count(checkpoint),
+                );
+                promote_local_file(&target.write_path, &target.final_local, target.size)?;
+            }
+            Ok(target.size)
+        });
 
         match transfer_result {
             Ok(remote_size) => {
                 let retry_count = current_retry_count(checkpoint);
                 {
-                    let mut cp = checkpoint.lock().map_err(|e| DownloadError::Sftp(e.to_string()))?;
+                    let mut cp = checkpoint
+                        .lock()
+                        .map_err(|e| DownloadError::Sftp(e.to_string()))?;
                     cp.downloaded_bytes = remote_size;
                     cp.status = CheckpointStatus::Completed;
                 }
@@ -412,7 +455,10 @@ fn lead_loop(
                 return Ok(());
             }
             Err(DownloadError::Cancelled) => {
-                checkpoint.lock().map_err(|e| DownloadError::Sftp(e.to_string()))?.status = CheckpointStatus::Failed;
+                checkpoint
+                    .lock()
+                    .map_err(|e| DownloadError::Sftp(e.to_string()))?
+                    .status = CheckpointStatus::Failed;
                 return Err(DownloadError::Cancelled);
             }
             Err(err) => {
@@ -420,8 +466,10 @@ fn lead_loop(
                     return Err(DownloadError::Cancelled);
                 }
                 if is_permanent(&err) {
-                    checkpoint.lock().map_err(|e| DownloadError::Sftp(e.to_string()))?.status =
-                        CheckpointStatus::Failed;
+                    checkpoint
+                        .lock()
+                        .map_err(|e| DownloadError::Sftp(e.to_string()))?
+                        .status = CheckpointStatus::Failed;
                     return Err(err);
                 }
                 let retry_count = increment_retry_count(checkpoint)?;
@@ -449,7 +497,11 @@ fn lead_loop(
 /// 本次下载实际写入的本地文件：新下载为临时文件，旧版断点（staged=false）仍是正式文件本身。
 fn local_write_path(final_local: &str, checkpoint: &Mutex<DownloadCheckpoint>) -> String {
     let staged = checkpoint.lock().map(|cp| cp.staged).unwrap_or(false);
-    if staged { staging_path(final_local) } else { final_local.to_string() }
+    if staged {
+        staging_path(final_local)
+    } else {
+        final_local.to_string()
+    }
 }
 
 /// 校验通过后把临时文件换成正式文件。本地 rename(2) 是原子的，已有同名文件会被直接替换，
@@ -486,12 +538,24 @@ fn lead_transfer(
     let sftp = session.sftp().map_err(DownloadError::SftpProtocol)?;
     // 在 sftp 之后声明：出错时先打断连接，sftp 的析构才不会在一条死连接上空等。
     let teardown = AbortUnlessDone::new(shared.aborts, session, connection);
-    let lock_target = || shared.target.lock().map_err(|e| DownloadError::Sftp(e.to_string()));
+    let lock_target = || {
+        shared
+            .target
+            .lock()
+            .map_err(|e| DownloadError::Sftp(e.to_string()))
+    };
     let existing = lock_target()?.clone();
     let target = match existing {
         Some(target) => target,
         None => {
-            let target = prepare_download(session, &sftp, shared, remote_path, local_path, force_overwrite)?;
+            let target = prepare_download(
+                session,
+                &sftp,
+                shared,
+                remote_path,
+                local_path,
+                force_overwrite,
+            )?;
             *lock_target()? = Some(target.clone());
             target
         }
@@ -502,16 +566,28 @@ fn lead_transfer(
         return Err(fatal);
     }
 
-    let final_size = fs::metadata(&target.write_path).map(|m| m.len()).unwrap_or(0);
+    let final_size = fs::metadata(&target.write_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
     if final_size != target.size {
-        return Err(DownloadError::SizeMismatch { remote: target.size, local: final_size });
+        return Err(DownloadError::SizeMismatch {
+            remote: target.size,
+            local: final_size,
+        });
     }
     // 下载期间远端被改写时，各块来自不同版本、逐块校验却都能通过；结束前再核对一次。
     let end_stat = sftp
-        .stat(Path::new(&target.remote_path)).map_err(DownloadError::SftpProtocol)?;
-    let cp = shared.checkpoint.lock().map_err(|e| DownloadError::Sftp(e.to_string()))?;
+        .stat(Path::new(&target.remote_path))
+        .map_err(DownloadError::SftpProtocol)?;
+    let cp = shared
+        .checkpoint
+        .lock()
+        .map_err(|e| DownloadError::Sftp(e.to_string()))?;
     if remote_changed(&cp, &end_stat) {
-        log::error!("remote file changed during download: {}", target.remote_path);
+        log::error!(
+            "remote file changed during download: {}",
+            target.remote_path
+        );
         return Err(DownloadError::RemoteFileChanged);
     }
     // cp 借用着 checkpoint 的锁，先放掉它再结束。
@@ -531,11 +607,16 @@ fn prepare_download(
     force_overwrite: &AtomicBool,
 ) -> Result<DownloadTarget, DownloadError> {
     let checkpoint = shared.checkpoint;
-    let lock = || checkpoint.lock().map_err(|e| DownloadError::Sftp(e.to_string()));
+    let lock = || {
+        checkpoint
+            .lock()
+            .map_err(|e| DownloadError::Sftp(e.to_string()))
+    };
 
     let actual_remote_path = resolve_remote_file(sftp, remote_path)?;
     let remote_stat = sftp
-        .stat(Path::new(&actual_remote_path)).map_err(DownloadError::SftpProtocol)?;
+        .stat(Path::new(&actual_remote_path))
+        .map_err(DownloadError::SftpProtocol)?;
     if !remote_stat.is_file() {
         return Err(DownloadError::RemoteNotAFile(actual_remote_path.clone()));
     }
@@ -550,7 +631,11 @@ fn prepare_download(
     let force = force_overwrite.swap(false, Ordering::Relaxed);
     let (mut done, staged) = {
         let mut cp = lock()?;
-        let done = if force { RangeSet::default() } else { checkpoint_ranges(&cp) };
+        let done = if force {
+            RangeSet::default()
+        } else {
+            checkpoint_ranges(&cp)
+        };
         // 已有可续传的进度时，先确认远端还是同一个文件，再用新值覆盖断点里的记录——
         // 覆盖之后就再也看不出它变过了。
         if !done.is_empty() && remote_changed(&cp, &remote_stat) {
@@ -580,14 +665,24 @@ fn prepare_download(
     };
     // 旧版断点直接写正式文件：它比远端还大，说明不是这次下载留下的，不能在上面接着写。
     if !staged && !force && local_size.is_some_and(|size| size > remote_size) {
-        return Err(DownloadError::LocalLargerThanRemote { local: local_size.unwrap_or(0), remote: remote_size });
+        return Err(DownloadError::LocalLargerThanRemote {
+            local: local_size.unwrap_or(0),
+            remote: remote_size,
+        });
     }
     // 本地实际没有那么多数据（文件被删改、断点过期）：超出的进度作废。
     done.truncate(local_size.unwrap_or(0));
 
     let fresh = done.is_empty();
     if fresh && staged && !force && remote_size >= DELTA_MIN_BYTES {
-        done = seed_from_existing_local(session, shared, &actual_remote_path, &resolved_local_path, &write_path, remote_size);
+        done = seed_from_existing_local(
+            session,
+            shared,
+            &actual_remote_path,
+            &resolved_local_path,
+            &write_path,
+            remote_size,
+        );
     }
 
     if done.is_empty() {
@@ -597,7 +692,14 @@ fn prepare_download(
         if local_size.is_some_and(|size| size > remote_size) {
             truncate_local_file(Path::new(&write_path), remote_size)?;
         }
-        verify_resume_boundaries(session, sftp, shared, &actual_remote_path, Path::new(&write_path), &done)?;
+        verify_resume_boundaries(
+            session,
+            sftp,
+            shared,
+            &actual_remote_path,
+            Path::new(&write_path),
+            &done,
+        )?;
     }
 
     {
@@ -626,7 +728,12 @@ fn prepare_download(
         shared.plan.start(&gaps);
     }
     shared.report("downloading");
-    Ok(DownloadTarget { remote_path: actual_remote_path, write_path, final_local: resolved_local_path, size: remote_size })
+    Ok(DownloadTarget {
+        remote_path: actual_remote_path,
+        write_path,
+        final_local: resolved_local_path,
+        size: remote_size,
+    })
 }
 
 /// 本地已有旧版本时只下载发生变化的块，与上传侧的 seed_from_existing_target 对称：
@@ -655,23 +762,35 @@ fn seed_from_existing_local(
     info(
         Category::Transfer,
         crate::tr!(
-            format!("本地已有旧版本，正在比对哪些部分没有变化（{}）", format_bytes(blocks * CHUNK_SIZE)),
-            format!("An older local version exists; checking which parts are unchanged ({})", format_bytes(blocks * CHUNK_SIZE))
+            format!(
+                "本地已有旧版本，正在比对哪些部分没有变化（{}）",
+                format_bytes(blocks * CHUNK_SIZE)
+            ),
+            format!(
+                "An older local version exists; checking which parts are unchanged ({})",
+                format_bytes(blocks * CHUNK_SIZE)
+            )
         ),
     );
     // 先问服务器：它算不了哈希的话就不必白白复制一份本地文件。
-    let Some(remote_hashes) = remote_block_hashes(session, remote_path, blocks, shared.cancel, on_activity) else {
+    let Some(remote_hashes) =
+        remote_block_hashes(session, remote_path, blocks, shared.cancel, on_activity)
+    else {
         return nothing;
     };
     if fs::copy(final_local, write_path).is_err() {
         return nothing;
     }
     // 临时文件不能比远端文件长：多出来的尾巴是旧版本的内容。
-    if existing_size > remote_size && truncate_local_file(Path::new(write_path), remote_size).is_err() {
+    if existing_size > remote_size
+        && truncate_local_file(Path::new(write_path), remote_size).is_err()
+    {
         return nothing;
     }
 
-    let Ok(mut local_file) = File::open(write_path) else { return nothing };
+    let Ok(mut local_file) = File::open(write_path) else {
+        return nothing;
+    };
     let mut buffer = vec![0_u8; CHUNK_SIZE as usize];
     let mut same = RangeSet::default();
     for (index, remote_hash) in remote_hashes.iter().enumerate() {
@@ -687,8 +806,14 @@ fn seed_from_existing_local(
     info(
         Category::Transfer,
         crate::tr!(
-            format!("{} 与本地旧版本相同，无需重新下载", format_bytes(same.total())),
-            format!("{} unchanged from the older local version; no need to download it again", format_bytes(same.total()))
+            format!(
+                "{} 与本地旧版本相同，无需重新下载",
+                format_bytes(same.total())
+            ),
+            format!(
+                "{} unchanged from the older local version; no need to download it again",
+                format_bytes(same.total())
+            )
         ),
     );
     same
@@ -714,7 +839,9 @@ fn verify_resume_boundaries(
         let len = end - start;
         let local_hash = sha256_local_range(write_path, start, len, Some(on_activity))?;
         on_activity();
-        let hashed = hasher.as_mut().map(|active| active.hash(start, len, shared.cancel));
+        let hashed = hasher
+            .as_mut()
+            .map(|active| active.hash(start, len, shared.cancel));
         let remote_hash = match hashed {
             Some(Ok(hash)) => hash,
             other => {
@@ -723,9 +850,14 @@ fn verify_resume_boundaries(
                     hasher = None;
                 }
                 // 每读到一段就刷新心跳：慢速链路上读 1 MB 可能超过无响应阈值。
-                read_remote_chunk(&mut remote_file, &mut None, start, &mut buffer[..len as usize], end, |_| {
-                    on_activity()
-                })?;
+                read_remote_chunk(
+                    &mut remote_file,
+                    &mut None,
+                    start,
+                    &mut buffer[..len as usize],
+                    end,
+                    |_| on_activity(),
+                )?;
                 sha256_bytes(&buffer[..len as usize])
             }
         };
@@ -766,7 +898,11 @@ fn pump_pieces(
         {
             if !is_responsive(session) {
                 return Err(DownloadError::Sftp(
-                    crate::tr!("连接在空闲期间已经失效", "The connection was lost while it was idle").into(),
+                    crate::tr!(
+                        "连接在空闲期间已经失效",
+                        "The connection was lost while it was idle"
+                    )
+                    .into(),
                 ));
             }
             idle_since = None;
@@ -803,10 +939,17 @@ fn pump_pieces(
             let chunk_len = CHUNK_SIZE.min(piece.end - offset) as usize;
             let chunk = &mut chunk_buffer[..chunk_len];
 
-            read_remote_chunk(remote, &mut remote_position, offset, chunk, piece.end, |absolute| {
-                piece.set_partial(absolute - offset);
-                shared.report("downloading");
-            })?;
+            read_remote_chunk(
+                remote,
+                &mut remote_position,
+                offset,
+                chunk,
+                piece.end,
+                |absolute| {
+                    piece.set_partial(absolute - offset);
+                    shared.report("downloading");
+                },
+            )?;
             write_local_chunk(local, offset, chunk)?;
 
             let read_back = shared.strict.load(Ordering::Relaxed);
@@ -842,15 +985,17 @@ fn helper_loop(config: &ConnectionConfig, shared: &DownloadShared<'_>, index: us
             return;
         };
 
-        let result = connect_session(config).map_err(DownloadError::Connect).and_then(|(session, abort)| {
-            let abort_id = shared.aborts.register(abort);
-            let result = session
-                .sftp()
-                .map_err(DownloadError::SftpProtocol)
-                .and_then(|sftp| pump_pieces(&session, &sftp, &target, shared, abort_id));
-            shared.aborts.remove(abort_id);
-            result
-        });
+        let result = connect_session(config)
+            .map_err(DownloadError::Connect)
+            .and_then(|(session, abort)| {
+                let abort_id = shared.aborts.register(abort);
+                let result = session
+                    .sftp()
+                    .map_err(DownloadError::SftpProtocol)
+                    .and_then(|sftp| pump_pieces(&session, &sftp, &target, shared, abort_id));
+                shared.aborts.remove(abort_id);
+                result
+            });
         match result {
             Ok(()) | Err(DownloadError::Cancelled) => return,
             Err(err) if is_permanent(&err) => {
@@ -875,7 +1020,9 @@ fn helper_loop(config: &ConnectionConfig, shared: &DownloadShared<'_>, index: us
 /// 远端文件是否已不是断点记录的那一个（大小或修改时间不同）。旧断点没记修改时间时只比大小。
 fn remote_changed(checkpoint: &DownloadCheckpoint, stat: &ssh2::FileStat) -> bool {
     stat.size.unwrap_or(0) != checkpoint.file_size
-        || checkpoint.remote_mtime.is_some_and(|saved| stat.mtime != Some(saved))
+        || checkpoint
+            .remote_mtime
+            .is_some_and(|saved| stat.mtime != Some(saved))
 }
 
 fn resolve_remote_file(sftp: &Sftp, remote_path: &str) -> Result<String, DownloadError> {
@@ -909,7 +1056,8 @@ fn resolve_remote_file(sftp: &Sftp, remote_path: &str) -> Result<String, Downloa
 
 /// 一次连接只打开一次远端文件，所有块复用：此前每块 open + close，每 MB 多两次网络往返。
 fn open_remote_for_download(sftp: &Sftp, remote_path: &str) -> Result<RemoteFile, DownloadError> {
-    sftp.open_mode(Path::new(remote_path), OpenFlags::READ, 0, OpenType::File).map_err(DownloadError::SftpProtocol)
+    sftp.open_mode(Path::new(remote_path), OpenFlags::READ, 0, OpenType::File)
+        .map_err(DownloadError::SftpProtocol)
 }
 
 /// 读取远端 `[offset, offset + buffer.len())`。
@@ -941,7 +1089,11 @@ fn read_remote_chunk<F: FnMut(u64)>(
             .map_err(DownloadError::RemoteIo)?;
         if read_bytes == 0 {
             return Err(DownloadError::Sftp(
-                crate::tr!("读取远端数据时意外结束", "Remote data ended unexpectedly while reading").into(),
+                crate::tr!(
+                    "读取远端数据时意外结束",
+                    "Remote data ended unexpectedly while reading"
+                )
+                .into(),
             ));
         }
         read_total += read_bytes;
@@ -983,9 +1135,15 @@ fn verify_download_integrity(
     };
     let remote_hash = match remote_result {
         Ok(hash) => hash,
-        Err(error @ (DownloadError::Sftp(_) | DownloadError::SftpProtocol(_) | DownloadError::RemoteIo(_))) => {
+        Err(
+            error @ (DownloadError::Sftp(_)
+            | DownloadError::SftpProtocol(_)
+            | DownloadError::RemoteIo(_)),
+        ) => {
             log::warn!("full-file remote read failed during download verify: {error}");
-            let mut cp = checkpoint.lock().map_err(|e| DownloadError::Sftp(e.to_string()))?;
+            let mut cp = checkpoint
+                .lock()
+                .map_err(|e| DownloadError::Sftp(e.to_string()))?;
             cp.failure_reason = Some("verify_read_failed".into());
             cp.status = CheckpointStatus::Failed;
             let _ = save_download_checkpoint(&cp);
@@ -1001,7 +1159,9 @@ fn verify_download_integrity(
             local_path.display()
         );
         let _ = fs::remove_file(local_path);
-        let mut cp = checkpoint.lock().map_err(|e| DownloadError::Sftp(e.to_string()))?;
+        let mut cp = checkpoint
+            .lock()
+            .map_err(|e| DownloadError::Sftp(e.to_string()))?;
         cp.downloaded_bytes = 0;
         cp.verified_bytes = 0;
         cp.done_ranges = RangeSet::default();

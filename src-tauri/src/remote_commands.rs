@@ -51,7 +51,9 @@ pub(super) struct CreateRemoteDirRequest {
 // 约定：凡是会联网、等待其他线程或可能触发钥匙串授权弹窗的命令都标 async。
 // Tauri 2 中非 async 命令跑在主线程，弱网下一次握手就能让整个窗口卡死几十秒。
 #[tauri::command(async)]
-pub(super) fn create_remote_dir(request: CreateRemoteDirRequest) -> Result<RemoteDirListing, CommandError> {
+pub(super) fn create_remote_dir(
+    request: CreateRemoteDirRequest,
+) -> Result<RemoteDirListing, CommandError> {
     if request.host.trim().is_empty() {
         return Err(crate::tr!("请填写主机", "Please enter a host").into());
     }
@@ -78,7 +80,9 @@ pub(super) fn create_remote_dir(request: CreateRemoteDirRequest) -> Result<Remot
 }
 
 #[tauri::command(async)]
-pub(super) fn remote_paths_exist(request: ExpandRemotePathsRequest) -> Result<Vec<bool>, CommandError> {
+pub(super) fn remote_paths_exist(
+    request: ExpandRemotePathsRequest,
+) -> Result<Vec<bool>, CommandError> {
     let conn = ConnectionRequest {
         host: request.host,
         port: request.port,
@@ -95,7 +99,9 @@ pub(super) fn remote_paths_exist(request: ExpandRemotePathsRequest) -> Result<Ve
 
 /// 批量下载前统计本地已有多少同名文件。
 #[tauri::command(async)]
-pub(super) fn expand_remote_paths(request: ExpandRemotePathsRequest) -> Result<local_files::ExpandedPaths, CommandError> {
+pub(super) fn expand_remote_paths(
+    request: ExpandRemotePathsRequest,
+) -> Result<local_files::ExpandedPaths, CommandError> {
     let conn = ConnectionRequest {
         host: request.host,
         port: request.port,
@@ -124,7 +130,9 @@ pub(super) fn expand_remote_paths(request: ExpandRemotePathsRequest) -> Result<l
 }
 
 #[tauri::command(async)]
-pub(super) fn list_remote_dir(request: ListRemoteDirRequest) -> Result<RemoteDirListing, CommandError> {
+pub(super) fn list_remote_dir(
+    request: ListRemoteDirRequest,
+) -> Result<RemoteDirListing, CommandError> {
     if request.host.trim().is_empty() {
         return Err(crate::tr!("请填写主机", "Please enter a host").into());
     }
@@ -145,4 +153,3 @@ pub(super) fn list_remote_dir(request: ListRemoteDirRequest) -> Result<RemoteDir
     let config = build_connection_config(&conn)?;
     list_remote_directory(&config, request.path.as_deref())
 }
-

@@ -94,14 +94,21 @@ fn read_line(
 
 /// 整个远端文件的 SHA-256。返回 None 表示这条路走不通（不能执行命令、没有工具、超时、被取消），
 /// 调用方应改用 SFTP 读回计算。`size` 只用于估算最长等待时间。
-pub fn remote_file_sha256(session: &Session, path: &str, size: u64, cancel: &AtomicBool) -> Option<[u8; 32]> {
+pub fn remote_file_sha256(
+    session: &Session,
+    path: &str,
+    size: u64,
+    cancel: &AtomicBool,
+) -> Option<[u8; 32]> {
     // 服务器读文件期间连接上没有任何流量，需要 keepalive 保住 NAT / 防火墙上的连接。
     let _keepalive = KeepaliveScope::new(session);
     let script = format!("{PICK_HASH_TOOL}; $H < {}", shell_quote(path));
     let mut channel = session.channel_session().ok()?;
     channel.exec(&sh(&script)).ok()?;
     let deadline = deadline_for(size);
-    let hash = read_line(&mut channel, deadline, cancel, &|| {}).as_deref().and_then(parse_hash);
+    let hash = read_line(&mut channel, deadline, cancel, &|| {})
+        .as_deref()
+        .and_then(parse_hash);
     if hash.is_none() {
         log::info!("remote sha256 unavailable for {path}, falling back to reading the file back");
     }
@@ -110,7 +117,9 @@ pub fn remote_file_sha256(session: &Session, path: &str, size: u64, cancel: &Ato
 
 /// 服务器处理 `size` 字节的文件最长等多久：按保守速度估算，再加固定余量。
 fn deadline_for(size: u64) -> Instant {
-    Instant::now() + REMOTE_HASH_GRACE + Duration::from_secs(size / SLOWEST_REMOTE_HASH_BYTES_PER_SEC)
+    Instant::now()
+        + REMOTE_HASH_GRACE
+        + Duration::from_secs(size / SLOWEST_REMOTE_HASH_BYTES_PER_SEC)
 }
 
 /// 文件前 `blocks` 个整块各自的 SHA-256，一次命令全部算完（每块一行）。
@@ -134,7 +143,11 @@ pub fn remote_block_hashes(
     let mut hashes = Vec::with_capacity(blocks as usize);
     for _ in 0..blocks {
         on_wait();
-        hashes.push(read_line(&mut channel, deadline, cancel, on_wait).as_deref().and_then(parse_hash)?);
+        hashes.push(
+            read_line(&mut channel, deadline, cancel, on_wait)
+                .as_deref()
+                .and_then(parse_hash)?,
+        );
     }
     Some(hashes)
 }
@@ -150,8 +163,14 @@ pub fn remote_copy(
 ) -> bool {
     let _keepalive = KeepaliveScope::new(session);
     // 成功时输出一行标记：仅凭「通道关闭」分不清是复制完了还是连接断了。
-    let script = format!("cp -- {} {} && echo {COPY_OK_MARK}", shell_quote(from), shell_quote(to));
-    let Ok(mut channel) = session.channel_session() else { return false };
+    let script = format!(
+        "cp -- {} {} && echo {COPY_OK_MARK}",
+        shell_quote(from),
+        shell_quote(to)
+    );
+    let Ok(mut channel) = session.channel_session() else {
+        return false;
+    };
     if channel.exec(&sh(&script)).is_err() {
         return false;
     }
@@ -185,15 +204,26 @@ impl BlockHasher {
 
     /// 一次核对多块：请求连着发出去、回复连着收回来，总共约一个往返，而不是每块一个。
     /// 每个 `(offset, len)` 的含义与 `hash` 相同。
-    pub fn hash_many(&mut self, blocks: &[(u64, u64)], cancel: &AtomicBool) -> Result<Vec<[u8; 32]>, String> {
+    pub fn hash_many(
+        &mut self,
+        blocks: &[(u64, u64)],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<[u8; 32]>, String> {
         let requests: String = blocks
             .iter()
             .map(|(offset, len)| {
-                debug_assert_eq!(offset % CHUNK_SIZE, 0, "block hasher works on block-aligned offsets");
+                debug_assert_eq!(
+                    offset % CHUNK_SIZE,
+                    0,
+                    "block hasher works on block-aligned offsets"
+                );
                 format!("{} {len}\n", offset / CHUNK_SIZE)
             })
             .collect();
-        self.channel.write_all(requests.as_bytes()).and_then(|()| self.channel.flush()).map_err(|e| e.to_string())?;
+        self.channel
+            .write_all(requests.as_bytes())
+            .and_then(|()| self.channel.flush())
+            .map_err(|e| e.to_string())?;
         let deadline = Instant::now() + BLOCK_HASH_GRACE;
         blocks
             .iter()
@@ -208,9 +238,16 @@ impl BlockHasher {
 
     /// 服务器上 `[offset, offset+len)` 这一块的 SHA-256；`offset` 必须是块大小的整数倍。
     pub fn hash(&mut self, offset: u64, len: u64, cancel: &AtomicBool) -> Result<[u8; 32], String> {
-        debug_assert_eq!(offset % CHUNK_SIZE, 0, "block hasher works on block-aligned offsets");
+        debug_assert_eq!(
+            offset % CHUNK_SIZE,
+            0,
+            "block hasher works on block-aligned offsets"
+        );
         let request = format!("{} {len}\n", offset / CHUNK_SIZE);
-        self.channel.write_all(request.as_bytes()).and_then(|()| self.channel.flush()).map_err(|e| e.to_string())?;
+        self.channel
+            .write_all(request.as_bytes())
+            .and_then(|()| self.channel.flush())
+            .map_err(|e| e.to_string())?;
         let deadline = Instant::now() + BLOCK_HASH_GRACE;
         read_line(&mut self.channel, deadline, cancel, &|| {})
             .as_deref()
@@ -227,7 +264,11 @@ mod tests {
     fn parses_common_tool_outputs() {
         let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         // sha256sum / shasum：「哈希  文件名」；openssl dgst -r：「哈希 *文件名」。
-        for reply in [format!("{hex}  -"), format!("{hex} *stdin"), hex.to_string()] {
+        for reply in [
+            format!("{hex}  -"),
+            format!("{hex} *stdin"),
+            hex.to_string(),
+        ] {
             let parsed = parse_hash(&reply).expect("hash should parse");
             assert_eq!(parsed[0], 0xe3);
             assert_eq!(parsed[31], 0x55);
