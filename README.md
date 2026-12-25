@@ -116,11 +116,11 @@ What this shows, and what it doesn't:
 
 ## Install
 
-**Requirements:** macOS on Apple Silicon or Intel. Developed and tested on recent macOS releases; older versions are untested.
+**Requirements:** macOS 10.15 or later, on Apple Silicon or Intel. Developed and tested on recent macOS releases; older versions are untested.
 
 ### Download
 
-Grab the latest `.dmg` from [Releases](https://github.com/dushuning/ResiliSSH/releases) and drag ResiliSSH into Applications.
+Grab the `.dmg` for your Mac from [Releases](https://github.com/dushuning/ResiliSSH/releases) and drag ResiliSSH into Applications. There is one download per processor, about 3 MB each: `arm64` for Apple Silicon (M1 and later), `x64` for Intel. Not sure which you have?  → **About This Mac** shows "Chip: Apple M…" or "Processor: Intel…".
 
 > Builds are not notarized yet. If macOS blocks the first launch, right-click the app and choose **Open**. Until builds are signed, macOS may also ask once per build to allow Keychain access — choose **Always Allow**.
 
@@ -130,7 +130,8 @@ Grab the latest `.dmg` from [Releases](https://github.com/dushuning/ResiliSSH/re
 git clone https://github.com/dushuning/ResiliSSH.git
 cd ResiliSSH
 npm install
-npm run app            # release build → src-tauri/target/release/bundle/
+npm run app            # installer for this Mac's processor → src-tauri/target/dist/
+npm run app:all        # both: Apple Silicon (arm64) and Intel (x64)
 ```
 
 ## Usage
@@ -149,7 +150,7 @@ The same engine is available as `resiliss`, for scripts, CI and machines without
 
 ```bash
 cargo install --path src-tauri/core --bin resiliss     # from source
-# builds made with `npm run app:universal` also ship it inside the app:
+# the app itself is the command-line tool when it is called by this name; the installer ships the link:
 #   ln -s /Applications/ResiliSSH.app/Contents/MacOS/resiliss /usr/local/bin/resiliss
 
 resiliss put app.jar deploy@prod.example.com:/opt/app/      # upload, verified, swapped in atomically

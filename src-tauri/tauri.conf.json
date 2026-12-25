@@ -31,10 +31,13 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": [
+      "app"
+    ],
     "macOS": {
       "bundleName": "ResiliSSH",
-      "infoPlist": "./Info.plist"
+      "infoPlist": "./Info.plist",
+      "minimumSystemVersion": "10.15"
     },
     "icon": [
       "icons/32x32.png",

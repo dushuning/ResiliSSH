@@ -31,6 +31,10 @@
 - The "Reuse" button on history rows can be reached with the keyboard.
 
 ### Changed
+- Downloads are about a quarter of the previous size: one installer per processor (`arm64` for Apple Silicon, `x64` for Intel, about 3 MB each) instead of a single 11.8 MB universal one. The installed app shrank from about 25 MB to 6 MB.
+- The app and the `resiliss` command-line tool are now one executable: `Contents/MacOS/resiliss` is a link to the app, which runs as the command-line tool when called by that name. Existing links to it keep working. Previously both carried their own copy of the SSH and crypto libraries.
+- Requires macOS 10.15 or later.
+- Internals: the transfer engine, checkpoints and command line live in a separate crate (`src-tauri/core`) that does not depend on the UI framework; the desktop app is a thin shell around it.
 - Much faster on fast links. Measured on loopback with a 256 MB file: reliable download 34 → 257 MB/s, fast download 49 → 323 MB/s, fast upload 122 → 309 MB/s, reliable upload 68 → 224 MB/s. The causes that were removed: the final check hashed the local file and then waited for the server instead of doing both at once; on servers without `sha256sum` the slow `shasum` script was preferred over `openssl`; reliable uploads asked the server for one hash per megabyte instead of one per write round; checkpoints and downloaded data were forced to disk after every megabyte (now once per second, and always before verification and when a transfer stops), and SHA-256 ran without the processor's hardware acceleration (252 → 1278 MB/s). The guarantee that a checkpoint never claims data that is not on disk is unchanged; after a crash or power loss at most the last second of progress is sent again.
 - Smaller app binary (about 18% on Apple Silicon: 7.6 MB → 6.2 MB): unused framework features and commands are no longer compiled in, and the build optimises for size. Transfer speed is unchanged in the new unthrottled benchmark.
 - `scripts/bench-local.sh`: an unthrottled loopback benchmark that shows the engine's own overhead, which the weak-network benchmark (limited to a few Mbit/s) cannot reveal.

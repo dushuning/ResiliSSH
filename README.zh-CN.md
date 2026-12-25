@@ -116,11 +116,11 @@ ResiliSSH 刻意保持小而专注，它**不是**：
 
 ## 安装
 
-**系统要求：** macOS（Apple Silicon 或 Intel）。在较新的 macOS 版本上开发和测试，旧版本未经测试。
+**系统要求：** macOS 10.15 及以上（Apple 芯片或 Intel）。在较新的 macOS 版本上开发和测试，旧版本未经测试。
 
 ### 下载
 
-从 [Releases](https://github.com/dushuning/ResiliSSH/releases) 下载最新的 `.dmg`，把 ResiliSSH 拖进「应用程序」。
+从 [Releases](https://github.com/dushuning/ResiliSSH/releases) 下载与你的 Mac 对应的 `.dmg`，把 ResiliSSH 拖进「应用程序」。每种处理器一个安装包，各约 3 MB：`arm64` 用于 Apple 芯片（M1 及以后），`x64` 用于 Intel。不确定是哪种？点  → **关于本机**，看到「芯片：Apple M…」或「处理器：Intel…」即可分辨。
 
 > 目前的安装包尚未经过 Apple 公证。首次打开如被系统拦截，请右键点击应用选择**打开**。在签名之前，每个新版本可能会询问一次是否允许访问钥匙串，请选择**始终允许**。
 
@@ -130,7 +130,8 @@ ResiliSSH 刻意保持小而专注，它**不是**：
 git clone https://github.com/dushuning/ResiliSSH.git
 cd ResiliSSH
 npm install
-npm run app            # Release 构建，产物在 src-tauri/target/release/bundle/
+npm run app            # 当前这台 Mac 的处理器对应的安装包，产物在 src-tauri/target/dist/
+npm run app:all        # 两种都构建：Apple 芯片（arm64）和 Intel（x64）
 ```
 
 ## 使用
@@ -149,7 +150,7 @@ npm run app            # Release 构建，产物在 src-tauri/target/release/bun
 
 ```bash
 cargo install --path src-tauri/core --bin resiliss     # 从源码安装
-# 用 `npm run app:universal` 构建的安装包里也带着它：
+# 应用本身以这个名字被调用时就是命令行工具，安装包里带着这个链接：
 #   ln -s /Applications/ResiliSSH.app/Contents/MacOS/resiliss /usr/local/bin/resiliss
 
 resiliss put app.jar deploy@prod.example.com:/opt/app/      # 上传、校验、原子替换

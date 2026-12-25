@@ -1917,6 +1917,18 @@ fn clear_batch() -> Result<(), String> {
     saved_batch::clear_batch()
 }
 
+/// 命令行工具的名字：可执行文件以这个名字被调用时运行命令行模式（见 main.rs）。
+const CLI_PROGRAM_NAME: &str = "resiliss";
+
+/// 这次启动是不是在调用命令行工具。只看被调用时用的文件名（去掉目录），不看参数：
+/// 图形界面由系统启动时也可能带参数，按参数猜容易误判；而名字是用户或安装包明确给出的。
+/// 经由符号链接调用时，系统给出的就是链接的名字，所以 `/usr/local/bin/resiliss` 这样的链接同样有效。
+pub fn is_cli_invocation(invoked_as: &std::ffi::OsStr) -> bool {
+    std::path::Path::new(invoked_as)
+        .file_name()
+        .is_some_and(|name| name == CLI_PROGRAM_NAME)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(log_plugin())
@@ -1993,6 +2005,22 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_line_mode_is_selected_by_program_name_only() {
+        use std::ffi::OsStr;
+        assert!(is_cli_invocation(OsStr::new("resiliss")));
+        assert!(is_cli_invocation(OsStr::new("/usr/local/bin/resiliss")));
+        assert!(is_cli_invocation(OsStr::new(
+            "/Applications/ResiliSSH.app/Contents/MacOS/resiliss"
+        )));
+        // 应用自身的名字、以及名字里只是包含 resiliss 的路径，都是图形界面。
+        assert!(!is_cli_invocation(OsStr::new(
+            "/Applications/ResiliSSH.app/Contents/MacOS/ResiliSSH"
+        )));
+        assert!(!is_cli_invocation(OsStr::new("/opt/resiliss/ResiliSSH")));
+        assert!(!is_cli_invocation(OsStr::new("")));
+    }
 
     #[test]
     fn close_is_delegated_even_between_backend_tasks() {
