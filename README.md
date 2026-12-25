@@ -40,7 +40,7 @@ ResiliSSH treats every transfer as something that **must finish correctly**:
 - Block-level resume with integrity check at the resume boundary; a whole batch can be continued after quitting the app
 - Two modes: *Reliable* (read back every block) and *Fast* (verify once at the end)
 - A live **block map** shows what was resumed, what's verified, where the connection dropped
-- **Then run** — optionally execute a command on the server after a verified upload (e.g. `sudo systemctl restart app`), with `{remote_dir}` `{file_name}` `{remote_path}` `{files}` variables safely shell-quoted
+- **Then run** — optionally execute a command on the server after a verified upload (e.g. `sudo systemctl restart app`), with `{remote_dir}` `{file_name}` `{remote_path}` `{files}` variables; their values are passed to the shell as data, never spliced into the command text, so a file name cannot inject commands wherever the variable is written
 
 **Trust & security**
 - **Host key verification** against `~/.ssh/known_hosts`; unknown hosts must be confirmed by fingerprint, changed keys are refused

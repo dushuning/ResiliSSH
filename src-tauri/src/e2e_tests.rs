@@ -977,6 +977,59 @@ fn e2e_remote_command_survives_a_quiet_period() {
     assert_eq!(outcome.output_tail, vec!["完成 a b.jar".to_string()]);
 }
 
+/// 变量写在双引号、单引号、命令替换里，对着真实的 shell 验证：值原样出现，文件名里的
+/// `$(…)` 和反引号不会被执行。以前写在双引号里的变量会让文件名中的命令在服务器上运行。
+#[test]
+fn e2e_command_variables_are_data_in_every_quoting_context() {
+    let _guard = serial();
+    let Some(env) = env("command-variables") else {
+        return;
+    };
+    let marker = env.work.join("remote/injected");
+    let hostile = format!(
+        "$(touch '{0}')`touch '{0}'`;touch '{0}'.jar",
+        marker.display()
+    );
+    let ctx = crate::sftp::CommandContext {
+        remote_dir: "/opt/my app/".into(),
+        file_name: hostile.clone(),
+        remote_path: "/opt/my app/it's.jar".into(),
+        files: vec!["a.jar".into(), "b c.jar".into()],
+    };
+    let run = |template: &str| {
+        crate::sftp::run_remote_command(
+            &env.config,
+            template,
+            &ctx,
+            &AtomicBool::new(false),
+            &Arc::new(Mutex::new(None)),
+            |_| {},
+        )
+        .expect("command should run")
+        .output_tail
+    };
+
+    assert_eq!(run("printf '%s\\n' {file_name}"), vec![hostile.clone()]);
+    assert_eq!(
+        run(r#"echo "done {file_name} end""#),
+        vec![format!("done {hostile} end")]
+    );
+    assert_eq!(run("echo '{remote_path}'"), vec!["/opt/my app/it's.jar"]);
+    assert_eq!(run("echo $(basename {remote_path})"), vec!["it's.jar"]);
+    // {files}：不在引号里时每个文件名各是一个参数，带空格的也不会被拆开。
+    assert_eq!(
+        run("printf '[%s]\\n' {files}"),
+        vec!["[a.jar]", "[b c.jar]"]
+    );
+    assert_eq!(run(r#"echo "sent {files}""#), vec!["sent a.jar b c.jar"]);
+    // 脚本自己的变量和 stderr 合并仍然正常。
+    assert_eq!(run("echo oops >&2; echo $0"), vec!["oops", "resiliss"]);
+    assert!(
+        !marker.exists(),
+        "nothing from the file name may be executed"
+    );
+}
+
 /// 连接阶段就点了停止：命令不能再发给服务器。以前会先执行、再在读输出的第一圈发现取消，
 /// 界面显示「已停止」而命令其实已经跑了。
 #[test]

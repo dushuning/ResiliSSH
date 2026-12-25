@@ -37,7 +37,7 @@ pub struct CommandContext {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CommandOutcome {
-    /// 实际执行的命令（变量已替换），便于用户核对。
+    /// 便于用户核对的命令文本（变量已替换成带引号的值）；见 `expand_template`。
     pub command: String,
     pub exit_code: Option<i32>,
     pub cancelled: bool,
@@ -51,6 +51,8 @@ impl CommandOutcome {
     }
 }
 
+/// 给人看的命令：把变量替换成带引号的值，用于日志和结果页上的「实际执行了什么」。
+/// 它不是发给服务器的内容——真正执行的是 `exec_command`，值在那里作为参数单独传递。
 /// 只替换已知变量名，模板里其他花括号（如 `${HOME}`、awk 脚本）原样保留。
 pub fn expand_template(template: &str, ctx: &CommandContext) -> String {
     let files = ctx
@@ -87,12 +89,109 @@ pub fn expand_template(template: &str, ctx: &CommandContext) -> String {
     expanded
 }
 
-/// 用 `sh -c` 包一层并合并 stderr：只读一个流，避免 stdout/stderr 分别阻塞造成死锁，
-/// 也让错误输出和正常输出按真实顺序交错显示。
-/// 合并写在脚本内部（`exec 2>&1`）而不是 `sh -c … 2>&1`：后者的重定向由用户的登录 shell 解释，
-/// csh / tcsh 会把它读成「参数 2，输出重定向到文件 1」，命令必然失败。
-fn wrap_for_exec(command: &str) -> String {
-    super::exec::sh(&format!("exec 2>&1\n{command}"))
+/// 模板里某个位置所处的引号环境，决定变量引用该怎么写才能得到「一个完整的词」。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quoting {
+    /// 不在引号里。
+    Bare,
+    /// 在单引号里：shell 不展开任何东西，要先闭合、引用变量、再重新打开。
+    Single,
+    /// 在双引号里：变量会展开，且不再分词。
+    Double,
+}
+
+/// 脚本开头把位置参数存进这些变量，模板里的占位符改写成对它们的引用。
+const VAR_REMOTE_DIR: &str = "RESILISS_REMOTE_DIR";
+const VAR_FILE_NAME: &str = "RESILISS_FILE_NAME";
+const VAR_REMOTE_PATH: &str = "RESILISS_REMOTE_PATH";
+/// 前三个位置参数是上面三个变量，之后的全部是 `{files}`。
+const FIXED_ARGUMENTS: usize = 3;
+
+/// 在给定的引号环境下引用一个变量，结果总是恰好一个词、内容原样。
+fn reference(variable: &str, quoting: Quoting) -> String {
+    match quoting {
+        Quoting::Bare => format!("\"${variable}\""),
+        Quoting::Double => format!("${{{variable}}}"),
+        Quoting::Single => format!("'\"${variable}\"'"),
+    }
+}
+
+/// `{files}`：不在引号里时每个文件名各是一个词；在引号里时只能连成一个词（以空格分隔）。
+fn reference_files(quoting: Quoting) -> &'static str {
+    match quoting {
+        Quoting::Bare => "\"$@\"",
+        Quoting::Double => "$*",
+        Quoting::Single => "'\"$*\"'",
+    }
+}
+
+/// 把模板改写成脚本：占位符换成对 shell 变量的引用，变量的值另外作为参数传入（见 `exec_command`）。
+///
+/// 以前是把值做单引号转义后直接拼进命令文本。值单独出现时没问题，但模板写成
+/// `echo "done {file_name}"` 时，拼进去的单引号在双引号里不起作用，文件名里的 `$(…)` 会被服务器执行。
+/// 现在值永远不进入命令文本，shell 展开变量后也不会把结果再当代码解析，注入从机制上不成立。
+/// 引号环境的判断只影响「展开结果是不是一个完整的词」，判断错了也不会变成代码执行。
+fn script_for(template: &str) -> String {
+    let variables = [
+        ("{remote_dir}", VAR_REMOTE_DIR),
+        ("{file_name}", VAR_FILE_NAME),
+        ("{remote_path}", VAR_REMOTE_PATH),
+    ];
+    let mut script = String::with_capacity(template.len());
+    let mut quoting = Quoting::Bare;
+    let mut rest = template;
+    while let Some(next) = rest.chars().next() {
+        if next == '{' {
+            if let Some((name, variable)) =
+                variables.iter().find(|(name, _)| rest.starts_with(name))
+            {
+                script.push_str(&reference(variable, quoting));
+                rest = &rest[name.len()..];
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("{files}") {
+                script.push_str(reference_files(quoting));
+                rest = after;
+                continue;
+            }
+        }
+        let mut consumed = next.len_utf8();
+        match (quoting, next) {
+            // 反斜杠转义下一个字符（单引号里反斜杠没有特殊含义）：被转义的引号不改变环境。
+            (Quoting::Bare | Quoting::Double, '\\') => {
+                consumed += rest[consumed..].chars().next().map_or(0, char::len_utf8);
+            }
+            (Quoting::Bare, '\'') => quoting = Quoting::Single,
+            (Quoting::Bare, '"') => quoting = Quoting::Double,
+            (Quoting::Single, '\'') | (Quoting::Double, '"') => quoting = Quoting::Bare,
+            _ => {}
+        }
+        script.push_str(&rest[..consumed]);
+        rest = &rest[consumed..];
+    }
+    script
+}
+
+/// 发给服务器的完整命令行：`sh -c '<脚本>' resiliss <目录> <文件名> <路径> <文件…>`。
+///
+/// - 用 `sh -c` 包一层：用户的登录 shell 可能是 fish / csh，脚本语法不通用。
+/// - 脚本第一行 `exec 2>&1` 合并 stderr：只读一个流，避免 stdout/stderr 分别阻塞造成死锁，也让
+///   错误输出和正常输出按真实顺序交错。写在脚本内部而不是 `sh -c … 2>&1`：后者由登录 shell 解释，
+///   csh / tcsh 会把它读成「参数 2，输出重定向到文件 1」，命令必然失败。
+/// - 变量的值作为 `sh` 的位置参数传入，脚本开头存进变量后 `shift` 掉，剩下的 `$@` 就是 `{files}`。
+fn exec_command(template: &str, ctx: &CommandContext) -> String {
+    let script = format!(
+        "exec 2>&1\n{VAR_REMOTE_DIR}=$1 {VAR_FILE_NAME}=$2 {VAR_REMOTE_PATH}=$3; shift {FIXED_ARGUMENTS}\n{}",
+        script_for(template)
+    );
+    let arguments = [&ctx.remote_dir, &ctx.file_name, &ctx.remote_path]
+        .into_iter()
+        .chain(ctx.files.iter())
+        .map(|value| shell_quote(value))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // `resiliss` 占住 $0 的位置（出错信息里显示为脚本名），真正的值从 $1 开始。
+    format!("{} resiliss {arguments}", super::exec::sh(&script))
 }
 
 /// 命令在发给服务器之前就被停止时的说明：明确告诉用户服务器上什么都没有发生。
@@ -144,7 +243,7 @@ pub fn run_remote_command(
             format!("Cannot open command channel: {e}")
         )
     })?;
-    channel.exec(&wrap_for_exec(&command)).map_err(|e| {
+    channel.exec(&exec_command(template, ctx)).map_err(|e| {
         crate::tr!(
             format!("无法执行命令: {e}"),
             format!("Cannot run command: {e}")
@@ -368,8 +467,46 @@ mod tests {
     }
 
     #[test]
-    fn exec_wrapper_merges_stderr_inside_the_script() {
-        // 重定向必须在单引号里面，由 sh 解释；留在外面会交给登录 shell（csh 不认这个写法）。
-        assert_eq!(wrap_for_exec("echo hi"), "sh -c 'exec 2>&1\necho hi'");
+    fn placeholders_become_variable_references_that_fit_their_quoting() {
+        // 不在引号里：加上双引号，带空格的值仍是一个词。
+        assert_eq!(
+            script_for("cd {remote_dir} && java -jar {file_name}"),
+            r#"cd "$RESILISS_REMOTE_DIR" && java -jar "$RESILISS_FILE_NAME""#
+        );
+        // 已在双引号里：直接引用，不能再插入引号把用户的引号拆开。
+        assert_eq!(
+            script_for(r#"echo "done {file_name} in {remote_dir}""#),
+            r#"echo "done ${RESILISS_FILE_NAME} in ${RESILISS_REMOTE_DIR}""#
+        );
+        // 单引号里 shell 不展开变量：闭合、引用、再打开。
+        assert_eq!(
+            script_for("echo '{remote_path}'"),
+            r#"echo ''"$RESILISS_REMOTE_PATH"''"#
+        );
+        // 被转义的引号不改变环境；未知的花括号原样保留。
+        assert_eq!(
+            script_for(r#"echo \" {file_name} ${HOME} {other}"#),
+            r#"echo \" "$RESILISS_FILE_NAME" ${HOME} {other}"#
+        );
+        assert_eq!(script_for("ls {files}"), r#"ls "$@""#);
+        assert_eq!(script_for(r#"echo "sent {files}""#), r#"echo "sent $*""#);
+    }
+
+    #[test]
+    fn values_travel_as_arguments_and_never_enter_the_script() {
+        let mut c = ctx();
+        c.file_name = "$(touch /tmp/pwned).jar".into();
+        let command = exec_command(r#"echo "deployed {file_name}""#, &c);
+        // 脚本部分（第一个参数）里只有变量引用，没有文件名的任何内容。
+        let script_end = command
+            .find(" resiliss ")
+            .expect("arguments follow the script");
+        assert!(!command[..script_end].contains("touch"), "{command}");
+        // 值在参数里，逐个做了单引号转义，顺序固定：目录、文件名、路径、然后是全部文件。
+        assert!(command.ends_with(
+            r#" resiliss '/opt/my app/' '$(touch /tmp/pwned).jar' '/opt/my app/it'\''s.jar' 'a.jar' 'b c.jar'"#
+        ), "{command}");
+        // 合并 stderr 写在脚本内部，由 sh 解释（登录 shell 是 csh 时外面的 `2>&1` 不通用）。
+        assert!(command.starts_with("sh -c 'exec 2>&1\n"), "{command}");
     }
 }
