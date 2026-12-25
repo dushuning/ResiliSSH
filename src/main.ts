@@ -640,13 +640,16 @@ cancelBtn.addEventListener("click", () => {
   const cmd = state.runDirection === "download" ? "cancel_download" : "cancel_upload";
   void invoke(cmd).catch((error) => {
     transitionTask({ type: "cancel", requested: false });
-    // 取消没发出去：当前文件仍在传，批量也照常继续，把按钮还给用户重试。
-    state.queueCancelRequested = false;
+    // 取消被后端拒绝，最常见的原因是当前文件刚好传完、已经没有任务可取消。批量的取消意图不能
+    // 因此撤销：拒绝若先于「完成」事件到达，清掉标记会让批量接着传下一个文件，与用户的操作相反。
+    // 标记留给队列在启动下一个文件前兑现；当前文件若确实还在传，把按钮还给用户重试。
     if (state.isTransferring) {
       cancelBtn.disabled = false;
       cancelBtn.textContent = t("取消传输");
     }
-    setStatus(describeError(error), "error");
+    console.warn("transfer_cancel_rejected", { command: cmd, batch: state.activeQueue !== null, error });
+    // 批量已确定会停下时，「当前没有进行中的上传」对用户只是噪音，不必显示成错误。
+    if (!state.activeQueue) setStatus(describeError(error), "error");
   });
 });
 
@@ -672,7 +675,9 @@ void listen("transfer-close-requested", async () => {
     }
     if (!(await resolveServerDraft())) return;
     state.appClosing = true;
-    state.queueCancelRequested = true;
+    // 这个标记属于批量队列，由队列在收尾时复位。没有队列时不能置：关闭失败（等待任务停止超时）后
+    // 没有任何地方会清掉它，之后每次点「开始」都会被 startOne* 当成「批量已取消」而静默拒绝。
+    if (state.activeQueue) state.queueCancelRequested = true;
     syncBusyLock();
     await invoke("prepare_app_close");
     await getCurrentWindow().close();
