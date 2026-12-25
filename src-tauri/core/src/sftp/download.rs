@@ -21,6 +21,7 @@ use crate::download_checkpoint::{save_download_checkpoint, DownloadCheckpoint};
 use crate::retry::{whole_seconds, Backoff};
 use sha2::{Digest, Sha256};
 use ssh2::{File as RemoteFile, OpenFlags, OpenType, Session, Sftp};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -58,10 +59,6 @@ pub enum DownloadError {
         local: u64,
     },
     HashMismatch,
-    ChunkVerifyMismatch {
-        offset: u64,
-        len: u64,
-    },
     LocalIo(String),
     /// 远端文件在下载途中（或上次中断之后）被改写：已下载的部分属于旧版本，接着下只会拼出一个坏文件。
     RemoteFileChanged,
@@ -104,10 +101,6 @@ impl std::fmt::Display for DownloadError {
                 "Verification failed after download (SHA-256 mismatch)"
             )
             .to_string(),
-            DownloadError::ChunkVerifyMismatch { offset, len } => crate::tr!(
-                format!("块校验失败（offset={offset}，len={len}），将重下该块"),
-                format!("Chunk verification failed (offset={offset}, len={len}); downloading the chunk again")
-            ),
             DownloadError::LocalIo(e) => {
                 crate::tr!(format!("本地文件写入失败: {e}"), format!("Failed to write local file: {e}"))
             }
@@ -245,6 +238,74 @@ struct DownloadShared<'a> {
     saver: SavePacer,
     /// 是否一口气传完；决定服务器算不了哈希时能否免去把整个文件再读一遍。
     clean_run: CleanRun,
+    /// 可靠模式下每一块收到时算的哈希（见 ReceivedDigests）。
+    received: ReceivedDigests,
+}
+
+/// 可靠模式下，每一块从网络收到时在内存里算出的 SHA-256，按文件偏移排列。
+///
+/// 以前是每写完一块就从本地文件读回来比对。刚写下去的数据读回来走的是系统缓存，几乎证明不了什么，
+/// 却让每一块都多一次文件读取。现在只在收到时记下哈希；传完后如果服务器算不了整文件哈希，
+/// 就把本地文件顺序读一遍与这些记录比对——证明「磁盘上的文件就是从服务器收到的那些字节」，
+/// 不必把整个远端文件再下载一遍。记录只在内存里，所以只对一口气传完的下载有效（见 CleanRun）。
+#[derive(Default)]
+struct ReceivedDigests(Mutex<BTreeMap<u64, (u64, [u8; 32])>>);
+
+/// 本地文件与收到时的记录比对的结果。
+#[derive(Debug, PartialEq)]
+enum LocalProof {
+    /// 记录首尾相接盖满整个文件，且每一段都与磁盘上的内容一致。
+    Matches,
+    /// 记录凑不成整个文件（如中途从快速模式切过来）：证明不了，改用别的办法校验。
+    Incomplete,
+    /// 磁盘上的内容与收到的不一样。
+    Differs { offset: u64, len: u64 },
+}
+
+impl ReceivedDigests {
+    fn record(&self, offset: u64, bytes: &[u8]) {
+        // 持锁期间只做一次插入；锁中毒时表仍然可用，缺了记录也只会退回更保守的校验。
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(offset, (bytes.len() as u64, sha256_bytes(bytes)));
+    }
+
+    fn prove_file(
+        &self,
+        path: &Path,
+        size: u64,
+        cancel: &AtomicBool,
+        on_activity: &dyn Fn(),
+    ) -> Result<LocalProof, DownloadError> {
+        let blocks = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut file = File::open(path).map_err(|e| DownloadError::LocalIo(e.to_string()))?;
+        let mut buffer = Vec::new();
+        let mut next = 0_u64;
+        for (offset, (len, expected)) in blocks {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DownloadError::Cancelled);
+            }
+            // 有空洞或重叠就说明记录不是这一个文件的完整一遍。
+            if offset != next {
+                return Ok(LocalProof::Incomplete);
+            }
+            buffer.resize(len as usize, 0);
+            // 顺序读，不必 seek：上一段读完正好停在这一段的开头。
+            file.read_exact(&mut buffer)
+                .map_err(|e| DownloadError::LocalIo(e.to_string()))?;
+            on_activity();
+            if sha256_bytes(&buffer) != expected {
+                return Ok(LocalProof::Differs { offset, len });
+            }
+            next = offset + len;
+        }
+        Ok(if next == size {
+            LocalProof::Matches
+        } else {
+            LocalProof::Incomplete
+        })
+    }
 }
 
 impl DownloadShared<'_> {
@@ -259,13 +320,13 @@ impl DownloadShared<'_> {
         (self.callbacks.on_progress)(transferred, total, status, retries);
     }
 
-    /// 一块已写入本地（并按当前模式校验过）：记入内存里的断点，到了节拍再落盘。
+    /// 一块已写入本地：记入内存里的断点，到了节拍再落盘。`hashed` 表示这一块收到时记了哈希。
     /// `local` 是写这一块用的文件句柄，落盘时先用它把数据刷到磁盘。
     fn complete_block(
         &self,
         offset: u64,
         len: u64,
-        read_back: bool,
+        hashed: bool,
         local: &File,
     ) -> Result<(), DownloadError> {
         let snapshot = {
@@ -277,7 +338,7 @@ impl DownloadShared<'_> {
             let total = cp.done_ranges.total();
             cp.downloaded_bytes = total;
             cp.verified_bytes = total;
-            cp.all_chunks_verified &= read_back;
+            cp.all_chunks_verified &= hashed;
             if !self.saver.claim() {
                 return Ok(());
             }
@@ -371,6 +432,7 @@ pub fn download_with_resume(
         target: Mutex::new(None),
         exec: ExecGate::default(),
         clean_run: CleanRun::default(),
+        received: ReceivedDigests::default(),
         verification: VerificationRecord::default(),
         saver: SavePacer::default(),
     };
@@ -1029,13 +1091,13 @@ fn pump_pieces(
             )?;
             write_local_chunk(local, offset, chunk)?;
 
-            let read_back = shared.strict.load(Ordering::Relaxed);
-            if read_back {
-                shared.report("chunk_verifying");
-                verify_written_chunk(write_path, chunk, offset, &shared.callbacks.on_activity)?;
+            // 可靠模式：记下这一块收到时的哈希，传完后用来证明本地文件（见 ReceivedDigests）。
+            let hashed = shared.strict.load(Ordering::Relaxed);
+            if hashed {
+                shared.received.record(offset, chunk);
             }
 
-            shared.complete_block(offset, chunk_len as u64, read_back, local)?;
+            shared.complete_block(offset, chunk_len as u64, hashed, local)?;
             piece.advance(chunk_len as u64);
             shared.report("downloading");
         }
@@ -1209,10 +1271,29 @@ fn verify_download_integrity(
         .allowed(session)
         .then(|| start_remote_file_sha256(session, remote_path, remote_size))
         .flatten();
-    if pending.is_none() && may_skip_read_back {
+    // 服务器算不了哈希时，先试试能否凭「每块收到时记下的哈希」证明本地文件：
+    // 能的话只需把本地文件读一遍，不必把整个远端文件再下载一遍。
+    let prove_locally = |server_hash: &str| -> Result<bool, DownloadError> {
+        if !may_skip_read_back {
+            return Ok(false);
+        }
+        let proof = shared.received.prove_file(
+            local_path,
+            remote_size,
+            cancel_flag,
+            &shared.callbacks.on_activity,
+        )?;
         log::info!(
-            "final_hash_skipped reason=chunk_verified_clean_run bytes={remote_size} server_hash=unavailable"
+            "final_hash_local_proof bytes={remote_size} server_hash={server_hash} result={proof:?}"
         );
+        match proof {
+            LocalProof::Matches => Ok(true),
+            LocalProof::Incomplete => Ok(false),
+            LocalProof::Differs { .. } => Err(discard_corrupt_download(local_path, checkpoint)),
+        }
+    };
+    let server_started = pending.is_some();
+    if !server_started && prove_locally("unavailable")? {
         return Ok(current_retry_count(checkpoint));
     }
 
@@ -1227,10 +1308,8 @@ fn verify_download_integrity(
         }
     );
     // 服务器允许执行命令却没给出哈希（没有哈希工具）：与「不允许执行命令」同样对待。
-    if server_hash.is_none() && may_skip_read_back {
-        log::info!(
-            "final_hash_skipped reason=chunk_verified_clean_run bytes={remote_size} server_hash=no_tool"
-        );
+    // `server_started` 为假时上面已经试过一次，不必再读一遍本地文件。
+    if server_hash.is_none() && server_started && prove_locally("no_tool")? {
         return Ok(current_retry_count(checkpoint));
     }
     let remote_result = match server_hash {
@@ -1261,42 +1340,35 @@ fn verify_download_integrity(
     };
 
     if local_hash != remote_hash {
-        log::error!(
-            "download sha256 mismatch for {remote_path} (size={remote_size}), deleting local file {}",
-            local_path.display()
-        );
-        let _ = fs::remove_file(local_path);
-        let mut cp = checkpoint
-            .lock()
-            .map_err(|e| DownloadError::Sftp(e.to_string()))?;
-        cp.downloaded_bytes = 0;
-        cp.verified_bytes = 0;
-        cp.done_ranges = RangeSet::default();
-        cp.failure_reason = Some("hash_mismatch".into());
-        cp.status = CheckpointStatus::Failed;
-        let _ = save_download_checkpoint(&cp);
-        return Err(DownloadError::HashMismatch);
+        log::error!("download sha256 mismatch for {remote_path} (size={remote_size})");
+        return Err(discard_corrupt_download(local_path, checkpoint));
     }
     log::info!("download sha256 verified for {remote_path}");
     shared.verification.whole_file_hash_matched();
     Ok(current_retry_count(checkpoint))
 }
 
-/// 每写完一块立即读回比对 SHA-256；不一致则报错，这一块会被重新下载。
-/// 本地侧真读回磁盘（写入目标，必须验证）；远端侧直接哈希内存缓冲（刚下载的字节），不需要再走网络。
-fn verify_written_chunk(
+/// 校验没通过的下载不能留着被当成可续传的数据：删掉本地文件、清空进度，返回要报给用户的错误。
+fn discard_corrupt_download(
     local_path: &Path,
-    remote_bytes: &[u8],
-    offset: u64,
-    on_activity: &dyn Fn(),
-) -> Result<(), DownloadError> {
-    let len = remote_bytes.len() as u64;
-    on_activity();
-    let local_hash = sha256_local_range(local_path, offset, len, Some(on_activity))?;
-    if local_hash == sha256_bytes(remote_bytes) {
-        return Ok(());
-    }
-    Err(DownloadError::ChunkVerifyMismatch { offset, len })
+    checkpoint: &Mutex<DownloadCheckpoint>,
+) -> DownloadError {
+    log::error!(
+        "download failed verification, deleting local file {}",
+        local_path.display()
+    );
+    let _ = fs::remove_file(local_path);
+    let mut cp = match checkpoint.lock() {
+        Ok(cp) => cp,
+        Err(e) => return DownloadError::Sftp(e.to_string()),
+    };
+    cp.downloaded_bytes = 0;
+    cp.verified_bytes = 0;
+    cp.done_ranges = RangeSet::default();
+    cp.failure_reason = Some("hash_mismatch".into());
+    cp.status = CheckpointStatus::Failed;
+    let _ = save_download_checkpoint(&cp);
+    DownloadError::HashMismatch
 }
 
 fn truncate_local_file(path: &Path, size: u64) -> Result<(), DownloadError> {
@@ -1337,6 +1409,63 @@ fn sha256_local_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 把若干块写进一个临时文件并逐块记下哈希，返回（记录, 文件路径, 总大小）。
+    fn recorded(blocks: &[&[u8]]) -> (ReceivedDigests, std::path::PathBuf, u64) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "resiliss-received-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let digests = ReceivedDigests::default();
+        let mut offset = 0;
+        for block in blocks {
+            digests.record(offset, block);
+            offset += block.len() as u64;
+        }
+        fs::write(&path, blocks.concat()).unwrap();
+        (digests, path, offset)
+    }
+
+    fn prove(digests: &ReceivedDigests, path: &Path, size: u64) -> LocalProof {
+        let proof = digests.prove_file(path, size, &AtomicBool::new(false), &|| {});
+        let _ = fs::remove_file(path);
+        proof.unwrap()
+    }
+
+    #[test]
+    fn received_digests_prove_an_intact_file() {
+        // 块大小不必一致：并行下载时各段的边界由任务划分决定。
+        let (digests, path, size) = recorded(&[b"first block", b"2", b"the third one"]);
+        assert_eq!(prove(&digests, &path, size), LocalProof::Matches);
+    }
+
+    #[test]
+    fn a_block_changed_on_disk_is_reported_with_its_position() {
+        let (digests, path, size) = recorded(&[b"aaaa", b"bbbb", b"cccc"]);
+        fs::write(&path, b"aaaabbXbcccc").unwrap();
+        assert_eq!(
+            prove(&digests, &path, size),
+            LocalProof::Differs { offset: 4, len: 4 }
+        );
+    }
+
+    #[test]
+    fn records_that_do_not_cover_the_whole_file_prove_nothing() {
+        // 末尾缺一段（那一段是在快速模式下收的，没有记哈希）。
+        let (digests, path, size) = recorded(&[b"aaaa", b"bbbb"]);
+        assert_eq!(prove(&digests, &path, size + 4), LocalProof::Incomplete);
+        // 中间有空洞。
+        let (digests, path, _) = recorded(&[b"aaaa"]);
+        digests.record(8, b"cccc");
+        fs::write(&path, b"aaaabbbbcccc").unwrap();
+        assert_eq!(prove(&digests, &path, 12), LocalProof::Incomplete);
+        // 一块都没记。
+        let (digests, path, _) = recorded(&[]);
+        fs::write(&path, b"data").unwrap();
+        assert_eq!(prove(&digests, &path, 4), LocalProof::Incomplete);
+    }
 
     #[test]
     fn resolves_local_directory_path() {

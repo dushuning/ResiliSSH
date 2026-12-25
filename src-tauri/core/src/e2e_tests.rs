@@ -1574,6 +1574,33 @@ fn e2e_sftp_only_strict_upload_completes_without_waiting_on_commands() {
     );
 }
 
+/// 只开放 SFTP 的服务器上，可靠模式的下载一口气传完时不必把远端文件再读一遍：
+/// 本地文件与每块收到时记下的哈希比对通过即可，并且如实上报没有做整文件哈希。
+#[test]
+#[ignore = "requires the SFTP-only test sshd; run with --ignored"]
+fn e2e_sftp_only_strict_download_is_proven_from_received_blocks() {
+    assert_eq!(std::env::var("RESILISS_E2E_SFTP_ONLY").as_deref(), Ok("1"));
+    let _guard = serial();
+    let env = env("sftp-only-download").expect("SFTP-only test environment required");
+    let remote = env.work.join("remote/plain.bin");
+    std::fs::write(&remote, sample_bytes(FILE_SIZE, 114)).unwrap();
+    let remote_str = remote.to_string_lossy().to_string();
+    let local = env.work.join("local/plain.bin");
+    let local_str = local.to_string_lossy().to_string();
+    let cp = Arc::new(Mutex::new(download_checkpoint(
+        &env,
+        &remote_str,
+        &local_str,
+        FILE_SIZE as u64,
+    )));
+    let (result, _) = download(&env, &remote_str, &local_str, &cp, None);
+    assert_eq!(
+        result.expect("download from an SFTP-only server should succeed"),
+        FinalVerification::ChunksOnly
+    );
+    assert_same_file(&local, &remote);
+}
+
 /// 目标已存在、服务器又只开放 SFTP：必须在发送任何数据之前就停下，预检也要给出同样的结论。
 /// 以前要等整个文件传完并校验完，才在最后的替换步骤报错。
 #[test]

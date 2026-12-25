@@ -153,9 +153,6 @@ impl DownloadError {
             Self::ResumeBoundaryMismatch { .. } => ("resume_boundary_mismatch", "restart_transfer"),
             Self::SizeMismatch { .. } => ("size_mismatch", "restart_transfer"),
             Self::HashMismatch => ("hash_mismatch", "restart_transfer"),
-            Self::ChunkVerifyMismatch { .. } => {
-                return TransferFailure::new("chunk_mismatch", true, "retry")
-            }
             Self::LocalIo(_) => ("local_io", "check_local_path"),
             Self::RemoteFileChanged => ("source_changed", "restart_transfer"),
         };
