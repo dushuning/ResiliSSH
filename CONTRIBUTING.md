@@ -13,7 +13,7 @@ Thanks for helping. Bug reports, fixes, translations and documentation are all w
 Prerequisites: macOS, [Rust](https://www.rust-lang.org/tools/install) (stable) and Node.js 20.
 
 ```bash
-npm install
+npm ci
 npm run tauri dev        # the app, with hot reload
 ```
 
@@ -25,14 +25,17 @@ npm run tauri dev        # the app, with hot reload
 | `src-tauri/src/` | The Tauri shell: IPC commands and turning engine progress into UI events. |
 | `src/` | Frontend (TypeScript, no framework). `src/app/` is logic, `src/ui/` is rendering. |
 | `tests/frontend/` | Frontend tests; they compile the real modules and replace only the IPC/DOM boundary. |
+| `src/styles/` | Page and control styles. Import order lives in `src/style.css` and shared colors in `src/theme.css`. |
+| `tests/browser/` | Offline smoke tests for the production bundle with synthetic Tauri responses. |
 | `scripts/` | Test `sshd`, benchmarks, packaging. |
 
 ## Checks
 
-CI runs all of these; run them before opening a pull request.
+CI runs these checks before merging. The browser tests use an installed Google Chrome. They cover both languages, both themes and the minimum and default window sizes. Set SCREENSHOTS to an output directory to save previews. Verify native dialogs, Keychain prompts and window controls in the macOS app separately.
 
 ```bash
-npx tsc --noEmit
+npm run build
+npm run test:ui
 npm run test:frontend
 npm run check:i18n                    # every UI string has an English translation
 

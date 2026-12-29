@@ -31,7 +31,8 @@ ResiliSSH treats every transfer as something that **must finish correctly**:
 ## Features
 
 **Transfer**
-- Upload and download files one at a time or in **batches** — drag in several files or a **whole folder**, or multi-select remote files and folders to download (folder structure is kept both ways). Resolve duplicate destination paths before starting a batch.
+- Upload and download files one at a time or in **batches** — drag in several files or a **whole folder**, or multi-select remote files and folders to download (folder structure is kept both ways). The file list flags duplicate destinations and names used as both files and folders. Downloads also check for equivalent Unicode names and case collisions on case-insensitive volumes.
+- **Concurrent transfers** share destination locks across the desktop app and CLI when both use the same data directory. A second writer or checkpoint cleanup targeting a reserved path must wait and retry. Other machines, SSH aliases and different remote paths to the same file can bypass this check.
 - **Preflight**: refuses early if the destination disk (server or local) is out of space; skips files that are already identical (SHA-256) in either direction
 - **Safe replace**: both uploads and downloads are written to a hidden temporary file next to the target and swapped in only after verification — neither the server nor your Downloads folder ever shows a half-written file, a failed transfer leaves the old version in place, and the app warns if it cannot copy the original permissions when replacing a remote file
 - **Parallel connections**: large files are split across up to 8 SSH connections (4 by default) — on lossy links a single TCP stream crawls, several add up
