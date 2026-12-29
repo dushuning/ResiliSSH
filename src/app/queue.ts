@@ -29,7 +29,7 @@ export async function startQueueFlow() {
   await prepareConnection();
   const direction = state.transferDirection;
   // 整批都是「已相同、跳过」时不会经过 setTransferring，凭证里的方向要在这里就定下来。
-  state.runDirection = direction;
+  state.run.direction = direction;
   const download = direction === "download";
   // 多个文件必须放进目录，否则会互相覆盖成同一个文件。
   const baseInput = download ? localPathInput : remotePathInput;
@@ -46,11 +46,13 @@ export async function startQueueFlow() {
   // 整批共用的设置在这里读一次；每个文件只替换两端路径。
   const baseSpec = readRunSpec();
   const template = baseSpec.postCommand;
-  const sources = download ? [...state.selectedDownloads] : [...state.selectedUploads];
-  const relDirs = new Map(download ? state.downloadRelDirs : state.uploadRelDirs);
-  const roots = [...(download ? state.downloadRoots : state.uploadRoots)];
-  const excluded = [...(download ? state.downloadExcluded : state.uploadExcluded)];
-  const sizes = new Map(download ? state.downloadSizes : state.uploadSizes);
+  // 复制一份：批量进行中选择即使被改动（不应发生，表单已锁），这一批的内容也不变。
+  const picked = state.selection[direction];
+  const sources = [...picked.paths];
+  const relDirs = new Map(picked.relDirs);
+  const roots = [...picked.roots];
+  const excluded = [...picked.excluded];
+  const sizes = new Map(picked.sizes);
   const queue = {
     items: sources.map<QueueItem>((source) => {
       const rel = relDirs.get(source) ?? "";
@@ -86,8 +88,8 @@ export async function startQueueFlow() {
   occupy({ type: "batchStart", queue });
   // 表单全程保持用户填的目标目录不动；进行中画面的标题先指向第一个文件。
   const first = queue.items[0];
-  state.runLocalPath = download ? first.target : first.source;
-  state.runRemotePath = download ? first.source : first.target;
+  state.run.localPath = download ? first.target : first.source;
+  state.run.remotePath = download ? first.source : first.target;
   // 整个批量期间表单保持锁定并停在进行中视图：否则每个文件之间表单会被放开，
   // 而「全部已是最新」的批量根本不会进入传输态，用户既看不到进度也无法取消。
   syncBusyLock();
@@ -126,13 +128,13 @@ export async function startQueueFlow() {
         : { ...baseSpec, localPath: item.source, remotePath: item.target };
       item.status = "running";
       const step = new Promise<RunStepResult>((resolve) => {
-        state.resolveQueueStep = resolve;
+        state.run.resolveQueueStep = resolve;
       });
       let started: UploadStart;
       try {
         started = download ? await startOneDownload(spec) : await startOneUpload(spec);
       } catch (error) {
-        state.resolveQueueStep = null;
+        state.run.resolveQueueStep = null;
         setTransferring(false);
         item.status = "failed";
         item.message = clarifyTransferError(describeError(error), commandFailureOf(error));
@@ -140,22 +142,22 @@ export async function startQueueFlow() {
       }
       if (started === "declined") {
         // 批量中不逐个确认，「没有启动」只可能是用户在这个文件预检期间取消了批量。
-        state.resolveQueueStep = null;
+        state.run.resolveQueueStep = null;
         markNotStarted(i);
         break;
       }
       if (started === "identical") {
         // 两端完全一致视为已送达：计入成功，队列结束后的命令照常执行。
-        state.resolveQueueStep = null;
+        state.run.resolveQueueStep = null;
         item.status = "done";
-        item.remote = state.runRemotePath;
-        item.local = state.runLocalPath;
+        item.remote = state.run.remotePath;
+        item.local = state.run.localPath;
         item.identical = true;
         item.message = t("已是最新，跳过");
         continue;
       }
-      item.remote = state.runRemotePath;
-      item.local = state.runLocalPath;
+      item.remote = state.run.remotePath;
+      item.local = state.run.localPath;
       const result = await step;
       item.stats = result.stats;
       if (result.status === "completed") {
@@ -171,7 +173,7 @@ export async function startQueueFlow() {
       }
     }
   } finally {
-    state.resolveQueueStep = null;
+    state.run.resolveQueueStep = null;
     occupy({ type: "batchEnd" });
     // 最后一个文件若是「已相同、跳过」，它的预检结果还留着；那是队列里某个文件的结论，不属于表单。
     clearLastProbe();
@@ -302,11 +304,11 @@ async function restoreSavedBatch(batch: LoadedBatch, profile: ConnectionProfile)
     // 先填保存目录：setSelectedDownloads 会据此判断是否需要补上结尾的 /。
     localPathInput.value = batch.baseDir;
     setSelectedDownloads(paths, remaining, batch.excluded ?? []);
-    state.downloadRoots = batch.roots;
+    state.selection.download.roots = batch.roots;
   } else {
     setSelectedUploads(paths, remaining, batch.excluded ?? []);
     remotePathInput.value = batch.baseDir;
-    state.uploadRoots = batch.roots;
+    state.selection.upload.roots = batch.roots;
   }
   updateResolvedPathHint();
   showTransferView("compose");
@@ -520,18 +522,18 @@ export async function finishQueue(
   // 「当初选择的路径」保持原样，即使选择里只剩没成功的文件：重试产生的历史记录要靠它复用，
   // 换成剩余文件的列表会丢掉相对目录，之后复用时 dist/js/a.js 就被摊平到目标根目录了。
   if (download) {
-    state.downloadRoots = selection.roots;
-    state.downloadExcluded = new Set(selection.excluded);
+    state.selection.download.roots = selection.roots;
+    state.selection.download.excluded = new Set(selection.excluded);
   } else {
-    state.uploadRoots = selection.roots;
-    state.uploadExcluded = new Set(selection.excluded);
+    state.selection.upload.roots = selection.roots;
+    state.selection.upload.excluded = new Set(selection.excluded);
   }
 
   if (done.length === total) {
     // 全部送达：没有剩余工作，下次启动不该再提示继续。没全部成功时留着——
     // 用户在结果页上直接退出应用的话，下次启动还能接着传。
     await clearSavedBatch();
-    state.runPostCommandTemplate = template;
+    state.run.postCommand = template;
     await finishSuccessfulRun(
       download
         ? t("{total} 个文件全部下载完成", { total })

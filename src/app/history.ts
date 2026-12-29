@@ -66,12 +66,12 @@ export function makeButton(label: string, className: string, onClick: () => void
 export function renderPendingTransfers() {
   // 正在传的那个任务不算「未完成」：它的断点就是当前任务本身，列出来只会让人以为有遗留任务。
   // 传输期间表单是锁定的，内容就是这个任务，所以「与表单对应」即「正在传」。
-  const running = state.isTransferring ? state.runDirection : null;
+  const running = state.isTransferring ? state.run.direction : null;
   const isRunningTask = (direction: TransferDirection, cp: UploadCheckpoint | DownloadCheckpoint) =>
     running === direction && checkpointMatchesForm(cp, direction === "download");
   const items: { direction: TransferDirection; cp: UploadCheckpoint | DownloadCheckpoint }[] = [
-    ...state.pendingUploads.map((cp) => ({ direction: "upload" as const, cp })),
-    ...state.pendingDownloads.map((cp) => ({ direction: "download" as const, cp })),
+    ...state.saved.pendingUploads.map((cp) => ({ direction: "upload" as const, cp })),
+    ...state.saved.pendingDownloads.map((cp) => ({ direction: "download" as const, cp })),
   ].filter(({ direction, cp }) => cp.status !== "completed" && !isRunningTask(direction, cp));
 
   navHistoryBadge.textContent = String(items.length);
@@ -115,11 +115,11 @@ export function renderPendingTransfers() {
 export function renderHistory() {
   const query = document.querySelector<HTMLInputElement>("#historySearch")?.value ?? "";
   const filter = document.querySelector<HTMLSelectElement>("#historyFilter")?.value ?? "";
-  const entries = filterHistory(state.historyEntries, query, filter);
+  const entries = filterHistory(state.saved.history, query, filter);
   if (entries.length === 0) {
     const empty = document.createElement("div");
     empty.className = "list-empty";
-    empty.textContent = state.historyEntries.length ? t("没有匹配的传输记录") : t("还没有传输记录");
+    empty.textContent = state.saved.history.length ? t("没有匹配的传输记录") : t("还没有传输记录");
     historyList.replaceChildren(empty);
     return;
   }
@@ -240,7 +240,7 @@ type FeedbackKind = "normal" | "error" | "retry";
  * 否则写到传输页页脚。原先一律写页脚，在历史页点「清除」后看不到任何结果。
  */
 function reportHistoryFeedback(message: string, kind: FeedbackKind = "normal") {
-  if (state.currentPage !== "history") {
+  if (state.ui.page !== "history") {
     setStatus(message, kind);
     return;
   }
@@ -277,7 +277,7 @@ export async function clearCheckpointFor(direction: TransferDirection, cp: Uploa
   try {
     if (download) {
       await invoke("clear_saved_download_checkpoint", { id: cp.id });
-      state.pendingDownloads = state.pendingDownloads.filter((item) => item.id !== cp.id);
+      state.saved.pendingDownloads = state.saved.pendingDownloads.filter((item) => item.id !== cp.id);
       updateTransferStatePanel();
       reportHistoryFeedback(t("断点记录已清除"));
       return;
@@ -291,7 +291,7 @@ export async function clearCheckpointFor(direction: TransferDirection, cp: Uploa
       console.warn("clear checkpoint without connection", error);
     }
     const outcome = await invoke<{ leftover: string | null }>("clear_saved_checkpoint", { request: connection, id: cp.id });
-    state.pendingUploads = state.pendingUploads.filter((item) => item.id !== cp.id);
+    state.saved.pendingUploads = state.saved.pendingUploads.filter((item) => item.id !== cp.id);
     updateTransferStatePanel();
     reportHistoryFeedback(
       outcome.leftover
@@ -311,7 +311,7 @@ export async function clearCheckpointFor(direction: TransferDirection, cp: Uploa
 
 
 export async function loadHistory() {
-  state.historyEntries = await invoke<UploadHistoryEntry[]>("list_upload_history");
+  state.saved.history = await invoke<UploadHistoryEntry[]>("list_upload_history");
   renderHistory();
 }
 
@@ -319,8 +319,8 @@ export async function loadHistory() {
 /** 从磁盘重新读取所有未完成的传输。 */
 async function loadPendingCheckpoints() {
   const saved = await invoke<{ uploads: UploadCheckpoint[]; downloads: DownloadCheckpoint[] }>("list_saved_checkpoints");
-  state.pendingUploads = saved.uploads;
-  state.pendingDownloads = saved.downloads;
+  state.saved.pendingUploads = saved.uploads;
+  state.saved.pendingDownloads = saved.downloads;
 }
 
 
@@ -373,7 +373,7 @@ export async function restoreCheckpointForForm() {
  */
 export async function restoreActiveCheckpoint() {
   await loadPendingCheckpoints();
-  const latest = isDownloadMode() ? state.pendingDownloads[0] : state.pendingUploads[0];
+  const latest = isDownloadMode() ? state.saved.pendingDownloads[0] : state.saved.pendingUploads[0];
   if (latest && !hasServerDraft()) applyCheckpointToForm(latest);
   updateTransferStatePanel();
 }

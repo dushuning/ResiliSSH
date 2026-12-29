@@ -77,7 +77,7 @@ profileSelect.addEventListener("change", async () => {
     updateConnectionSummary();
     return;
   }
-  const profile = state.savedProfiles.find((p) => p.id === id);
+  const profile = state.saved.profiles.find((p) => p.id === id);
   if (profile) await applyProfile(profile);
 });
 
@@ -228,7 +228,7 @@ document.addEventListener("keydown", (event) => {
   if (
     event.key === "Escape" &&
     confirmOverlay.classList.contains("is-visible") &&
-    !state.confirmClosing
+    !state.ui.confirmClosing
   ) {
     closeConfirm("dismissed");
     return;
@@ -263,11 +263,11 @@ remoteBrowseOverlay.addEventListener("click", (event) => {
 
 
 remoteBrowseRefreshBtn.addEventListener("click", () => {
-  if (state.remoteBrowseCurrent) void loadRemoteBrowseDir(state.remoteBrowseCurrent.path);
+  if (state.ui.remoteBrowse) void loadRemoteBrowseDir(state.ui.remoteBrowse.path);
 });
 
 remoteBrowseCopyPathBtn.addEventListener("click", async () => {
-  const path = state.remoteBrowseCurrent?.path;
+  const path = state.ui.remoteBrowse?.path;
   if (!path) return;
   try {
     await copyText(path);
@@ -293,8 +293,8 @@ remoteBrowsePath.addEventListener("keydown", (event) => {
 
 
 remoteBrowseUpBtn.addEventListener("click", () => {
-  if (state.remoteBrowseCurrent?.parent) {
-    void loadRemoteBrowseDir(state.remoteBrowseCurrent.parent);
+  if (state.ui.remoteBrowse?.parent) {
+    void loadRemoteBrowseDir(state.ui.remoteBrowse.parent);
   }
 });
 
@@ -302,13 +302,13 @@ remoteBrowseUpBtn.addEventListener("click", () => {
 remoteBrowseSelectDirBtn.addEventListener("click", () => {
   if (isDownloadMode()) {
     // 保持列表中的显示顺序，下载顺序与用户看到的一致。
-    const picked = (state.remoteBrowseCurrent?.entries ?? [])
+    const picked = (state.ui.remoteBrowse?.entries ?? [])
       .map((entry) => entry.path)
       .filter((path) => remoteBrowsePicked.has(path));
     void applyRemoteDownloadPicks(picked);
     return;
   }
-  const path = state.remoteBrowseCurrent?.path ?? remoteBrowsePath.value.trim();
+  const path = state.ui.remoteBrowse?.path ?? remoteBrowsePath.value.trim();
   if (!path) return;
   applyRemoteBrowseSelection(path, true);
 });
@@ -377,7 +377,7 @@ changeFileBtn.addEventListener("click", () => void pickLocalPaths());
 
 forceOverwriteInput.addEventListener("change", () => {
   updateSaveCommandButton();
-  if (state.lastProbe) updateTransferStatePanel();
+  if (state.probe.last) updateTransferStatePanel();
 });
 
 
@@ -460,8 +460,8 @@ remotePathInput.addEventListener("blur", () => void runBackgroundProbe());
 
 transferBtn.addEventListener("click", async () => {
   if (isBusy()) return;
-  state.activityStartedAt = Date.now();
-  state.runWarnings.clear();
+  state.run.activityStartedAt = Date.now();
+  state.run.warnings.clear();
   occupy({ type: "lock", name: "starting" });
   syncBusyLock();
   // 从这一刻到进入进行中视图之间要确认主机指纹、做一次完整的预检连接，弱网下可达数秒：
@@ -480,7 +480,7 @@ transferBtn.addEventListener("click", async () => {
   } catch (error) {
     setTransferring(false);
     // 后端拒绝启动时已经切到了进行中视图，退回编辑视图让用户看到错误并修改。
-    if (state.currentView === "run") showTransferView("compose");
+    if (state.ui.view === "run") showTransferView("compose");
     // 开始传输是需要解释错误的入口：有错误码时按错误码，没有时（尚未迁移的命令）退回按文案识别。
     setStatus(clarifyTransferError(describeError(error), commandFailureOf(error)), "error");
   } finally {
@@ -532,8 +532,8 @@ copyLogBtn.addEventListener("click", async () => {
     await copyText(activityLog.toText([
       hostInput.value, usernameInput.value, localPathInput.value, remotePathInput.value,
       passwordInput.value, keyPassphraseInput.value, keyPathInput.value, postCommandInput.value,
-      ...state.savedProfiles.flatMap((p) => [p.host, p.username, p.name, p.key_path ?? ""]),
-      ...state.historyEntries.flatMap((e) => [e.host, e.username, e.local_path, e.remote_path]),
+      ...state.saved.profiles.flatMap((p) => [p.host, p.username, p.name, p.key_path ?? ""]),
+      ...state.saved.history.flatMap((e) => [e.host, e.username, e.local_path, e.remote_path]),
     ]));
   } catch (error) {
     // 剪贴板写入可能被系统拒绝；日志页没有状态栏，就在按钮上如实说明没复制成功。
@@ -597,12 +597,12 @@ document.addEventListener("keydown", (event) => {
   }
   // 成功结果页上开始按钮只是被隐藏：不排除的话 ⌘↩ 会把刚完成的传输再跑一遍，连带重复执行传完后命令。
   const startVisible = !transferBtn.classList.contains("hidden");
-  if (event.key === "Enter" && state.currentPage === "transfer" && state.currentView !== "run" && startVisible) {
+  if (event.key === "Enter" && state.ui.page === "transfer" && state.ui.view !== "run" && startVisible) {
     event.preventDefault();
     transferBtn.click();
     return;
   }
-  if (event.key.toLowerCase() === "o" && state.currentPage === "transfer" && state.currentView === "compose" && !isBusy()) {
+  if (event.key.toLowerCase() === "o" && state.ui.page === "transfer" && state.ui.view === "compose" && !isBusy()) {
     event.preventDefault();
     document.querySelector<HTMLButtonElement>("#pickFileBtn")!.click();
   }
@@ -724,7 +724,7 @@ serverListToggle.addEventListener("click", () => {
 document.querySelector("#historySearch")!.addEventListener("input", renderHistory);
 document.querySelector("#historyFilter")!.addEventListener("change", renderHistory);
 document.querySelector<HTMLInputElement>("#logCurrentRun")!.addEventListener("change", (event) => {
-  activityLog.setSince((event.target as HTMLInputElement).checked ? state.activityStartedAt || Date.now() : 0);
+  activityLog.setSince((event.target as HTMLInputElement).checked ? state.run.activityStartedAt || Date.now() : 0);
 });
 
 document.querySelector("#retryCommandBtn")!.addEventListener("click", () => void retryPostCommand());

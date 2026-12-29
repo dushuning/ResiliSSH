@@ -199,8 +199,8 @@ export function updateTransferStatePanel() {
     return;
   }
 
-  if (state.lastProbe) {
-    renderTransferStatePanel(analyzeProbeState(state.lastProbe, isDownloadMode()));
+  if (state.probe.last) {
+    renderTransferStatePanel(analyzeProbeState(state.probe.last, isDownloadMode()));
     return;
   }
 
@@ -234,18 +234,18 @@ function currentProbeKey(): string {
 
 /** 调用时表单必须仍是发起预检时的内容（开始流程中表单已锁定；后台预检由代次保证），这样记下的目标才与结果对应。 */
 export function setLastProbe(probe: RemoteUploadProbe | RemoteDownloadProbe | null) {
-  state.lastProbe = probe;
+  state.probe.last = probe;
   // 批量里预检的是队列中的文件，与表单内容无关：不记目标，免得之后被当成「表单这个目标已经查过」。
-  state.lastProbeKey = probe && !state.activeQueue ? currentProbeKey() : null;
+  state.probe.lastKey = probe && !state.activeQueue ? currentProbeKey() : null;
   updateTransferStatePanel();
 }
 
 
 export function clearLastProbe() {
   // 同时作废在途的后台预检：否则改了路径或切了方向之后，旧请求的结果还会被写回面板。
-  state.backgroundProbeGeneration++;
-  state.lastProbe = null;
-  state.lastProbeKey = null;
+  state.probe.backgroundGeneration++;
+  state.probe.last = null;
+  state.probe.lastKey = null;
   updateTransferStatePanel();
 }
 
@@ -350,7 +350,7 @@ function sharedProbe<T extends RemoteUploadProbe | RemoteDownloadProbe>(
 ): Promise<T> {
   // 按这次请求实际要查的路径判断，而不是表单内容：批量里每个文件的路径并不在表单上。
   const key = probeKey(localPath, remotePath);
-  if (state.inflightProbe?.key === key) return state.inflightProbe.promise as Promise<T>;
+  if (state.probe.inflight?.key === key) return state.probe.inflight.promise as Promise<T>;
 
   const promise = invoke<T>(command, {
     request: {
@@ -360,10 +360,10 @@ function sharedProbe<T extends RemoteUploadProbe | RemoteDownloadProbe>(
     },
   });
   const entry = { key, promise };
-  state.inflightProbe = entry;
+  state.probe.inflight = entry;
   // 成功失败都要让位；只清自己这一条，免得误清之后发出的另一个请求。
   const release = () => {
-    if (state.inflightProbe === entry) state.inflightProbe = null;
+    if (state.probe.inflight === entry) state.probe.inflight = null;
   };
   promise.then(release, release);
   return promise;
@@ -408,9 +408,9 @@ export async function confirmUploadAction(probe: RemoteUploadProbe, forceOverwri
 
 
 export function clearProbeDebounce() {
-  if (state.probeDebounceTimer !== null) {
-    window.clearTimeout(state.probeDebounceTimer);
-    state.probeDebounceTimer = null;
+  if (state.probe.debounceTimer !== null) {
+    window.clearTimeout(state.probe.debounceTimer);
+    state.probe.debounceTimer = null;
   }
 }
 
@@ -418,8 +418,8 @@ export function clearProbeDebounce() {
 export function scheduleBackgroundProbe() {
   if (isBusy()) return;
   clearProbeDebounce();
-  state.probeDebounceTimer = window.setTimeout(() => {
-    state.probeDebounceTimer = null;
+  state.probe.debounceTimer = window.setTimeout(() => {
+    state.probe.debounceTimer = null;
     void runBackgroundProbe();
   }, PROBE_DEBOUNCE_MS);
 }
@@ -432,16 +432,16 @@ export async function runBackgroundProbe() {
   const remotePath = remotePathInput.value.trim();
   if (!localPath || !remotePath) return;
   // 结论还显示着、表单也没变：只是焦点进出了一次输入框，不值得再连一次服务器。
-  if (state.lastProbe && state.lastProbeKey === currentProbeKey()) return;
+  if (state.probe.last && state.probe.lastKey === currentProbeKey()) return;
 
-  const gen = ++state.backgroundProbeGeneration;
+  const gen = ++state.probe.backgroundGeneration;
 
   try {
     validateConnectionBeforeTransfer();
     const probe = isDownloadMode()
       ? await probeRemoteDownload()
       : await probeRemoteUpload();
-    if (gen !== state.backgroundProbeGeneration || isBusy()) return;
+    if (gen !== state.probe.backgroundGeneration || isBusy()) return;
     setLastProbe(probe);
   } catch {
     // 预检失败时不打扰用户，点开始时会再报

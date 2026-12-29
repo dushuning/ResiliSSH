@@ -187,7 +187,7 @@ export function showCommandResult(outcome: CommandOutcome | null, error?: string
     return;
   }
   resultCommand.classList.remove("hidden");
-  resultCommandLine.textContent = `$ ${outcome?.command ?? state.runPostCommandTemplate}`;
+  resultCommandLine.textContent = `$ ${outcome?.command ?? state.run.postCommand}`;
   const output = outcome ? outcome.output_tail.join("\n") : (error ?? "");
   resultCommandOutput.textContent = output || t("（没有输出）");
 }

@@ -42,16 +42,16 @@ export function closeRemoteBrowseOverlay() {
   remoteBrowseOverlay.classList.remove("is-visible");
   // 作废在途的列目录请求：对话框关了之后才返回的结果不能再写进列表。
   // 被作废的请求不会自己恢复按钮（见 loadRemoteBrowseDir），所以在这里恢复。
-  const generation = ++state.remoteBrowseGeneration;
+  const generation = ++state.ui.remoteBrowseGeneration;
   endRemoteBrowseLoading();
   window.setTimeout(() => {
     // 关闭动画期间又被打开（代次已变）：不能把新打开的对话框藏掉、清空。
-    if (generation !== state.remoteBrowseGeneration) return;
+    if (generation !== state.ui.remoteBrowseGeneration) return;
     remoteBrowseOverlay.classList.add("hidden");
     deactivateModal(remoteBrowseOverlay);
     remoteBrowseList.replaceChildren();
     remoteBrowseStatus.textContent = "";
-    state.remoteBrowseCurrent = null;
+    state.ui.remoteBrowse = null;
     hideRemoteBrowseNewDirForm();
   }, CONFIRM_ANIM_MS);
 }
@@ -102,21 +102,21 @@ export async function applyRemoteDownloadPicks(picked: string[]) {
   if (picked.length === 0 || remoteBrowseLoading) return;
   if (!picked.some((path) => remoteBrowsePicked.get(path))) {
     // 带上列表里已知的大小，批量下载才能显示总进度。
-    const sizes = new Map(state.remoteBrowseCurrent?.entries.map((e) => [e.path, e.size]) ?? []);
+    const sizes = new Map(state.ui.remoteBrowse?.entries.map((e) => [e.path, e.size]) ?? []);
     setSelectedDownloads(
       picked,
       picked.map((path) => ({ path, rel_dir: "", size: sizes.get(path) ?? 0 })),
     );
-    state.downloadRoots = [...picked];
+    state.selection.download.roots = [...picked];
     closeRemoteBrowseOverlay();
     return;
   }
-  const generation = ++state.remoteBrowseGeneration;
+  const generation = ++state.ui.remoteBrowseGeneration;
   beginRemoteBrowseLoading();
   setRemoteBrowseStatus(t("正在列出文件夹内容…"));
   try {
     const expanded = await expandRemotePaths(picked);
-    if (generation !== state.remoteBrowseGeneration || !isDownloadMode()) return;
+    if (generation !== state.ui.remoteBrowseGeneration || !isDownloadMode()) return;
     if (expanded.entries.length === 0) {
       setRemoteBrowseStatus(t("所选文件夹里没有可下载的文件"), "error");
       return;
@@ -125,15 +125,15 @@ export async function applyRemoteDownloadPicks(picked: string[]) {
       expanded.entries.map((e) => e.path),
       expanded.entries,
     );
-    state.downloadRoots = [...picked];
+    state.selection.download.roots = [...picked];
     closeRemoteBrowseOverlay();
     reportExpansionWarnings(expanded);
   } catch (error) {
-    if (generation !== state.remoteBrowseGeneration) return;
+    if (generation !== state.ui.remoteBrowseGeneration) return;
     console.warn("remote_browse_expand_failed", { error });
     setRemoteBrowseStatus(describeError(error), "error");
   } finally {
-    if (generation === state.remoteBrowseGeneration) endRemoteBrowseLoading();
+    if (generation === state.ui.remoteBrowseGeneration) endRemoteBrowseLoading();
   }
 }
 
@@ -143,9 +143,9 @@ const SHOW_HIDDEN_STORAGE_KEY = "resiliss-remote-show-hidden";
 remoteBrowseShowHidden.checked = localStorage.getItem(SHOW_HIDDEN_STORAGE_KEY) === "1";
 remoteBrowseShowHidden.addEventListener("change", () => {
   localStorage.setItem(SHOW_HIDDEN_STORAGE_KEY, remoteBrowseShowHidden.checked ? "1" : "0");
-  if (state.remoteBrowseCurrent) {
-    renderRemoteBrowseListing(state.remoteBrowseCurrent);
-    updateRemoteBrowseCount(state.remoteBrowseCurrent);
+  if (state.ui.remoteBrowse) {
+    renderRemoteBrowseListing(state.ui.remoteBrowse);
+    updateRemoteBrowseCount(state.ui.remoteBrowse);
   }
 });
 
@@ -172,13 +172,13 @@ export function updateRemoteBrowseCount(listing: RemoteDirListing) {
 
 export function renderRemoteBrowseListing(listing: RemoteDirListing) {
   // 同目录刷新保留选择；删除或改变类型的条目不能继续使用旧选择。
-  if (state.remoteBrowseCurrent?.path !== listing.path) remoteBrowsePicked.clear();
+  if (state.ui.remoteBrowse?.path !== listing.path) remoteBrowsePicked.clear();
   const available = new Map(listing.entries.map((entry) => [entry.path, entry.is_dir]));
   for (const [path, isDir] of remoteBrowsePicked) {
     if (available.get(path) !== isDir) remoteBrowsePicked.delete(path);
   }
   updateRemoteBrowsePickButton();
-  state.remoteBrowseCurrent = listing;
+  state.ui.remoteBrowse = listing;
   remoteBrowsePath.value = listing.path;
   const breadcrumbs = document.querySelector<HTMLElement>("#remoteBrowseBreadcrumbs");
   breadcrumbs?.replaceChildren(...remoteBreadcrumbs(listing.path).map((part) => {
@@ -277,7 +277,7 @@ export async function createRemoteBrowseDir() {
     return;
   }
 
-  const parentPath = state.remoteBrowseCurrent?.path ?? remoteBrowsePath.value.trim();
+  const parentPath = state.ui.remoteBrowse?.path ?? remoteBrowsePath.value.trim();
   if (!parentPath) {
     setRemoteBrowseStatus(t("请先进入父目录"), "error");
     return;
@@ -287,11 +287,11 @@ export async function createRemoteBrowseDir() {
   remoteBrowseCreateDirBtn.disabled = true;
   setRemoteBrowseStatus(t("正在创建…"));
   // 创建也占一个代次，关闭后返回的结果不能改写下一次浏览。
-  const generation = ++state.remoteBrowseGeneration;
+  const generation = ++state.ui.remoteBrowseGeneration;
 
   try {
     await prepareConnection();
-    if (generation !== state.remoteBrowseGeneration) return;
+    if (generation !== state.ui.remoteBrowseGeneration) return;
     const listing = await invoke<RemoteDirListing>("create_remote_dir", {
       request: {
         ...connectionPayload(),
@@ -299,15 +299,15 @@ export async function createRemoteBrowseDir() {
         dir_name: dirName,
       },
     });
-    if (generation !== state.remoteBrowseGeneration) return;
+    if (generation !== state.ui.remoteBrowseGeneration) return;
     hideRemoteBrowseNewDirForm();
     renderRemoteBrowseListing(listing);
     setRemoteBrowseStatus(t("已创建「{dirName}」", { dirName }));
   } catch (error) {
-    if (generation !== state.remoteBrowseGeneration) return;
+    if (generation !== state.ui.remoteBrowseGeneration) return;
     setRemoteBrowseStatus(describeError(error), "error");
   } finally {
-    if (generation === state.remoteBrowseGeneration) endRemoteBrowseLoading();
+    if (generation === state.ui.remoteBrowseGeneration) endRemoteBrowseLoading();
   }
 }
 
@@ -335,7 +335,7 @@ function endRemoteBrowseLoading() {
   remoteBrowseCreateDirBtn.disabled = false;
   browseRemoteBtn.disabled = isBusy();
   remoteBrowseGoBtn.disabled = false;
-  remoteBrowseUpBtn.disabled = !state.remoteBrowseCurrent?.parent;
+  remoteBrowseUpBtn.disabled = !state.ui.remoteBrowse?.parent;
   remoteBrowseRefreshBtn.disabled = false;
   remoteBrowseSelectDirBtn.disabled = false;
   remoteBrowseNewDirBtn.disabled = false;
@@ -354,19 +354,19 @@ function endRemoteBrowseLoading() {
 export async function loadRemoteBrowseDir(path?: string) {
   if (remoteBrowseLoading) return;
   const target = path?.trim() || remoteBrowsePath.value.trim();
-  const beforeConfirm = state.remoteBrowseGeneration;
-  if (remoteBrowsePicked.size && target !== state.remoteBrowseCurrent?.path) {
+  const beforeConfirm = state.ui.remoteBrowseGeneration;
+  if (remoteBrowsePicked.size && target !== state.ui.remoteBrowse?.path) {
     const confirmed = await showConfirm(t("切换目录"), t("切换目录将清除当前勾选，是否继续？"));
-    if (!confirmed || beforeConfirm !== state.remoteBrowseGeneration) return;
+    if (!confirmed || beforeConfirm !== state.ui.remoteBrowseGeneration) return;
   }
-  const generation = ++state.remoteBrowseGeneration;
-  const isCurrent = () => generation === state.remoteBrowseGeneration;
+  const generation = ++state.ui.remoteBrowseGeneration;
+  const isCurrent = () => generation === state.ui.remoteBrowseGeneration;
   beginRemoteBrowseLoading();
   setRemoteBrowseStatus(t("正在加载…"));
 
   try {
     await prepareConnection();
-    if (generation !== state.remoteBrowseGeneration) return;
+    if (generation !== state.ui.remoteBrowseGeneration) return;
     const listing = await invoke<RemoteDirListing>("list_remote_dir", {
       request: {
         ...connectionPayload(),

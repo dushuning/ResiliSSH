@@ -14,9 +14,9 @@ import type { ReceiptFile, ResultKind, RunStats } from "./types";
 /** 必须在 setTransferring(false) / resetSpeedTracker 之前取，之后计数会被清零。 */
 export function collectRunStats(): RunStats {
   return {
-    elapsedMs: state.runStartedAt > 0 ? Date.now() - state.runStartedAt : 0,
-    movedBytes: Math.max(0, state.progressTransferredBytes - (state.runStartBytes ?? state.progressTransferredBytes)),
-    retries: Math.max(state.retryCount, blockMap.retryCount),
+    elapsedMs: state.run.startedAt > 0 ? Date.now() - state.run.startedAt : 0,
+    movedBytes: Math.max(0, state.run.transferredBytes - (state.run.startBytes ?? state.run.transferredBytes)),
+    retries: Math.max(state.run.retryCount, blockMap.retryCount),
   };
 }
 
@@ -27,17 +27,17 @@ export async function finishSuccessfulRun(
   message: string,
   stats: RunStats,
   remotePaths: string[],
-  files: ReceiptFile[] = [{ local: state.runLocalPath, remote: state.runRemotePath }],
+  files: ReceiptFile[] = [{ local: state.run.localPath, remote: state.run.remotePath }],
   verification = verifySummary.textContent || verificationModeText(),
 ) {
   // 走到这里说明文件都已送达且校验通过（命令失败不影响这一点），可以出具凭证。
-  recordReceipt(state.runDirection, files, stats, verification);
-  if (!state.runPostCommandTemplate) {
+  recordReceipt(state.run.direction, files, stats, verification);
+  if (!state.run.postCommand) {
     showCommandResult(null);
     showResult("ok", title, message, stats);
     return;
   }
-  const { outcome, error } = await runPostCommand(state.runPostCommandTemplate, commandContextFor(remotePaths));
+  const { outcome, error } = await runPostCommand(state.run.postCommand, commandContextFor(remotePaths));
   showCommandResult(outcome, error);
   if (outcome?.exit_code === 0 && !outcome.cancelled && !outcome.timed_out) {
     showResult("ok", title, t("{message}\n已执行命令，退出码 0", { message }), stats);
@@ -69,7 +69,7 @@ export function showResult(
   resultIcon.innerHTML =
     kind === "ok" ? icons.check : kind === "paused" ? icons.pause : icons.alert;
   resultTitle.textContent = title;
-  resultSubtitle.textContent = [subtitle, ...state.runWarnings].filter(Boolean).join("\n");
+  resultSubtitle.textContent = [subtitle, ...state.run.warnings].filter(Boolean).join("\n");
   // 「传完但命令失败」时文件本身已校验通过，校验结论仍然有效，要保留。
   if (kind !== "ok" && kind !== "warn") hideVerifySummary();
   if (kind === "error" || kind === "paused") resultCommand.classList.add("hidden");
@@ -106,7 +106,7 @@ export async function retryPostCommand() {
     endpoint: `${saved.connection.username}@${saved.connection.host}:${saved.connection.port}`, command: saved.template,
   }), { ok: t("仅重试命令"), tone: "warn" });
   if (!confirmed || isBusy() || saved !== retryableCommand) return;
-  state.runPostCommandTemplate = saved.template;
+  state.run.postCommand = saved.template;
   showTransferView("run");
   const { outcome, error } = await runPostCommand(saved.template, saved.context, saved.connection);
   showCommandResult(outcome, error);

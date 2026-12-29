@@ -87,7 +87,7 @@ function cancelFlow({ invoke = async () => {}, ...initial } = {}) {
   const real = realState();
   const { state } = real;
   const { isTransferring = false, commandRunning = false, activeQueue = null, runDirection = 'upload' } = initial;
-  state.runDirection = runDirection;
+  state.run.direction = runDirection;
   if (commandRunning) real.transitionTask({ type: 'command' });
   else if (isTransferring) real.transitionTask({ type: 'start' });
   if (activeQueue) real.occupy({ type: 'batchStart', queue: activeQueue });

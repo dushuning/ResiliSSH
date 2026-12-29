@@ -22,10 +22,10 @@ let miniSpeedText = "";
 
 /** 进入进行中视图前重置分块地图，并写好「谁 → 哪里」的摘要行。 */
 export function beginRunVisuals() {
-  state.progressTotalBytes = 0;
-  state.progressTransferredBytes = 0;
-  state.runStartedAt = Date.now();
-  state.runStartBytes = null;
+  state.run.totalBytes = 0;
+  state.run.transferredBytes = 0;
+  state.run.startedAt = Date.now();
+  state.run.startBytes = null;
   clearReceipt();
   blockMap.reset();
   blockMap.setVerifiedPerBlock(isReliableMode());
@@ -39,10 +39,10 @@ export function beginRunVisuals() {
   mapCaption.textContent = "";
   progressPercent.textContent = "0%";
 
-  const download = state.runDirection === "download";
+  const download = state.run.direction === "download";
   // 标题写的是本次运行的文件，不是表单：批量里表单上一直是目标目录。
-  const local = state.runLocalPath;
-  const remote = state.runRemotePath;
+  const local = state.run.localPath;
+  const remote = state.run.remotePath;
   const host = hostInput.value.trim();
   const name = document.createElement("strong");
   name.textContent = download ? fileNameOf(remote) : fileNameOf(local);
@@ -119,7 +119,7 @@ export function resolveMapPhase(): BlockMapPhase {
   if (
     state.isReconnecting ||
     progressWrap.classList.contains("stalled") ||
-    (state.lastProgressEventAt > 0 && Date.now() - state.lastProgressEventAt >= SPEED_STALE_MS)
+    (state.run.lastProgressEventAt > 0 && Date.now() - state.run.lastProgressEventAt >= SPEED_STALE_MS)
   ) {
     return "waiting";
   }
@@ -139,27 +139,27 @@ export function refreshLiveVisuals() {
   const waiting = phase === "waiting" || phase === "connecting";
   navTransferLive.classList.toggle("hidden", !state.isTransferring);
   navTransferLive.classList.toggle("is-waiting", waiting);
-  miniTransfer.classList.toggle("hidden", !state.isTransferring || state.currentPage === "transfer");
+  miniTransfer.classList.toggle("hidden", !state.isTransferring || state.ui.page === "transfer");
   miniTransfer.classList.toggle("is-waiting", waiting);
   if (!state.isTransferring) return;
 
-  const verb = state.runDirection === "download" ? t("下载") : t("上传");
+  const verb = state.run.direction === "download" ? t("下载") : t("上传");
   const queuePart = state.activeQueue ? ` ${state.activeQueue.index + 1}/${state.activeQueue.items.length}` : "";
   miniTransferLabel.textContent =
     (phase === "connecting" ? t("连接中") : phase === "verifying" ? t("校验中") : waiting ? t("重连中") : t("{verb}中", { verb })) +
     queuePart;
   // 文字用统一的向下取整；填充条用精确比例，移动才平滑。
-  miniTransferPct.textContent = `${floorPercent(state.progressTransferredBytes, state.progressTotalBytes)}%`;
-  const fill = state.progressTotalBytes > 0 ? (state.progressTransferredBytes / state.progressTotalBytes) * 100 : 0;
+  miniTransferPct.textContent = `${floorPercent(state.run.transferredBytes, state.run.totalBytes)}%`;
+  const fill = state.run.totalBytes > 0 ? (state.run.transferredBytes / state.run.totalBytes) * 100 : 0;
   miniTransferFill.style.width = `${fill}%`;
   syncProgressStatsRow();
 }
 
 
 export function estimateTransferSpeedBps(): number | null {
-  if (state.speedSamples.length < 2) return null;
-  const first = state.speedSamples[0];
-  const last = state.speedSamples[state.speedSamples.length - 1];
+  if (state.run.speedSamples.length < 2) return null;
+  const first = state.run.speedSamples[0];
+  const last = state.run.speedSamples[state.run.speedSamples.length - 1];
   const deltaT = (last.t - first.t) / 1000;
   if (deltaT < 0.3) return null;
   const deltaBytes = last.bytes - first.bytes;
@@ -207,8 +207,8 @@ export function showProgressSpeed(text: string, stale = false, brief = text) {
 
 /** 距下一次重连尝试还剩几秒；0 表示退避已结束（正在连接），或后端没有给出退避时间。 */
 function retryCountdownSecs(): number {
-  if (state.retryScheduledAt <= 0 || state.retryDelayMs <= 0) return 0;
-  return Math.max(0, Math.ceil((state.retryScheduledAt + state.retryDelayMs - Date.now()) / MS_PER_SECOND));
+  if (state.run.retryScheduledAt <= 0 || state.run.retryDelayMs <= 0) return 0;
+  return Math.max(0, Math.ceil((state.run.retryScheduledAt + state.run.retryDelayMs - Date.now()) / MS_PER_SECOND));
 }
 
 
@@ -219,7 +219,7 @@ function retryCountdownSecs(): number {
  * 只需要最关键的那一段。
  */
 function linkTroubleText(): { full: string; brief: string } {
-  const secs = Math.floor(Math.max(0, Date.now() - state.lastProgressEventAt) / MS_PER_SECOND);
+  const secs = Math.floor(Math.max(0, Date.now() - state.run.lastProgressEventAt) / MS_PER_SECOND);
   // 还没有重连事件：连接没断，只是迟迟没有数据。后端静默超过它自己的阈值会主动断开重连，这里先交代这一点。
   if (!state.isReconnecting) {
     const silent = t("已 {secs} 秒没有响应", { secs });
@@ -228,7 +228,7 @@ function linkTroubleText(): { full: string; brief: string } {
   const remaining = retryCountdownSecs();
   const action = remaining > 0 ? t("{remaining} 秒后自动重连", { remaining }) : t("正在自动重连…");
   const parts = [remaining > 0 ? t("连接中断") : t("连接已中断 {secs} 秒", { secs }), action];
-  if (state.retryCount > 0) parts.push(t("第 {attempt} 次", { attempt: state.retryCount }));
+  if (state.run.retryCount > 0) parts.push(t("第 {attempt} 次", { attempt: state.run.retryCount }));
   return { full: parts.join(STATUS_SEPARATOR), brief: action };
 }
 
@@ -239,7 +239,7 @@ function linkTroubleText(): { full: string; brief: string } {
  * 否则各处各写一套文案，徽章说「等待」而副文本说「重连」这类自相矛盾就会出现。
  */
 export function showLinkTrouble() {
-  applyActiveTransferBadge(state.runDirection);
+  applyActiveTransferBadge(state.run.direction);
   const text = linkTroubleText();
   showProgressSpeed(text.full, true, text.brief);
   // 卡住时没有可信的速度，总进度里的剩余时间也必须去掉，否则会停在卡住前的乐观数字上。
@@ -257,7 +257,7 @@ export function hideProgressSpeed() {
 }
 
 
-export function updateProgressDetail(transferred: number, total: number, retries = state.retryCount) {
+export function updateProgressDetail(transferred: number, total: number, retries = state.run.retryCount) {
   if (total > 0 && state.isTransferring) {
     progressDetail.textContent = formatProgressDetail(transferred, total, retries);
     progressDetail.classList.remove("hidden");
@@ -292,9 +292,9 @@ export function hideTransferStatus() {
 export function updateProgress(transferred: number, total: number, doneRanges?: ByteRange[]) {
   // 只在传输进行中驱动地图：空闲时恢复断点也会调用这里，不能把断点进度当成本次起点。
   if (!state.isTransferring) return;
-  state.progressTotalBytes = total;
-  state.progressTransferredBytes = transferred;
-  if (state.runStartBytes === null) state.runStartBytes = transferred;
+  state.run.totalBytes = total;
+  state.run.transferredBytes = transferred;
+  if (state.run.startBytes === null) state.run.startBytes = transferred;
   progressPercent.textContent = formatProgressPercent(transferred, total) || "0%";
   progressPercent.setAttribute("aria-valuenow", String(total > 0 ? Math.min(100, Math.floor(transferred / total * 100)) : 0));
   updateDockProgress(transferred, total);
@@ -322,10 +322,10 @@ export function syncMapLegend() {
 
 
 export function resetSpeedTracker() {
-  state.lastProgressEventAt = 0;
-  state.speedSamples = [];
-  state.retryDelayMs = 0;
-  state.retryScheduledAt = 0;
+  state.run.lastProgressEventAt = 0;
+  state.run.speedSamples = [];
+  state.run.retryDelayMs = 0;
+  state.run.retryScheduledAt = 0;
   hideProgressSpeed();
   progressWrap.classList.remove("stalled");
   progressDetail.classList.add("hidden");
@@ -333,9 +333,9 @@ export function resetSpeedTracker() {
 
 
 export function markProgressActivity() {
-  state.lastProgressEventAt = Date.now();
-  state.retryDelayMs = 0;
-  state.retryScheduledAt = 0;
+  state.run.lastProgressEventAt = Date.now();
+  state.run.retryDelayMs = 0;
+  state.run.retryScheduledAt = 0;
   const wasStalled = progressWrap.classList.contains("stalled");
   const wasReconnecting = state.isReconnecting;
   progressWrap.classList.remove("stalled");
@@ -353,9 +353,9 @@ export function markProgressActivity() {
 export function recordSpeedSample(bytes: number) {
   markProgressActivity();
   const now = Date.now();
-  state.speedSamples.push({ t: now, bytes });
-  while (state.speedSamples.length > 0 && now - state.speedSamples[0].t > SPEED_SAMPLE_WINDOW_MS) {
-    state.speedSamples.shift();
+  state.run.speedSamples.push({ t: now, bytes });
+  while (state.run.speedSamples.length > 0 && now - state.run.speedSamples[0].t > SPEED_SAMPLE_WINDOW_MS) {
+    state.run.speedSamples.shift();
   }
 }
 
@@ -372,7 +372,7 @@ export function updateQueueChip(speedBps: number | null) {
   }
   const parts = [t("第 {p1} / {length} 个", { p1: queue.index + 1, length: queue.items.length })];
   if (queue.totalBytes > 0) {
-    const processed = Math.min(queue.totalBytes, queue.doneBytes + state.progressTransferredBytes);
+    const processed = Math.min(queue.totalBytes, queue.doneBytes + state.run.transferredBytes);
     parts.push(`${formatBytes(processed)} / ${formatBytes(queue.totalBytes)}`);
     if (speedBps && speedBps > 0 && processed < queue.totalBytes) {
       const eta = formatEtaSeconds((queue.totalBytes - processed) / speedBps);
@@ -390,12 +390,12 @@ export function refreshSpeedDisplay() {
   // 之前的数据，不拦住的话每秒都会把「正在自动重连」「校验中」盖回一个已经不成立的速度。
   if (state.isReconnecting || state.isFullVerifying) return;
 
-  const elapsed = Date.now() - state.lastProgressEventAt;
+  const elapsed = Date.now() - state.run.lastProgressEventAt;
   if (elapsed >= SPEED_STALE_MS) {
     return;
   }
 
-  if (state.speedSamples.length < 2) {
+  if (state.run.speedSamples.length < 2) {
     showProgressSpeed(t("剩余时间估算中…"));
     return;
   }
@@ -412,8 +412,8 @@ export function refreshSpeedDisplay() {
 
   updateQueueChip(speed);
   let speedText = `${formatBytes(speed)}/s`;
-  const transferred = state.speedSamples[state.speedSamples.length - 1]?.bytes ?? 0;
-  const total = state.progressTotalBytes;
+  const transferred = state.run.speedSamples[state.run.speedSamples.length - 1]?.bytes ?? 0;
+  const total = state.run.totalBytes;
   if (total > transferred && speed > 0) {
     const eta = formatEtaSeconds((total - transferred) / speed);
     if (eta) speedText += t(" · 约 {eta}", { eta });
@@ -430,13 +430,13 @@ export function refreshStallUi() {
   // 但弱网下握手可能要十几秒，必须让用户看到等待时间在走，而不是一行静止的文字。
   if (state.isConnecting) {
     applyActiveTransferBadge(isDownloadMode() ? "download" : "upload");
-    const secs = Math.floor((Date.now() - state.runStartedAt) / MS_PER_SECOND);
+    const secs = Math.floor((Date.now() - state.run.startedAt) / MS_PER_SECOND);
     showProgressSpeed(`${t("正在建立 SSH 连接…")} (${t("已等待 {secs}s", { secs })})`);
     refreshLiveVisuals();
     return;
   }
 
-  if (state.lastProgressEventAt === 0) return;
+  if (state.run.lastProgressEventAt === 0) return;
 
   if (state.isChunkVerifying) {
     return;
@@ -445,12 +445,12 @@ export function refreshStallUi() {
   // 整体校验期间后端只在开始时发一次事件，之后要等远端算完整个文件的哈希才有下文。
   // 这段沉默是正常的，不能当成「无响应」；改为显示已校验多久，让用户看到它在走。
   if (state.isFullVerifying) {
-    const secs = Math.floor((Date.now() - state.lastProgressEventAt) / MS_PER_SECOND);
+    const secs = Math.floor((Date.now() - state.run.lastProgressEventAt) / MS_PER_SECOND);
     showProgressSpeed(`${state.task.kind === "transfer" && state.task.phase === "committing" ? t("提交中") : t("校验中")} (${t("已等待 {secs}s", { secs })})`);
     return;
   }
 
-  const elapsed = Date.now() - state.lastProgressEventAt;
+  const elapsed = Date.now() - state.run.lastProgressEventAt;
   // 重连中每秒都刷新（倒计时在走）；没有重连事件时，沉默超过阈值才提示。
   if (elapsed < SPEED_STALE_MS && !state.isReconnecting) return;
 
@@ -461,20 +461,20 @@ export function refreshStallUi() {
 
 export function startProgressWatchdog() {
   stopProgressWatchdog();
-  state.lastProgressEventAt = Date.now();
-  state.progressWatchdogTimer = window.setInterval(refreshStallUi, SPEED_REFRESH_MS);
-  state.speedDisplayTimer = window.setInterval(refreshSpeedDisplay, SPEED_REFRESH_MS);
+  state.run.lastProgressEventAt = Date.now();
+  state.ui.progressWatchdogTimer = window.setInterval(refreshStallUi, SPEED_REFRESH_MS);
+  state.ui.speedDisplayTimer = window.setInterval(refreshSpeedDisplay, SPEED_REFRESH_MS);
 }
 
 
 export function stopProgressWatchdog() {
-  if (state.progressWatchdogTimer !== null) {
-    window.clearInterval(state.progressWatchdogTimer);
-    state.progressWatchdogTimer = null;
+  if (state.ui.progressWatchdogTimer !== null) {
+    window.clearInterval(state.ui.progressWatchdogTimer);
+    state.ui.progressWatchdogTimer = null;
   }
-  if (state.speedDisplayTimer !== null) {
-    window.clearInterval(state.speedDisplayTimer);
-    state.speedDisplayTimer = null;
+  if (state.ui.speedDisplayTimer !== null) {
+    window.clearInterval(state.ui.speedDisplayTimer);
+    state.ui.speedDisplayTimer = null;
   }
 }
 
@@ -484,7 +484,7 @@ export function renderTaskStages() {
   const task = state.task;
   const phase = task.kind === "transfer" ? task.phase : task.kind;
   const index = phase === "connecting" ? 0 : ["transferring", "chunk_verifying", "reconnecting"].includes(phase) ? 1 : phase === "verifying" ? 2 : phase === "committing" ? 3 : 4;
-  const labels = [t("连接"), t("传输"), t("校验"), t("提交"), state.runPostCommandTemplate ? t("命令") : t("完成")];
+  const labels = [t("连接"), t("传输"), t("校验"), t("提交"), state.run.postCommand ? t("命令") : t("完成")];
   const stages = document.querySelector<HTMLOListElement>("#taskStages");
   if (stages) stages.replaceChildren(...labels.map((label, i) => {
     const item = document.createElement("li");

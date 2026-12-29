@@ -70,7 +70,7 @@ export function syncBusyLock() {
   // setTransferFormLocked 会连方向单选一起放开，方向还要看当前视图。
   syncDirectionLock();
   if (busy) { invalidateSelectionRequest(); return; }
-  state.taskConnection = null;
+  state.run.connection = null;
   // 解锁是「一律启用」，而这两个星标还取决于是否选了已保存的服务器、是否填了内容。
   updateBookmarkButton();
   updateSaveCommandButton();
@@ -92,17 +92,17 @@ export function resetCancelButton() {
  * 要做主机指纹确认和一次完整的预检连接，弱网下可达数秒；只禁用按钮看起来就像卡死了。
  */
 export function showStartPhase(message: string) {
-  state.startPhaseText = message;
+  state.run.startPhaseText = message;
   showTransferStatus(message);
 }
 
 
 /** 只清掉自己写的阶段提示：期间如果已被错误信息等替换，就保留那条信息。 */
 export function clearStartPhase() {
-  if (state.startPhaseText && statusText.textContent === state.startPhaseText) {
+  if (state.run.startPhaseText && statusText.textContent === state.run.startPhaseText) {
     statusText.textContent = "";
   }
-  state.startPhaseText = "";
+  state.run.startPhaseText = "";
 }
 
 
@@ -113,12 +113,12 @@ export function setTransferring(running: boolean, finishing = false) {
   if (!running && !state.activeQueue) clearDockProgress();
   syncBusyLock();
   if (running) {
-    state.noProgressRetries = 0;
-    state.bytesAtLastRetry = -1;
+    state.run.noProgressRetries = 0;
+    state.run.bytesAtLastRetry = -1;
     // 上一次如果以「停止命令」收尾，按钮文案还停在那里。
     cancelBtn.textContent = t("取消传输");
     transitionTask({ type: "phase", phase: "connecting" });
-    state.runDirection = state.transferDirection;
+    state.run.direction = state.transferDirection;
     clearProbeDebounce();
     clearLastProbe();
     hideVerifySummary();
@@ -128,8 +128,8 @@ export function setTransferring(running: boolean, finishing = false) {
     startProgressWatchdog();
   } else {
     resetCancelButton();
-    state.retryDelayMs = 0;
-    state.retryScheduledAt = 0;
+    state.run.retryDelayMs = 0;
+    state.run.retryScheduledAt = 0;
     stopProgressWatchdog();
     progressDetail.classList.add("hidden");
     hideProgressSpeed();
@@ -142,7 +142,7 @@ export function setTransferring(running: boolean, finishing = false) {
 
 /** 传输页三种视图互斥：编辑 → 进行中 → 结果；页脚按钮随视图切换，主操作位置保持不变。 */
 export function showTransferView(view: TransferView) {
-  state.currentView = view;
+  state.ui.view = view;
   // 进入进行中视图后由视图自己说明状态，页脚的阶段提示不再需要。
   if (view === "run") clearStartPhase();
   composeView.classList.toggle("hidden", view !== "compose");
@@ -163,7 +163,7 @@ export function syncDirectionLock() {
   document
     .querySelectorAll<HTMLInputElement>('input[name="transferDirection"]')
     .forEach((el) => {
-      el.disabled = state.currentView !== "compose";
+      el.disabled = state.ui.view !== "compose";
     });
 }
 
@@ -172,7 +172,7 @@ export function updateTransferButtonLabel() {
   const verb = isDownloadMode() ? t("下载") : t("上传");
   // 成功后唯一的下一步是「再传一个」，把它升级为主按钮；其他情况它只是次要的「返回修改」。
   // 「传完但命令失败」也算传输成功：下一步同样是「再传一个」，重试传输没有意义。
-  const successResult = state.currentView === "result" && resultCard.dataset.transferOk === "1";
+  const successResult = state.ui.view === "result" && resultCard.dataset.transferOk === "1";
   resultBackBtn.classList.toggle("btn-primary", successResult);
   resultBackBtn.classList.toggle("btn-large", successResult);
   resultBackBtn.classList.toggle("btn-secondary", !successResult);
@@ -182,8 +182,8 @@ export function updateTransferButtonLabel() {
     return;
   }
   resultBackBtn.textContent = t("返回修改");
-  if (state.currentView === "result") {
-    const queued = isDownloadMode() ? state.selectedDownloads.length : state.selectedUploads.length;
+  if (state.ui.view === "result") {
+    const queued = state.selection[state.transferDirection].paths.length;
     const retryLabel = isQueueSelection() ? t("重试 {length} 个文件", { length: queued }) : t("重试");
     transferBtn.innerHTML = resultCard.classList.contains("paused") ? t("继续传输") : retryLabel;
   } else {
@@ -307,8 +307,8 @@ export async function startDownloadFlow() {
 /** 预检、确认、启动一个下载；与 startOneUpload 对称，批量下载逐个调用它。 */
 export async function startOneDownload(spec: RunSpec = readRunSpec()): Promise<UploadStart> {
   // 预检之前先按请求的路径记下，进行中画面据此显示「正在处理哪个文件」；预检解析出确切路径后再更新。
-  state.runRemotePath = spec.remotePath;
-  state.runLocalPath = spec.localPath;
+  state.run.remotePath = spec.remotePath;
+  state.run.localPath = spec.localPath;
   const probe = await probeRemoteDownload(spec.localPath, spec.remotePath);
   clearStartPhase();
   // 批量中用户在预检期间点了取消：这个文件不再启动，交回队列收尾。
@@ -320,10 +320,10 @@ export async function startOneDownload(spec: RunSpec = readRunSpec()): Promise<U
   }
   if (probe.action === "identical" && !spec.forceOverwrite) {
     showDownloadProbeResult(probe);
-    state.runRemotePath = probe.resolved_remote_path;
-    state.runLocalPath = probe.resolved_local_path;
+    state.run.remotePath = probe.resolved_remote_path;
+    state.run.localPath = probe.resolved_local_path;
     // 传完后命令只用于上传，下载不执行（该字段在下载模式下是隐藏的）。
-    state.runPostCommandTemplate = "";
+    state.run.postCommand = "";
     return "identical";
   }
   const confirmed = await confirmDownloadAction(probe, spec.forceOverwrite);
@@ -331,12 +331,12 @@ export async function startOneDownload(spec: RunSpec = readRunSpec()): Promise<U
 
   const forceOverwrite =
     probe.action === "full_redownload" || spec.forceOverwrite;
-  state.runRemotePath = probe.resolved_remote_path;
-  state.runLocalPath = probe.resolved_local_path;
-  state.runPostCommandTemplate = "";
+  state.run.remotePath = probe.resolved_remote_path;
+  state.run.localPath = probe.resolved_local_path;
+  state.run.postCommand = "";
 
   setTransferring(true);
-  state.retryCount = 0;
+  state.run.retryCount = 0;
   resetSpeedTracker();
   transitionTask({ type: "phase", phase: "connecting" });
   setProgressState("uploading");
@@ -371,10 +371,10 @@ export async function startUploadFlow() {
  */
 export async function finishIdenticalTransfer(direction: TransferDirection) {
   const download = direction === "download";
-  state.runDirection = direction;
+  state.run.direction = direction;
   beginRunVisuals();
   showTransferView("run");
-  const probe = state.lastProbe;
+  const probe = state.probe.last;
   const size = probe ? (download ? probe.remote_size : probe.local_size) : 0;
   blockMap.update(size, size);
   blockMap.setPhase("completed");
@@ -383,16 +383,16 @@ export async function finishIdenticalTransfer(direction: TransferDirection) {
     download ? t("本地已是最新") : t("远端已是最新"),
     download ? t("本地已有完全相同的文件，无需下载") : t("远端已有完全相同的文件，无需上传"),
     { elapsedMs: 0, movedBytes: 0, retries: 0 },
-    [state.runRemotePath],
-    [{ local: state.runLocalPath, remote: state.runRemotePath, skipped: true }],
+    [state.run.remotePath],
+    [{ local: state.run.localPath, remote: state.run.remotePath, skipped: true }],
   );
 }
 
 
 export async function startOneUpload(spec: RunSpec = readRunSpec()): Promise<UploadStart> {
   // 预检之前先按请求的路径记下，进行中画面据此显示「正在处理哪个文件」；预检解析出确切路径后再更新。
-  state.runRemotePath = spec.remotePath;
-  state.runLocalPath = spec.localPath;
+  state.run.remotePath = spec.remotePath;
+  state.run.localPath = spec.localPath;
   const probe = await probeRemoteUpload(spec.localPath, spec.remotePath);
   clearStartPhase();
   // 批量中用户在预检期间点了取消：这个文件不再启动，交回队列收尾。
@@ -405,9 +405,9 @@ export async function startOneUpload(spec: RunSpec = readRunSpec()): Promise<Upl
   // 勾了「忽略断点，重新传输」说明用户明确要重传，此时不走跳过逻辑。
   if (probe.action === "identical" && !spec.forceOverwrite) {
     showProbeResult(probe);
-    state.runRemotePath = probe.resolved_remote_path;
-    state.runLocalPath = spec.localPath;
-    state.runPostCommandTemplate = spec.postCommand;
+    state.run.remotePath = probe.resolved_remote_path;
+    state.run.localPath = spec.localPath;
+    state.run.postCommand = spec.postCommand;
     return "identical";
   }
   const confirmed = await confirmUploadAction(probe, spec.forceOverwrite);
@@ -415,12 +415,12 @@ export async function startOneUpload(spec: RunSpec = readRunSpec()): Promise<Upl
 
   const forceOverwrite =
     probe.action === "full_reupload" || spec.forceOverwrite;
-  state.runRemotePath = probe.resolved_remote_path;
-  state.runLocalPath = spec.localPath;
-  state.runPostCommandTemplate = spec.postCommand;
+  state.run.remotePath = probe.resolved_remote_path;
+  state.run.localPath = spec.localPath;
+  state.run.postCommand = spec.postCommand;
 
   setTransferring(true);
-  state.retryCount = 0;
+  state.run.retryCount = 0;
   resetSpeedTracker();
   transitionTask({ type: "phase", phase: "connecting" });
   setProgressState("uploading");
@@ -468,19 +468,19 @@ export const COMPLETE_REVEAL_MS = 1100;
 const NO_PROGRESS_RETRY_WARNING = 3;
 
 export function handleRetryEvent(event: UploadRetryEvent | DownloadRetryEvent) {
-  state.noProgressRetries = state.progressTransferredBytes <= state.bytesAtLastRetry ? state.noProgressRetries + 1 : 1;
-  state.bytesAtLastRetry = state.progressTransferredBytes;
-  state.retryCount = event.retry_count;
-  state.retryDelayMs = event.delay_ms;
-  state.retryScheduledAt = Date.now();
-  state.speedSamples = [];
+  state.run.noProgressRetries = state.run.transferredBytes <= state.run.bytesAtLastRetry ? state.run.noProgressRetries + 1 : 1;
+  state.run.bytesAtLastRetry = state.run.transferredBytes;
+  state.run.retryCount = event.retry_count;
+  state.run.retryDelayMs = event.delay_ms;
+  state.run.retryScheduledAt = Date.now();
+  state.run.speedSamples = [];
   transitionTask({ type: "phase", phase: "reconnecting" });
 
   blockMap.markRetry();
   syncMapLegend();
-  updateProgressDetail(state.progressTransferredBytes, state.progressTotalBytes, state.retryCount);
+  updateProgressDetail(state.run.transferredBytes, state.run.totalBytes, state.run.retryCount);
   showLinkTrouble();
-  const repeated = state.noProgressRetries >= NO_PROGRESS_RETRY_WARNING;
+  const repeated = state.run.noProgressRetries >= NO_PROGRESS_RETRY_WARNING;
   showTransferStatus(repeated ? `${event.message}\n${t("多次重连仍无进展，请检查磁盘空间、权限或网络；可取消后重新预检。")}` : event.message, "retry");
 }
 
@@ -496,9 +496,9 @@ export function handleProgressUpdate(
   doneRanges?: ByteRange[],
   failure?: TransferFailure,
 ) {
-  state.retryCount = retry_count;
+  state.run.retryCount = retry_count;
   if (status === "permission_warning") {
-    state.runWarnings.add(t("内容传输成功后仍需检查文件权限：原文件权限未能保留。"));
+    state.run.warnings.add(t("内容传输成功后仍需检查文件权限：原文件权限未能保留。"));
     return;
   }
 
@@ -516,7 +516,7 @@ export function handleProgressUpdate(
 
   // 批量中的文件：历史与断点由队列在整批结束时统一刷新（见 finishQueue），
   // 每个文件都重新读一遍历史和断点文件，几百个文件就是几百次无用的往返。
-  const inQueue = Boolean(state.resolveQueueStep);
+  const inQueue = Boolean(state.run.resolveQueueStep);
 
   if (status === "completed") {
     updateProgress(transferred, total, doneRanges);
@@ -540,8 +540,8 @@ export function handleProgressUpdate(
     forgetCheckpointForRun(!uploading);
     updateTransferStatePanel();
     // 队列中的单个文件完成：交回调度器继续下一个，不展示单文件结果页。
-    if (state.resolveQueueStep) {
-      state.resolveQueueStep({ status: "completed", message, stats });
+    if (state.run.resolveQueueStep) {
+      state.run.resolveQueueStep({ status: "completed", message, stats });
       return;
     }
     void loadHistory();
@@ -552,11 +552,11 @@ export function handleProgressUpdate(
         // 有传完后命令时，这里会同步进入「命令执行中」，下面的解锁判断仍是忙碌。
         const title = uploading ? t("上传完成") : t("下载完成");
         // 副标题写「什么传到了哪里」；后端消息只有带额外信息（如重试次数）时才值得再显示一遍。
-        const route = `${fileNameOf(state.runRemotePath)} → ${
-          uploading ? `${hostInput.value.trim()}:${state.runRemotePath}` : state.runLocalPath
+        const route = `${fileNameOf(state.run.remotePath)} → ${
+          uploading ? `${hostInput.value.trim()}:${state.run.remotePath}` : state.run.localPath
         }`;
         const subtitle = message && message !== title ? `${route}\n${message}` : route;
-        void finishSuccessfulRun(title, subtitle, stats, [state.runRemotePath]);
+        void finishSuccessfulRun(title, subtitle, stats, [state.run.remotePath]);
       }
       syncBusyLock();
     }, prefersReducedMotion() ? 0 : COMPLETE_REVEAL_MS);
@@ -571,10 +571,10 @@ export function handleProgressUpdate(
     hideVerifySummary();
     blockMap.setPhase("cancelled");
     statusText.textContent = "";
-    if (state.resolveQueueStep) {
+    if (state.run.resolveQueueStep) {
       // 批量中不回填表单：断点里存的是当前这一个文件的完整路径，回填会把用户填的目标目录
       // 换成文件路径，之后「继续传输」剩余文件就全传进以文件名命名的目录里。
-      state.resolveQueueStep({ status: "cancelled", message, stats });
+      state.run.resolveQueueStep({ status: "cancelled", message, stats });
       return;
     }
     void restoreCheckpointForForm();
@@ -605,8 +605,8 @@ export function handleProgressUpdate(
     hideVerifySummary();
     blockMap.setPhase("failed");
     statusText.textContent = "";
-    if (state.resolveQueueStep) {
-      state.resolveQueueStep({ status: "failed", message, stats, failure });
+    if (state.run.resolveQueueStep) {
+      state.run.resolveQueueStep({ status: "failed", message, stats, failure });
       return;
     }
     void refreshCheckpointFromDisk();

@@ -12,7 +12,7 @@ function element() {
 }
 function setup({ expand = async () => ({ entries: [] }), confirm = async () => true, invoke = async () => listing, prepare = async () => {}, isBusy = () => false } = {}) {
   const dom = new Proxy({}, { get(target, name) { return target[name] ??= element(); } });
-  const state = { remoteBrowseGeneration: 0, remoteBrowseCurrent: null };
+  const state = { ui: { remoteBrowseGeneration: 0, remoteBrowse: null } };
   const selected = [];
   const module = loadModule('src/app/remoteBrowse.ts', {
     '../ui/modalFocus': { activateModal() {}, deactivateModal() {} },
@@ -54,7 +54,7 @@ test('declining navigation preserves directory and selection without requesting 
   m.remoteBrowsePicked.set('/data/a', false);
   await m.loadRemoteBrowseDir('/other');
   assert.equal(calls, 0);
-  assert.equal(state.remoteBrowseCurrent.path, '/data');
+  assert.equal(state.ui.remoteBrowse.path, '/data');
   assert.equal(m.remoteBrowsePicked.size, 1);
 });
 

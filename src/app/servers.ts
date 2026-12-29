@@ -18,7 +18,7 @@ export const RECENT_DIR_LIMIT = 6;
 
 
 export function currentProfile(): ConnectionProfile | undefined {
-  return state.savedProfiles.find((p) => p.id === profileSelect.value);
+  return state.saved.profiles.find((p) => p.id === profileSelect.value);
 }
 
 
@@ -29,14 +29,14 @@ export async function saveProfileExtras(
   const updated = await invoke<ConnectionProfile>("update_connection_profile_extras", {
     request: { id: profile.id, ...changes },
   });
-  const index = state.savedProfiles.findIndex((p) => p.id === updated.id);
-  if (index >= 0) state.savedProfiles[index] = updated;
+  const index = state.saved.profiles.findIndex((p) => p.id === updated.id);
+  if (index >= 0) state.saved.profiles[index] = updated;
   return updated;
 }
 
 
 export function restoreCredentialsFromProfile(host: string, port: number, username: string) {
-  const profile = state.savedProfiles.find(
+  const profile = state.saved.profiles.find(
     (p) => p.host === host && p.port === port && p.username === username,
   );
   if (!profile) return;
@@ -56,7 +56,7 @@ export function restoreCredentialsFromProfile(host: string, port: number, userna
 
 /** 按 host/port/user 找到已保存的服务器，用于带出凭据；找不到时只回填地址。 */
 export function findProfileFor(host: string, port: number, username: string): ConnectionProfile | undefined {
-  return state.savedProfiles.find((p) => p.host === host && p.port === port && p.username === username);
+  return state.saved.profiles.find((p) => p.host === host && p.port === port && p.username === username);
 }
 
 
@@ -82,11 +82,11 @@ export async function restoreLastServer() {
   // 断点属于未保存的服务器时，下拉框是空的、回填的地址又被记成了草稿基线（不算未保存的编辑），
   // 前两个条件都拦不住；再套用上次的服务器，表单就成了「断点的文件路径 + 另一台服务器的地址」。
   // 所以地址栏已有内容就不再覆盖。
-  if (hasServerDraft() || profileSelect.value || hostInput.value.trim() || state.savedProfiles.length === 0) return;
+  if (hasServerDraft() || profileSelect.value || hostInput.value.trim() || state.saved.profiles.length === 0) return;
   const lastId = localStorage.getItem(LAST_SERVER_STORAGE_KEY);
   const profile =
-    state.savedProfiles.find((p) => p.id === lastId) ??
-    (state.savedProfiles.length === 1 ? state.savedProfiles[0] : undefined);
+    state.saved.profiles.find((p) => p.id === lastId) ??
+    (state.saved.profiles.length === 1 ? state.saved.profiles[0] : undefined);
   if (!profile) return;
   profileSelect.value = profile.id;
   await applyProfile(profile);
@@ -162,14 +162,14 @@ export async function applyProfile(profile: ConnectionProfile) {
 
 
 export async function loadProfiles() {
-  state.savedProfiles = await invoke<ConnectionProfile[]>("list_saved_profiles");
+  state.saved.profiles = await invoke<ConnectionProfile[]>("list_saved_profiles");
   profileSelect.replaceChildren();
   const defaultOption = document.createElement("option");
   defaultOption.value = "";
   defaultOption.textContent = t("未保存的服务器");
   profileSelect.appendChild(defaultOption);
 
-  for (const profile of state.savedProfiles) {
+  for (const profile of state.saved.profiles) {
     const option = document.createElement("option");
     option.value = profile.id;
     option.textContent = profile.name;
@@ -182,7 +182,7 @@ export async function loadProfiles() {
 
 
 export function profileById(id: string | null | undefined): ConnectionProfile | undefined {
-  return id ? state.savedProfiles.find((p) => p.id === id) : undefined;
+  return id ? state.saved.profiles.find((p) => p.id === id) : undefined;
 }
 
 
@@ -196,7 +196,7 @@ export function renderJumpOptions() {
   const direct = document.createElement("option");
   direct.value = "";
   direct.textContent = t("直接连接");
-  const candidates = state.savedProfiles.filter((p) => p.id !== selfId && !jumpChainIncludes(p, selfId));
+  const candidates = state.saved.profiles.filter((p) => p.id !== selfId && !jumpChainIncludes(p, selfId));
   jumpProfileSelect.replaceChildren(
     direct,
     ...candidates.map((p) => {
@@ -234,14 +234,14 @@ export function setJumpSelection(jumpId: string | null | undefined) {
  * 先按名称（导入时名称默认就是别名），再按地址。找不到返回 undefined，由调用方提示先保存跳板机。
  */
 export function findProfileForJumpSpec(spec: string): ConnectionProfile | undefined {
-  const byName = state.savedProfiles.find((p) => p.name === spec);
+  const byName = state.saved.profiles.find((p) => p.name === spec);
   if (byName) return byName;
   const match = /^(?:([^@]+)@)?(\[[^\]]+\]|[^:]+)(?::(\d+))?$/.exec(spec);
   if (!match) return undefined;
   const [, user, rawHost, rawPort] = match;
   const host = rawHost.replace(/^\[|\]$/g, "");
   const port = rawPort ? Number(rawPort) : DEFAULT_SSH_PORT;
-  return state.savedProfiles.find(
+  return state.saved.profiles.find(
     (p) => p.host === host && p.port === port && (!user || p.username === user),
   );
 }
@@ -249,9 +249,9 @@ export function findProfileForJumpSpec(spec: string): ConnectionProfile | undefi
 
 /** 服务器页左侧列表；选中项即「当前使用的服务器」，与传输页顶部的选择器保持一致。 */
 export function renderServerList() {
-  navServerCount.textContent = String(state.savedProfiles.length);
-  navServerCount.classList.toggle("hidden", state.savedProfiles.length === 0);
-  if (state.savedProfiles.length === 0) {
+  navServerCount.textContent = String(state.saved.profiles.length);
+  navServerCount.classList.toggle("hidden", state.saved.profiles.length === 0);
+  if (state.saved.profiles.length === 0) {
     const empty = document.createElement("div");
     empty.className = "list-empty";
     empty.textContent = t("还没有保存的服务器\n在右侧填写后点「保存」");
@@ -259,7 +259,7 @@ export function renderServerList() {
     return;
   }
   const query = document.querySelector<HTMLInputElement>("#serverSearch")!.value;
-  const filtered = state.savedProfiles.filter((profile) => matchesSearch(query, [profile.name, profile.host, profile.username, String(profile.port)]));
+  const filtered = state.saved.profiles.filter((profile) => matchesSearch(query, [profile.name, profile.host, profile.username, String(profile.port)]));
   if (filtered.length === 0) {
     const empty = document.createElement("div");
     empty.className = "list-empty";
@@ -364,7 +364,7 @@ export async function loadHosts() {
  * 而大多数人的 ~/.ssh/config 里已经有现成的主机，点一下就能导入。
  */
 export function renderOnboarding() {
-  const show = state.savedProfiles.length === 0;
+  const show = state.saved.profiles.length === 0;
   onboarding.classList.toggle("hidden", !show);
   if (!show) return;
   const aliases = sshConfigAliases.slice(0, ONBOARDING_HOST_LIMIT);

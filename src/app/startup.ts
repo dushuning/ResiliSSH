@@ -44,8 +44,8 @@ async function offerResumeOnLaunch() {
     return;
   }
   const pending: [TransferDirection, UploadCheckpoint | DownloadCheckpoint][] = [
-    ...state.pendingUploads.map((cp): [TransferDirection, UploadCheckpoint] => ["upload", cp]),
-    ...state.pendingDownloads.map((cp): [TransferDirection, DownloadCheckpoint] => ["download", cp]),
+    ...state.saved.pendingUploads.map((cp): [TransferDirection, UploadCheckpoint] => ["upload", cp]),
+    ...state.saved.pendingDownloads.map((cp): [TransferDirection, DownloadCheckpoint] => ["download", cp]),
   ];
   if (pending.length === 0) return;
 

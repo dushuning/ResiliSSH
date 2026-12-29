@@ -8,6 +8,7 @@
 - The app's data folder is now `~/Library/Application Support/ResiliSSH/` (it was `sshutil`, the project's first name). On first start the existing folder is renamed in one step, with everything in it. If you go back to 2.1 or earlier afterwards, that version will not see the data — it is still there, under the new name.
 - Internals: the application package is named `resilissh` like the product.
 - Internals: uploads and downloads now run on one shared skeleton (starting the parallel connections, the connect / work / back off / reconnect loop, tearing down a failed connection, the final checkpoint write). Each direction only supplies what is specific to it. While waiting to reconnect, downloads now also say how much has already been transferred, as uploads did.
+- Internals: during a batch the form keeps showing the destination folder you entered; the files in the batch no longer pass through the path fields. The frontend's runtime state is grouped by purpose (current run, selection, pre-flight check, saved data, presentation) instead of some seventy loose fields.
 
 ## [2.1.0] - 2026-12-25
 

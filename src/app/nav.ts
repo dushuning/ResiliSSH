@@ -6,8 +6,8 @@ import { PageId } from "./types";
 
 /** 页面切换只改显隐，不重建 DOM：传输进行中切走再切回，进度与地图状态都保持原样。 */
 export async function showPage(page: PageId) {
-  if (state.currentPage === "servers" && page !== "servers" && !(await resolveServerDraft())) return;
-  state.currentPage = page;
+  if (state.ui.page === "servers" && page !== "servers" && !(await resolveServerDraft())) return;
+  state.ui.page = page;
   document.querySelectorAll<HTMLElement>(".page").forEach((el) => {
     el.classList.toggle("hidden", el.dataset.page !== page);
   });

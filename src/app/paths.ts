@@ -22,8 +22,8 @@ import { DownloadCheckpoint, ExpandedPaths, LocalEntry, UploadCheckpoint } from 
 
 export function isQueueSelection(): boolean {
   // 文件夹里只有一个文件时也要走队列：它需要放进目标端的子目录。
-  if (isDownloadMode()) return state.selectedDownloads.length > 1 || state.downloadRelDirs.size > 0;
-  return state.selectedUploads.length > 1 || state.uploadRelDirs.size > 0;
+  if (isDownloadMode()) return state.selection.download.paths.length > 1 || state.selection.download.relDirs.size > 0;
+  return state.selection.upload.paths.length > 1 || state.selection.upload.relDirs.size > 0;
 }
 
 
@@ -55,17 +55,17 @@ export function reportExpansionWarnings(expanded: ExpandedPaths) {
 
 
 export function setSelectedUploads(paths: string[], entries: LocalEntry[] = [], excluded: string[] = []) {
-  state.uploadExcluded = new Set(excluded);
+  state.selection.upload.excluded = new Set(excluded);
   invalidateSelectionRequest();
-  state.selectedUploads = paths.filter(Boolean);
-  state.uploadRelDirs = new Map(entries.filter((e) => e.rel_dir).map((e) => [e.path, e.rel_dir]));
-  state.uploadSizes = new Map(entries.map((e) => [e.path, e.size]));
-  localPathInput.value = state.selectedUploads[0] ?? "";
+  state.selection.upload.paths = paths.filter(Boolean);
+  state.selection.upload.relDirs = new Map(entries.filter((e) => e.rel_dir).map((e) => [e.path, e.rel_dir]));
+  state.selection.upload.sizes = new Map(entries.map((e) => [e.path, e.size]));
+  localPathInput.value = state.selection.upload.paths[0] ?? "";
   updateDropZoneState();
   updateResolvedPathHint();
   clearProbeResult();
   // 多文件时只预检第一个会产生误导，等开始时逐个预检。
-  if (state.selectedUploads.length === 1) scheduleBackgroundProbe();
+  if (state.selection.upload.paths.length === 1) scheduleBackgroundProbe();
 }
 
 
@@ -79,7 +79,7 @@ export async function selectLocalPathsExpanded(paths: string[], excluded: string
     const entries = excludeSelectionEntries(expanded.entries, excluded);
     if (entries.length === 0) {
       setSelectedUploads([], [], excluded);
-      state.uploadRoots = [...paths];
+      state.selection.upload.roots = [...paths];
       setStatus(t("所选文件夹里没有可上传的文件"), "error");
       return;
     }
@@ -88,7 +88,7 @@ export async function selectLocalPathsExpanded(paths: string[], excluded: string
       entries,
       excluded,
     );
-    state.uploadRoots = [...paths];
+    state.selection.upload.roots = [...paths];
     reportExpansionWarnings(expanded);
   } catch (error) {
     if (!isCurrent()) return;
@@ -117,12 +117,12 @@ export async function selectRemotePathsExpanded(paths: string[], excluded: strin
     const entries = excludeSelectionEntries(expanded.entries, excluded);
     if (entries.length === 0) {
       setSelectedDownloads([], [], excluded);
-      state.downloadRoots = [...paths];
+      state.selection.download.roots = [...paths];
       setStatus(t("所选文件夹里没有可下载的文件"), "error");
       return;
     }
     setSelectedDownloads(entries.map((e) => e.path), entries, excluded);
-    state.downloadRoots = [...paths];
+    state.selection.download.roots = [...paths];
     reportExpansionWarnings(expanded);
   } catch (error) {
     if (!isCurrent()) return;
@@ -133,12 +133,12 @@ export async function selectRemotePathsExpanded(paths: string[], excluded: strin
 
 
 export function setSelectedDownloads(paths: string[], entries: LocalEntry[] = [], excluded: string[] = []) {
-  state.downloadExcluded = new Set(excluded);
+  state.selection.download.excluded = new Set(excluded);
   invalidateSelectionRequest();
-  state.selectedDownloads = paths.filter(Boolean);
-  state.downloadRelDirs = new Map(entries.filter((e) => e.rel_dir).map((e) => [e.path, e.rel_dir]));
-  state.downloadSizes = new Map(entries.map((e) => [e.path, e.size]));
-  remotePathInput.value = state.selectedDownloads[0] ?? "";
+  state.selection.download.paths = paths.filter(Boolean);
+  state.selection.download.relDirs = new Map(entries.filter((e) => e.rel_dir).map((e) => [e.path, e.rel_dir]));
+  state.selection.download.sizes = new Map(entries.map((e) => [e.path, e.size]));
+  remotePathInput.value = state.selection.download.paths[0] ?? "";
   // 多个文件只能下载到目录里，否则会互相覆盖成同一个本地文件。
   const local = localPathInput.value.trim();
   if (isQueueSelection() && local && !local.endsWith("/")) {
@@ -147,7 +147,7 @@ export function setSelectedDownloads(paths: string[], entries: LocalEntry[] = []
   updateDropZoneState();
   updateResolvedPathHint();
   clearProbeResult();
-  if (state.selectedDownloads.length === 1) scheduleBackgroundProbe();
+  if (state.selection.download.paths.length === 1) scheduleBackgroundProbe();
 }
 
 
@@ -190,7 +190,7 @@ export function recentDirsForCurrentServer(exclude: string[]): string[] {
   const port = Number(portInput.value) || DEFAULT_SSH_PORT;
   const user = usernameInput.value.trim();
   const dirs: string[] = [];
-  for (const entry of state.historyEntries) {
+  for (const entry of state.saved.history) {
     if (entry.host !== host || entry.port !== port || entry.username !== user) continue;
     const dir = remoteDirOf(entry.remote_path);
     if (dir && !dirs.includes(dir) && !exclude.includes(dir)) dirs.push(dir);
@@ -243,12 +243,12 @@ export function openPathMenu() {
 export function updateDropZoneState() {
   const path = localPathInput.value.trim();
   // 路径被程序直接改写（复用历史、恢复断点、手动输入）时，退回单文件选择。
-  if (!isDownloadMode() && state.selectedUploads[0] !== path) {
-    state.selectedUploads = path ? [path] : [];
-    state.uploadRoots = path ? [path] : [];
-    state.uploadExcluded.clear();
-    state.uploadRelDirs = new Map();
-    state.uploadSizes = new Map();
+  if (!isDownloadMode() && state.selection.upload.paths[0] !== path) {
+    state.selection.upload.paths = path ? [path] : [];
+    state.selection.upload.roots = path ? [path] : [];
+    state.selection.upload.excluded.clear();
+    state.selection.upload.relDirs = new Map();
+    state.selection.upload.sizes = new Map();
   }
   const hasPath = path.length > 0;
   fileChip.classList.toggle("hidden", !hasPath);
@@ -256,15 +256,15 @@ export function updateDropZoneState() {
   if (!hasPath) return;
 
   if (isQueueSelection() && !isDownloadMode()) {
-    const folders = [...new Set([...state.uploadRelDirs.values()].map((d) => d.split("/")[0]))];
-    const totalSize = [...state.uploadSizes.values()].reduce((sum, size) => sum + size, 0);
+    const folders = [...new Set([...state.selection.upload.relDirs.values()].map((d) => d.split("/")[0]))];
+    const totalSize = [...state.selection.upload.sizes.values()].reduce((sum, size) => sum + size, 0);
     // 来自同一个文件夹时以文件夹为主角显示，否则列出文件名。
     fileChipName.textContent =
-      folders.length === 1 && state.uploadRelDirs.size === state.selectedUploads.length
-        ? t("{folder}/ · {count} 个文件", { folder: folders[0], count: state.selectedUploads.length })
-        : t("{length} 个文件", { length: state.selectedUploads.length });
-    const names = state.selectedUploads.map((p) => {
-      const rel = state.uploadRelDirs.get(p);
+      folders.length === 1 && state.selection.upload.relDirs.size === state.selection.upload.paths.length
+        ? t("{folder}/ · {count} 个文件", { folder: folders[0], count: state.selection.upload.paths.length })
+        : t("{length} 个文件", { length: state.selection.upload.paths.length });
+    const names = state.selection.upload.paths.map((p) => {
+      const rel = state.selection.upload.relDirs.get(p);
       return rel ? `${rel}/${fileNameOf(p)}` : fileNameOf(p);
     });
     fileChipPath.textContent =
@@ -303,7 +303,7 @@ export function checkpointMatchesForm(
 
 /** 与当前表单指向同一个任务的断点；没有则为 null。 */
 export function checkpointForForm(download: boolean): UploadCheckpoint | DownloadCheckpoint | null {
-  const pending: (UploadCheckpoint | DownloadCheckpoint)[] = download ? state.pendingDownloads : state.pendingUploads;
+  const pending: (UploadCheckpoint | DownloadCheckpoint)[] = download ? state.saved.pendingDownloads : state.saved.pendingUploads;
   return pending.find((cp) => cp.status !== "completed" && checkpointMatchesForm(cp, download)) ?? null;
 }
 
@@ -311,9 +311,9 @@ export function checkpointForForm(download: boolean): UploadCheckpoint | Downloa
 /** 刚传完的这个文件的断点后端已删除，这里同步去掉，不必为此再读一次磁盘。按本次运行的路径找，不看表单。 */
 export function forgetCheckpointForRun(download: boolean) {
   const finished = (cp: UploadCheckpoint | DownloadCheckpoint) =>
-    checkpointMatchesForm(cp, download, state.runLocalPath, state.runRemotePath);
-  if (download) state.pendingDownloads = state.pendingDownloads.filter((cp) => !finished(cp));
-  else state.pendingUploads = state.pendingUploads.filter((cp) => !finished(cp));
+    checkpointMatchesForm(cp, download, state.run.localPath, state.run.remotePath);
+  if (download) state.saved.pendingDownloads = state.saved.pendingDownloads.filter((cp) => !finished(cp));
+  else state.saved.pendingUploads = state.saved.pendingUploads.filter((cp) => !finished(cp));
 }
 
 
@@ -352,26 +352,26 @@ export function updateResolvedPathHint() {
   // 所有改动远端路径的入口（浏览选择、复用历史、恢复断点）都会走到这里，顺带同步收藏星标。
   updateBookmarkButton();
   // 路径被程序直接改写（复用历史、恢复断点、手动输入）时，退回单文件选择。
-  if (isDownloadMode() && state.selectedDownloads[0] !== remotePathInput.value.trim()) {
+  if (isDownloadMode() && state.selection.download.paths[0] !== remotePathInput.value.trim()) {
     const remote = remotePathInput.value.trim();
-    state.selectedDownloads = remote ? [remote] : [];
-    state.downloadRoots = remote ? [remote] : [];
-    state.downloadExcluded.clear();
-    state.downloadRelDirs = new Map();
-    state.downloadSizes = new Map();
+    state.selection.download.paths = remote ? [remote] : [];
+    state.selection.download.roots = remote ? [remote] : [];
+    state.selection.download.excluded.clear();
+    state.selection.download.relDirs = new Map();
+    state.selection.download.sizes = new Map();
   }
   renderSelectionReview();
   if (isQueueSelection() && isDownloadMode()) {
     const dir = localPathInput.value.trim();
-    const totalSize = [...state.downloadSizes.values()].reduce((sum, size) => sum + size, 0);
+    const totalSize = [...state.selection.download.sizes.values()].reduce((sum, size) => sum + size, 0);
     resolvedPathHint.textContent =
       t("将依次下载 {count} 个文件到：{dir}", {
-        count: state.selectedDownloads.length,
+        count: state.selection.download.paths.length,
         dir: dir ? asDir(dir) : "…",
       }) + (totalSize > 0 ? ` · ${formatBytes(totalSize)}` : "");
-    resolvedPathHint.title = state.selectedDownloads
+    resolvedPathHint.title = state.selection.download.paths
       .map((p) => {
-        const rel = state.downloadRelDirs.get(p);
+        const rel = state.selection.download.relDirs.get(p);
         return rel ? `${rel}/${fileNameOf(p)}` : fileNameOf(p);
       })
       .join("\n");
@@ -382,7 +382,7 @@ export function updateResolvedPathHint() {
     const dir = remotePathInput.value.trim();
     resolvedPathHint.textContent = dir
       ? t("将依次上传 {count} 个文件到：{dir}", {
-          count: state.selectedUploads.length,
+          count: state.selection.upload.paths.length,
           dir: dir.endsWith("/") ? dir : `${dir}/`,
         })
       : "";
@@ -415,7 +415,7 @@ export function setupDragDrop() {
       dropZone.classList.remove("drag-over");
       const paths = event.payload.paths;
       if (paths.length > 0) {
-        if (state.currentView !== "compose") showTransferView("compose");
+        if (state.ui.view !== "compose") showTransferView("compose");
         showPage("transfer");
         void selectLocalPathsExpanded(paths);
       }
@@ -458,26 +458,21 @@ export async function pickLocalFolders() {
 export function removeSelectedPath(path: string): boolean {
   if (isBusy()) return false;
   const download = isDownloadMode();
-  const next = withoutSelectionPath(
-    download ? state.selectedDownloads : state.selectedUploads,
-    download ? state.downloadRelDirs : state.uploadRelDirs,
-    download ? state.downloadSizes : state.uploadSizes,
-    download ? state.downloadExcluded : state.uploadExcluded,
-    path,
-  );
+  const picked = state.selection[state.transferDirection];
+  const next = withoutSelectionPath(picked.paths, picked.relDirs, picked.sizes, picked.excluded, path);
   if (!next) return false;
   invalidateSelectionRequest();
   if (download) {
-    state.selectedDownloads = next.paths;
-    state.downloadRelDirs = next.directories;
-    state.downloadSizes = next.sizes;
-    state.downloadExcluded = next.excluded;
+    state.selection.download.paths = next.paths;
+    state.selection.download.relDirs = next.directories;
+    state.selection.download.sizes = next.sizes;
+    state.selection.download.excluded = next.excluded;
     remotePathInput.value = next.paths[0] ?? "";
   } else {
-    state.selectedUploads = next.paths;
-    state.uploadRelDirs = next.directories;
-    state.uploadSizes = next.sizes;
-    state.uploadExcluded = next.excluded;
+    state.selection.upload.paths = next.paths;
+    state.selection.upload.relDirs = next.directories;
+    state.selection.upload.sizes = next.sizes;
+    state.selection.upload.excluded = next.excluded;
     localPathInput.value = next.paths[0] ?? "";
   }
   clearProbeResult();

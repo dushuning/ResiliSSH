@@ -7,7 +7,7 @@ import { confirmBody, confirmCancel, confirmIcon, confirmOk, confirmOverlay, con
 import { state } from "./state";
 
 export function openConfirmDialog() {
-  state.confirmClosing = false;
+  state.ui.confirmClosing = false;
   confirmOk.disabled = false;
   confirmCancel.disabled = false;
   confirmOverlay.classList.remove("hidden", "is-visible");
@@ -15,7 +15,7 @@ export function openConfirmDialog() {
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
       confirmOverlay.classList.add("is-visible");
-      if (!state.confirmClosing && state.confirmResolver) {
+      if (!state.ui.confirmClosing && state.ui.confirmResolver) {
         (confirmOverlay.dataset.tone === "danger" ? confirmCancel : confirmOk).focus();
       }
     });
@@ -46,15 +46,15 @@ export function showConfirmChoice(
 ): Promise<ConfirmChoice> {
   // 上一个确认框还在播放关闭动画：立刻按用户当时的选择了结它并撤掉定时器，
   // 否则定时器到点会把这个新弹出的确认框隐藏掉，并拿旧答案去回答新问题。
-  const pending = state.confirmPendingClose;
+  const pending = state.ui.confirmPendingClose;
   if (pending) {
     window.clearTimeout(pending.timer);
-    state.confirmPendingClose = null;
+    state.ui.confirmPendingClose = null;
     pending.settle();
   }
-  if (state.confirmResolver) {
-    const stale = state.confirmResolver;
-    state.confirmResolver = null;
+  if (state.ui.confirmResolver) {
+    const stale = state.ui.confirmResolver;
+    state.ui.confirmResolver = null;
     stale("dismissed");
   }
 
@@ -72,31 +72,31 @@ export function showConfirmChoice(
   openConfirmDialog();
 
   return new Promise((resolve) => {
-    state.confirmResolver = resolve;
+    state.ui.confirmResolver = resolve;
   });
 }
 
 
 export function closeConfirm(result: ConfirmChoice) {
-  if (state.confirmClosing || confirmOverlay.classList.contains("hidden")) {
+  if (state.ui.confirmClosing || confirmOverlay.classList.contains("hidden")) {
     return;
   }
 
-  state.confirmClosing = true;
+  state.ui.confirmClosing = true;
   confirmOk.disabled = true;
   confirmCancel.disabled = true;
   confirmOverlay.classList.remove("is-visible");
 
   // 点击的这一刻就取走 resolver：答案属于当前这个确认框，不能等动画结束后再去读
-  // state.confirmResolver——那时它可能已经属于下一个确认框。
-  const resolve = state.confirmResolver;
-  state.confirmResolver = null;
+  // state.ui.confirmResolver——那时它可能已经属于下一个确认框。
+  const resolve = state.ui.confirmResolver;
+  state.ui.confirmResolver = null;
   const settle = () => { deactivateModal(confirmOverlay); resolve?.(result); };
   const timer = window.setTimeout(() => {
-    state.confirmPendingClose = null;
+    state.ui.confirmPendingClose = null;
     confirmOverlay.classList.add("hidden");
-    state.confirmClosing = false;
+    state.ui.confirmClosing = false;
     settle();
   }, CONFIRM_ANIM_MS);
-  state.confirmPendingClose = { timer, settle };
+  state.ui.confirmPendingClose = { timer, settle };
 }

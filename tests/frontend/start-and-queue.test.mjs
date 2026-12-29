@@ -49,8 +49,8 @@ test('the start request carries what was probed, not what the form says afterwar
     host: 'h', local_path: '/local/app.tar', remote_path: '/srv/app.tar', strict_chunk_verify: true,
     force_overwrite: false, connections: 4, in_batch: false, task_id: 'task-1',
   } }]]);
-  assert.equal(real.state.runLocalPath, '/local/app.tar');
-  assert.equal(real.state.runPostCommandTemplate, 'systemctl restart app');
+  assert.equal(real.state.run.localPath, '/local/app.tar');
+  assert.equal(real.state.run.postCommand, 'systemctl restart app');
   assert.equal(real.state.isTransferring, true);
 });
 
@@ -91,14 +91,14 @@ test('a probe that rules the transfer out, or a backend that refuses to start, s
 
 function batch({ files, relDirs = {}, startOne, confirm = true, targetsExist = false }) {
   const real = realState();
-  real.state.selectedUploads = files;
-  real.state.uploadRelDirs = new Map(Object.entries(relDirs));
+  real.state.selection.upload.paths = files;
+  real.state.selection.upload.relDirs = new Map(Object.entries(relDirs));
   const dom = loose({
     localPathInput: input(files[0]), remotePathInput: input('/srv/www'), forceOverwriteInput: input(),
     postCommandInput: input(''), hostInput: input('h'), portInput: input('22'), usernameInput: input('u'),
   });
   const log = { specs: [], saved: [], invoked: [], finished: 0 };
-  const step = (result) => queueMicrotask(() => real.state.resolveQueueStep(result));
+  const step = (result) => queueMicrotask(() => real.state.run.resolveQueueStep(result));
   const module = loadModule('src/app/queue.ts', {
     './ipcErrors': { commandFailureOf: () => null }, '../i18n': { t },
     '@tauri-apps/api/core': { invoke: async (command, args) => { log.invoked.push([command, args]); return command.endsWith('_paths_exist') ? args.request.paths.map(() => targetsExist) : null; } },

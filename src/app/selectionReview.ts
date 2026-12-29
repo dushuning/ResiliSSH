@@ -32,9 +32,7 @@ export function selectionRows(paths: string[], directories: Map<string, string>,
 export function renderSelectionReview(reset = false) {
   const panel = document.querySelector<HTMLDetailsElement>("#selectionReview")!;
   const download = state.transferDirection === "download";
-  const paths = download ? state.selectedDownloads : state.selectedUploads;
-  const directories = download ? state.downloadRelDirs : state.uploadRelDirs;
-  const sizes = download ? state.downloadSizes : state.uploadSizes;
+  const { paths, relDirs: directories, sizes } = state.selection[download ? "download" : "upload"];
   panel.classList.toggle("hidden", paths.length === 0);
   if (reset || paths !== previousPaths) visibleLimit = REVIEW_PAGE_SIZE;
   previousPaths = paths;

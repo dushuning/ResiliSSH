@@ -219,7 +219,7 @@ const MAX_JUMP_HOPS = 3;
 
 
 export function connectionPayload(): ConnectionPayload {
-  if (state.taskConnection) return state.taskConnection;
+  if (state.run.connection) return state.run.connection;
   return {
     host: hostInput.value.trim(),
     port: Number(portInput.value) || DEFAULT_SSH_PORT,
@@ -334,6 +334,6 @@ export async function prepareConnection() {
   validateConnectionBeforeTransfer();
   await ensureJumpCredentialsLoaded();
   await ensureHostTrusted();
-  if (state.startInFlight && !state.appClosing) state.taskConnection = connectionPayload();
+  if (state.startInFlight && !state.appClosing) state.run.connection = connectionPayload();
 }
 

@@ -28,7 +28,7 @@ export function recordReceipt(
   // 从最外层的跳板机写起，与实际连接顺序一致。
   for (let hop = payload.jump; hop; hop = hop.jump) via.unshift(`${hop.username}@${hop.host}:${hop.port}`);
   const finishedAt = Date.now();
-  state.lastReceipt = {
+  state.run.lastReceipt = {
     direction,
     endpoint: `${payload.username}@${payload.host}:${payload.port}`,
     via,
@@ -44,13 +44,13 @@ export function recordReceipt(
 
 /** 新一轮传输开始或结果不是完整成功时清掉，避免把上一次的凭证当成这一次的。 */
 export function clearReceipt() {
-  state.lastReceipt = null;
+  state.run.lastReceipt = null;
   resultReceipt.classList.add("hidden");
 }
 
 
 export function syncReceiptVisibility(transferOk: boolean) {
-  resultReceipt.classList.toggle("hidden", !(transferOk && state.lastReceipt));
+  resultReceipt.classList.toggle("hidden", !(transferOk && state.run.lastReceipt));
 }
 
 
@@ -116,7 +116,7 @@ async function buildReceiptText(receipt: RunReceipt): Promise<string> {
 
 
 export async function copyReceipt() {
-  const receipt = state.lastReceipt;
+  const receipt = state.run.lastReceipt;
   if (!receipt) return;
   const label = t("复制传输凭证");
   copyReceiptBtn.disabled = true;
@@ -137,7 +137,7 @@ export async function copyReceipt() {
 
 
 export async function saveReceipt() {
-  const receipt = state.lastReceipt;
+  const receipt = state.run.lastReceipt;
   if (!receipt) return;
   const d = new Date(receipt.finishedAt);
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;

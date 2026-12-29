@@ -39,7 +39,7 @@ export function requestCancel() {
   transitionTask({ type: "cancel", requested: true });
   setStatus(t("正在取消…"));
 
-  const cmd = state.runDirection === "download" ? "cancel_download" : "cancel_upload";
+  const cmd = state.run.direction === "download" ? "cancel_download" : "cancel_upload";
   void invoke(cmd).catch((error) => {
     transitionTask({ type: "cancel", requested: false });
     // 取消被后端拒绝，最常见的原因是当前文件刚好传完、已经没有任务可取消。批量的取消意图不能
