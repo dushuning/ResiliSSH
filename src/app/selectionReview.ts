@@ -1,6 +1,8 @@
 // 待传清单仅展示已选择数据，不重新扫描目录，以免预览与实际传输集合不一致。
 import { t } from "../i18n";
-import { fileNameOf, formatBytes } from "./format";
+import { selectionRows } from "./selectionModel";
+import { localPathInput } from "./dom";
+import { formatBytes } from "./format";
 import { isBusy, state } from "./state";
 
 const REVIEW_PAGE_SIZE = 100;
@@ -14,20 +16,6 @@ export function matchesSearch(query: string, values: string[]): boolean {
   return query.trim().toLocaleLowerCase().split(/\s+/u).every((word) => text.includes(word));
 }
 
-/** 按实际相对目标分组，发现不同来源会写入同一个目标的批量选择。 */
-export function selectionRows(paths: string[], directories: Map<string, string>, sizes: Map<string, number>) {
-  const rows = paths.map((path) => ({
-    path,
-    relative: [directories.get(path), fileNameOf(path)].filter(Boolean).join("/"),
-    size: sizes.get(path),
-    conflict: false,
-  }));
-  const counts = new Map<string, number>();
-  rows.forEach((row) => counts.set(row.relative, (counts.get(row.relative) ?? 0) + 1));
-  rows.forEach((row) => { row.conflict = counts.get(row.relative)! > 1; });
-  return rows;
-}
-
 /** 限制一次创建的 DOM 数量；搜索仍覆盖全部文件，不只搜索当前页。 */
 export function renderSelectionReview(reset = false) {
   const panel = document.querySelector<HTMLDetailsElement>("#selectionReview")!;
@@ -36,13 +24,20 @@ export function renderSelectionReview(reset = false) {
   panel.classList.toggle("hidden", paths.length === 0);
   if (reset || paths !== previousPaths) visibleLimit = REVIEW_PAGE_SIZE;
   previousPaths = paths;
-  const rows = selectionRows(paths, directories, sizes);
-  document.querySelector("#selectionReviewTitle")!.textContent = t("待传清单 · {count} 个文件", { count: rows.length });
+  const insensitive = state.ui.caseInsensitiveDirectory === localPathInput.value;
+  const rows = selectionRows(paths, directories, sizes, !download ? "remote" : insensitive ? "insensitive" : "sensitive");
+  const conflicts = rows.filter((row) => row.conflict);
+  const title = document.querySelector("#selectionReviewTitle")!;
+  title.textContent = t("待传清单 · {count} 个文件", { count: rows.length })
+    + (conflicts.length ? t(" · {count} 项冲突", { count: conflicts.length }) : "");
+  title.classList.toggle("has-conflicts", conflicts.length > 0);
   const warning = document.querySelector<HTMLElement>("#selectionConflict")!;
-  warning.classList.toggle("hidden", !rows.some((row) => row.conflict));
-  warning.textContent = t("多个文件指向同一目标，请先解决待传清单中的冲突。");
+  warning.classList.toggle("hidden", conflicts.length === 0);
+  warning.textContent = t("目标路径冲突。请移除重名文件，或检查文件名与目录名是否相同。");
   const query = document.querySelector<HTMLInputElement>("#selectionSearch")!.value;
-  const filtered = rows.filter((row) => matchesSearch(query, [row.path, row.relative]));
+  // 冲突置顶仅改变预览顺序，清空搜索后无需翻页即可处理。
+  const ordered = conflicts.length ? conflicts.concat(rows.filter((row) => !row.conflict)) : rows;
+  const filtered = ordered.filter((row) => matchesSearch(query, [row.path, row.relative]));
   const list = document.querySelector("#selectionRows")!;
   list.replaceChildren(...filtered.slice(0, visibleLimit).map((row, index) => {
     const item = document.createElement("li");
@@ -52,7 +47,7 @@ export function renderSelectionReview(reset = false) {
     source.textContent = row.path;
     const meta = document.createElement("span");
     meta.className = "selection-meta";
-    meta.textContent = row.conflict ? t("目标重名") : row.size === undefined ? t("大小待检查") : formatBytes(row.size);
+    meta.textContent = row.conflict ? t("路径冲突") : row.size === undefined ? t("大小待检查") : formatBytes(row.size);
     item.classList.toggle("selection-conflict", row.conflict);
     const remove = document.createElement("button");
     remove.type = "button";
@@ -75,6 +70,16 @@ export function renderSelectionReview(reset = false) {
     ? t("没有匹配的文件")
     : t("显示 {shown} / {total} 个文件", { shown: Math.min(visibleLimit, filtered.length), total: filtered.length });
   document.querySelector("#selectionShowMore")!.classList.toggle("hidden", filtered.length <= visibleLimit);
+}
+
+/** 提交时让被搜索或分页隐藏的冲突重新可见。 */
+export function revealSelectionConflicts() {
+  const panel = document.querySelector<HTMLDetailsElement>("#selectionReview")!;
+  document.querySelector<HTMLInputElement>("#selectionSearch")!.value = "";
+  renderSelectionReview(true);
+  panel.open = true;
+  document.querySelector<HTMLElement>("#selectionReviewTitle")!.focus();
+  panel.scrollIntoView({ block: "start" });
 }
 
 /** 清单搜索与分页只改变展示，不改变用户选择或传输顺序。 */

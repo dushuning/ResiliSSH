@@ -1,3 +1,4 @@
+import { isDownloadMode, isQueueSelection } from "./transferView";
 // 传输前的远端探测与预检（续传位置、空间、相同文件），结果显示在表单下方。
 import { t } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
@@ -7,9 +8,9 @@ import { showConfirm } from "./dialogs";
 import { clearCheckpointBtn, forceOverwriteInput, jumpProfileSelect, localPathInput, remotePathInput, statePanelDetail, statePanelHint, statePanelTitle, transferStatePanel } from "./dom";
 import { floorPercent, formatBytes } from "./format";
 import { renderPendingTransfers } from "./history";
-import { checkpointMatchesForm, isQueueSelection } from "./paths";
+import { checkpointMatchesForm } from "./paths";
 import { isBusy, state } from "./state";
-import { getActiveCheckpoint, getTransferredBytes, isDownloadMode } from "./transfer";
+import { getActiveCheckpoint, getTransferredBytes } from "./transfer";
 import { DownloadCheckpoint, RemoteDownloadProbe, RemoteUploadProbe, TransferStateView, UploadCheckpoint } from "./types";
 
 export function analyzeCheckpointState(

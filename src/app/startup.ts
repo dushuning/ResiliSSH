@@ -66,8 +66,7 @@ async function offerResumeOnLaunch() {
     { ok: t("继续传输"), cancel: t("稍后") },
   );
   if (!resume) return;
-  await resumePendingTransfer(direction, cp);
-  transferBtn.click();
+  if (await resumePendingTransfer(direction, cp)) transferBtn.click();
 }
 
 

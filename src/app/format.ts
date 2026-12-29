@@ -90,14 +90,14 @@ export function formatProgressPercent(transferred: number, total: number): strin
  * 完全相同，或表单填的是「直接包含」断点文件的那个目录。不能放宽成任意上级目录：
  * 先传到 /data/sub/ 中断、再改传 /data/ 是另一个目标，后端会从头传，界面不能说「将续传」。
  */
-export function pathCompatible(checkpointPath: string, formPath: string): boolean {
+export function pathCompatible(checkpointPath: string, formPath: string, source: string): boolean {
   const cp = checkpointPath.trim();
   const form = formPath.trim();
   // 表单还没填时不算匹配：否则空字符串会成为任何路径的「上级目录」。
   if (!form) return false;
   if (cp === form) return true;
   const base = form.replace(/\/+$/, "");
-  return cp === base || cp === `${base}/${fileNameOf(cp)}`;
+  return cp === `${base}/${fileNameOf(source)}`;
 }
 
 

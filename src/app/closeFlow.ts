@@ -1,3 +1,4 @@
+import { syncBusyLock } from "./transferView";
 // 关闭窗口的流程：有任务时先确认，处理未保存的服务器编辑，让后端停下所有任务，然后才真正关闭。
 // 后端拦下关闭请求后发事件过来，由这里决定能不能关（见后端的 CloseGate）。
 import { invoke } from "@tauri-apps/api/core";
@@ -8,7 +9,6 @@ import { describeError } from "./format";
 import { showTransferStatus } from "./progress";
 import { resolveServerDraft } from "./serverDraft";
 import { isBusy, occupy, state } from "./state";
-import { syncBusyLock } from "./transfer";
 
 // 连点关闭只共享一次确认；后端空闲不代表前端队列/预检已经结束。
 let closeRequested = false;

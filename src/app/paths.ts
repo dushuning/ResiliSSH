@@ -1,31 +1,23 @@
+import { currentProfile, isDownloadMode, isQueueSelection, showTransferView, updateBookmarkButton } from "./transferView";
 import { excludeSelectionEntries, withoutSelectionPath } from "./selectionModel";
 import { beginSelectionRequest, invalidateSelectionRequest } from "./selectionRequest";
 import { renderSelectionReview } from "./selectionReview";
 // 本地文件/文件夹选择、拖放、远端目录收藏与最近使用，以及多选时的队列判定。
 import { t } from "../i18n";
-import { icons } from "../ui/icons";
 import { type PopoverItem } from "../ui/popover";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { connectionPayload, prepareConnection } from "./connection";
-import { bookmarkBtn, dropZone, fileChip, fileChipName, fileChipPath, hostInput, localPathInput, pathMenu, portInput, remotePathInput, resolvedPathHint, usernameInput } from "./dom";
+import { dropZone, fileChip, fileChipName, fileChipPath, hostInput, localPathInput, pathMenu, portInput, remotePathInput, resolvedPathHint, usernameInput } from "./dom";
 import { DEFAULT_SSH_PORT } from "./constants";
-import { asDir, CLAUSE_SEPARATOR, describeError, fileNameOf, formatBytes, LABEL_SEPARATOR, LIST_SEPARATOR, pathCompatible, remoteDirOf } from "./format";
+import { CLAUSE_SEPARATOR, LABEL_SEPARATOR, LIST_SEPARATOR, asDir, describeError, fileNameOf, formatBytes, pathCompatible, remoteDirOf } from "./format";
 import { showPage } from "./nav";
 import { clearProbeResult, scheduleBackgroundProbe } from "./probe";
 import { setStatus } from "./progress";
-import { RECENT_DIR_LIMIT, currentProfile, saveProfileExtras } from "./servers";
+import { RECENT_DIR_LIMIT, saveProfileExtras } from "./servers";
 import { isBusy, state } from "./state";
-import { isDownloadMode, showTransferView } from "./transfer";
 import { DownloadCheckpoint, ExpandedPaths, LocalEntry, UploadCheckpoint } from "./types";
-
-export function isQueueSelection(): boolean {
-  // 文件夹里只有一个文件时也要走队列：它需要放进目标端的子目录。
-  if (isDownloadMode()) return state.selection.download.paths.length > 1 || state.selection.download.relDirs.size > 0;
-  return state.selection.upload.paths.length > 1 || state.selection.upload.relDirs.size > 0;
-}
-
 
 /**
  * 文件夹展开后需要提醒用户的情况：超过上限被截断，或有子目录读不了。
@@ -151,23 +143,6 @@ export function setSelectedDownloads(paths: string[], entries: LocalEntry[] = []
 }
 
 
-export function updateBookmarkButton() {
-  const profile = currentProfile();
-  const dir = remoteDirOf(remotePathInput.value);
-  const bookmarked = Boolean(profile && dir && profile.bookmarks.includes(dir));
-  bookmarkBtn.disabled = !profile || !dir || isBusy();
-  bookmarkBtn.classList.toggle("is-active", bookmarked);
-  bookmarkBtn.innerHTML = bookmarked ? icons.starFilled : icons.star;
-  bookmarkBtn.title = !profile
-    ? t("保存服务器后才能收藏目录")
-    : !dir
-      ? t("填写远端目录后可收藏")
-      : bookmarked
-        ? t("取消收藏 {dir}", { dir })
-        : t("收藏 {dir}", { dir });
-}
-
-
 export async function toggleBookmark() {
   const profile = currentProfile();
   const dir = remoteDirOf(remotePathInput.value);
@@ -240,7 +215,7 @@ export function openPathMenu() {
 }
 
 
-export function updateDropZoneState() {
+export function updateDropZoneState(editing = false) {
   const path = localPathInput.value.trim();
   // 路径被程序直接改写（复用历史、恢复断点、手动输入）时，退回单文件选择。
   if (!isDownloadMode() && state.selection.upload.paths[0] !== path) {
@@ -250,7 +225,9 @@ export function updateDropZoneState() {
     state.selection.upload.relDirs = new Map();
     state.selection.upload.sizes = new Map();
   }
-  const hasPath = path.length > 0;
+  // 输入时保持焦点与布局稳定，避免首个字符就把输入框替换成文件卡片。
+  const hasPath = !editing && path.length > 0;
+  document.querySelector("#editLocalPathBtn")!.classList.toggle("hidden", !isDownloadMode() && isQueueSelection());
   fileChip.classList.toggle("hidden", !hasPath);
   dropZone.classList.toggle("hidden", hasPath);
   if (!hasPath) return;
@@ -296,8 +273,11 @@ export function checkpointMatchesForm(
     cp.username === usernameInput.value.trim();
   if (!sameServer) return false;
   // 上传的本地文件必须是同一个；下载的本地一侧可以只填目录。
-  const localMatches = download ? pathCompatible(cp.local_path, local) : cp.local_path === local;
-  return localMatches && pathCompatible(cp.remote_path, remote);
+  if (download) {
+    const target = local.endsWith("/") ? local + fileNameOf(remote) : local;
+    return cp.local_path === target && cp.remote_path === remote;
+  }
+  return cp.local_path === local && pathCompatible(cp.remote_path, remote, local);
 }
 
 
@@ -462,19 +442,12 @@ export function removeSelectedPath(path: string): boolean {
   const next = withoutSelectionPath(picked.paths, picked.relDirs, picked.sizes, picked.excluded, path);
   if (!next) return false;
   invalidateSelectionRequest();
-  if (download) {
-    state.selection.download.paths = next.paths;
-    state.selection.download.relDirs = next.directories;
-    state.selection.download.sizes = next.sizes;
-    state.selection.download.excluded = next.excluded;
-    remotePathInput.value = next.paths[0] ?? "";
-  } else {
-    state.selection.upload.paths = next.paths;
-    state.selection.upload.relDirs = next.directories;
-    state.selection.upload.sizes = next.sizes;
-    state.selection.upload.excluded = next.excluded;
-    localPathInput.value = next.paths[0] ?? "";
-  }
+  picked.paths = next.paths;
+  picked.relDirs = next.directories;
+  picked.sizes = next.sizes;
+  picked.excluded = next.excluded;
+  const input = download ? remotePathInput : localPathInput;
+  input.value = next.paths[0] ?? "";
   clearProbeResult();
   updateDropZoneState();
   updateResolvedPathHint();

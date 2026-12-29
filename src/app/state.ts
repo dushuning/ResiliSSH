@@ -44,6 +44,8 @@ function freshSelection() {
   return {
     /** 待传的文件。单文件时与对应的路径输入框一致；多选时其余文件也在这里，输入框保存第一个。 */
     paths: [] as string[],
+    /** 切回此方向时恢复目标，避免上传源文件变成下载覆盖目标。 */
+    destination: "",
     /** 选文件夹时每个文件相对所选文件夹的目录（如 dist/js），用于在目标端还原目录结构；直接选的文件不在表中。 */
     relDirs: new Map<string, string>(),
     sizes: new Map<string, number>(),
@@ -96,6 +98,7 @@ export const state = {
   },
   ui: {
     page: "transfer" as PageId,
+    caseInsensitiveDirectory: null as string | null,
     view: "compose" as TransferView,
     confirmResolver: null as ((value: "ok" | "cancel" | "dismissed") => void) | null,
     confirmClosing: false,

@@ -1,3 +1,4 @@
+import { createEmptyState } from "./emptyState";
 import { redactDiagnostic } from "./diagnostics";
 /**
  * 「日志」页：展示后端推送的活动日志（连接、认证、指纹、网络、权限、传输、校验）。
@@ -196,16 +197,7 @@ export class ActivityLogView {
    */
   private renderEmptyState(): HTMLElement {
     const hiddenCount = this.entries.length;
-    const empty = document.createElement("div");
-    empty.className = "empty-state";
-    const icon = document.createElement("span");
-    icon.className = "empty-state-icon";
-    icon.innerHTML = icons.logs;
-    const title = document.createElement("div");
-    title.className = "empty-state-title";
-    const detail = document.createElement("div");
-    detail.className = "empty-state-detail";
-    empty.append(icon, title, detail);
+    const { empty, title, detail } = createEmptyState(icons.logs);
     if (hiddenCount === 0) {
       title.textContent = t("还没有日志");
       detail.textContent = t("连接、认证、传输、重连、校验的每一步都会记录在这里");

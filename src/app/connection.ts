@@ -1,3 +1,4 @@
+import { syncServerActions, currentProfile, updateBookmarkButton } from "./transferView";
 import { requestTemporaryPassword } from "../ui/temporarySecret";
 import { state } from "./state";
 // 当前连接参数的读取与校验：表单 → 后端连接参数、钥匙串密码的会话缓存、连接状态展示。
@@ -6,9 +7,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { DEFAULT_SSH_PORT } from "./constants";
 import { showConfirm } from "./dialogs";
 import { authHint, authTypeSelect, connectionStatus, connectionSummary, hostInput, jumpProfileSelect, keyFields, keyPassphraseInput, keyPathInput, passwordFields, passwordInput, portInput, profileSelect, rememberRow, rememberSecretsInput, usernameInput } from "./dom";
-import { updateBookmarkButton } from "./paths";
 import { updateTransferStatePanel } from "./probe";
-import { currentProfile, highlightSelectedServer, profileById } from "./servers";
+import { highlightSelectedServer, profileById } from "./servers";
 import { ConnectionProfile, ConnectionReadiness, HostKeyInfo, ProfileSecrets } from "./types";
 
 export function getConnectionReadiness(): ConnectionReadiness {
@@ -58,10 +58,11 @@ export function getConnectionReadiness(): ConnectionReadiness {
 
 
 export function updateConnectionSummary() {
+  syncServerActions();
   const readiness = getConnectionReadiness();
   let summaryText: string;
-  if (readiness.summary === t("未配置连接")) {
-    summaryText = t("还没有配置服务器，点「编辑」添加");
+  if (!hostInput.value.trim() && !usernameInput.value.trim()) {
+    summaryText = t("请选择服务器，或点「编辑」添加连接");
   } else if (readiness.detail) {
     summaryText = `${readiness.summary} · ${readiness.detail}`;
   } else {
@@ -315,9 +316,14 @@ export async function ensureCredentialsLoaded() {
   const needsPassword = authTypeSelect.value === "password" && !passwordInput.value;
   const needsPassphrase = authTypeSelect.value === "key" && !keyPassphraseInput.value;
   if (!needsPassword && !needsPassphrase) return;
+  const fields = [hostInput, portInput, usernameInput, authTypeSelect, keyPathInput];
+  const endpoint = fields.map((field) => field.value);
   const secrets = await loadProfileSecrets(id);
-  if (needsPassword && secrets.password) passwordInput.value = secrets.password;
-  if (needsPassphrase && secrets.key_passphrase) keyPassphraseInput.value = secrets.key_passphrase;
+  if (id !== profileSelect.value || fields.some((field, i) => field.value !== endpoint[i])) {
+    throw new Error(t("已取消连接"));
+  }
+  if (needsPassword && !passwordInput.value && secrets.password) passwordInput.value = secrets.password;
+  if (needsPassphrase && !keyPassphraseInput.value && secrets.key_passphrase) keyPassphraseInput.value = secrets.key_passphrase;
   updateConnectionSummary();
 }
 

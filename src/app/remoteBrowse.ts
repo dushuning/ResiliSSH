@@ -1,3 +1,4 @@
+import { isDownloadMode } from "./transferView";
 import { remoteBreadcrumbs } from "./listFilters";
 import { activateModal, deactivateModal } from "../ui/modalFocus";
 // 远端目录浏览对话框：选目录（上传）或多选文件（下载）。
@@ -13,7 +14,6 @@ import { expandRemotePaths, reportExpansionWarnings, setSelectedDownloads, updat
 import { clearProbeResult, scheduleBackgroundProbe } from "./probe";
 import { setStatus } from "./progress";
 import { isBusy, state } from "./state";
-import { isDownloadMode } from "./transfer";
 import { RemoteDirEntry, RemoteDirListing } from "./types";
 
 export function updateRemoteBrowseModeUi() {

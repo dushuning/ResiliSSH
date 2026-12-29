@@ -1,5 +1,5 @@
+import { clearStartPhase, isDownloadMode, isReliableMode, showTransferView, syncBusyLock, updateTransferButtonLabel, updateTransferOptionsSummary } from "./transferView";
 import { collectRunStats, finishSuccessfulRun, showResult } from "./result";
-export { finishSuccessfulRun, showResult } from "./result";
 import { beginTransferAttempt, taskEvents } from "./taskEvents";
 import { invalidateSelectionRequest } from "./selectionRequest";
 // 单个文件的上传/下载流程：启动、进度事件处理、完成与失败的收尾。
@@ -8,13 +8,11 @@ import { icons } from "../ui/icons";
 import { downloadDir } from "@tauri-apps/api/path";
 import { invoke } from "@tauri-apps/api/core";
 import { clarifyTransferError } from "./backendText";
-import { updateSaveCommandButton, updateTransferOptionsSummary } from "./command";
 import { connectionPayload, prepareConnection } from "./connection";
-import { TRANSFER_LOCK_SELECTORS } from "./constants";
-import { blockMap, browseRemoteBtn, cancelBtn, composeView, dropHint, dropZoneIcon, hostInput, pickFileBtn, forceOverwriteInput, languageHint, forceOverwriteLabel, localPathInput, localPathLabel, modeHint, pathHint, pickFolderBtn, postCommandInput, progressDetail, progressWrap, remotePathInput, remotePathLabel, resultBackBtn, resultCard, resultView, runView, statusText, testConnBtn, transferBtn, localField, remoteField, viewLogBtn } from "./dom";
+import { blockMap, browseRemoteBtn, cancelBtn, dropHint, dropZoneIcon, forceOverwriteInput, forceOverwriteLabel, hostInput, localField, localPathInput, localPathLabel, modeHint, pathHint, pickFileBtn, pickFolderBtn, postCommandInput, progressDetail, progressWrap, remoteField, remotePathInput, remotePathLabel, statusText } from "./dom";
 import { asDir, fileNameOf, prefersReducedMotion } from "./format";
 import { loadHistory, refreshCheckpointFromDisk, restoreCheckpointForForm } from "./history";
-import { checkpointForForm, forgetCheckpointForRun, isQueueSelection, updateBookmarkButton, updateResolvedPathHint } from "./paths";
+import { checkpointForForm, forgetCheckpointForRun, updateDropZoneState, updateResolvedPathHint } from "./paths";
 import { clearLastProbe, clearProbeDebounce, confirmDownloadAction, confirmUploadAction, probeRemoteDownload, probeRemoteUpload, showDownloadProbeResult, showProbeResult, updateTransferStatePanel } from "./probe";
 import { applyActiveTransferBadge, beginRunVisuals, hideProgressSpeed, hideTransferStatus, hideVerifySummary, markProgressActivity, recordSpeedSample, refreshLiveVisuals, refreshSpeedDisplay, resetSpeedTracker, setBadge, setProgressState, showLinkTrouble, showProgressSpeed, showTransferStatus, showVerifySummary, startProgressWatchdog, stopProgressWatchdog, syncMapLegend, updateProgress, updateProgressDetail } from "./progress";
 import { clearDockProgress } from "./dock";
@@ -22,12 +20,7 @@ import { updateRemoteBrowseModeUi } from "./remoteBrowse";
 import { clearSavedBatch } from "./savedBatch";
 import { readParallelConnections } from "./settings";
 import { isBusy, state, transitionTask } from "./state";
-import { ByteRange, DownloadCheckpoint, DownloadRetryEvent, RunSpec, TransferDirection, TransferFailure, TransferView, UploadCheckpoint, UploadRetryEvent, UploadStart } from "./types";
-
-export function isDownloadMode(): boolean {
-  return state.transferDirection === "download";
-}
-
+import { ByteRange, DownloadCheckpoint, DownloadRetryEvent, RunSpec, TransferDirection, TransferFailure, UploadCheckpoint, UploadRetryEvent, UploadStart } from "./types";
 
 export function getActiveCheckpoint(): UploadCheckpoint | DownloadCheckpoint | null {
   return checkpointForForm(isDownloadMode());
@@ -37,45 +30,6 @@ export function getActiveCheckpoint(): UploadCheckpoint | DownloadCheckpoint | n
 export function getTransferredBytes(cp: UploadCheckpoint | DownloadCheckpoint): number {
   if ("uploaded_bytes" in cp) return cp.uploaded_bytes;
   return cp.downloaded_bytes;
-}
-
-
-export function setTransferFormLocked(locked: boolean) {
-  // 必须用 querySelectorAll：单选组有多个同名 input，只锁第一个会让用户在传输中
-  // 切换上传/下载方向，之后「取消」会发给错误方向的任务。
-  for (const selector of TRANSFER_LOCK_SELECTORS) {
-    document
-      .querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(selector)
-      .forEach((el) => {
-        el.disabled = locked;
-      });
-  }
-  localPathInput.readOnly = locked;
-  remotePathInput.readOnly = locked;
-}
-
-
-/**
- * 按 isBusy() 统一锁定或解锁「开始」「测试连接」和整张表单。所有会改变忙碌状态的地方
- * （传输起止、队列起止、传完后命令起止、开始流程起止）改完状态后都调用它，
- * 而不是各自去开关控件：批量的文件间隙里 isTransferring 会短暂为 false，
- * 各管各的就会在那一瞬间把表单放开，下一个文件读到的可能已是被改过的服务器。
- */
-export function syncBusyLock() {
-  const busy = isBusy();
-  transferBtn.disabled = busy;
-  document.querySelectorAll<HTMLButtonElement>(".selection-remove").forEach((button) => { button.disabled = busy; });
-  testConnBtn.disabled = busy;
-  setTransferFormLocked(busy);
-  // setTransferFormLocked 会连方向单选一起放开，方向还要看当前视图。
-  syncDirectionLock();
-  if (busy) { invalidateSelectionRequest(); return; }
-  state.run.connection = null;
-  // 解锁是「一律启用」，而这两个星标还取决于是否选了已保存的服务器、是否填了内容。
-  updateBookmarkButton();
-  updateSaveCommandButton();
-  // 「完成后再切换语言」的提示只在忙碌时成立。
-  languageHint.textContent = "";
 }
 
 
@@ -94,15 +48,6 @@ export function resetCancelButton() {
 export function showStartPhase(message: string) {
   state.run.startPhaseText = message;
   showTransferStatus(message);
-}
-
-
-/** 只清掉自己写的阶段提示：期间如果已被错误信息等替换，就保留那条信息。 */
-export function clearStartPhase() {
-  if (state.run.startPhaseText && statusText.textContent === state.run.startPhaseText) {
-    statusText.textContent = "";
-  }
-  state.run.startPhaseText = "";
 }
 
 
@@ -137,59 +82,6 @@ export function setTransferring(running: boolean, finishing = false) {
   }
   updateTransferStatePanel();
   refreshLiveVisuals();
-}
-
-
-/** 传输页三种视图互斥：编辑 → 进行中 → 结果；页脚按钮随视图切换，主操作位置保持不变。 */
-export function showTransferView(view: TransferView) {
-  state.ui.view = view;
-  // 进入进行中视图后由视图自己说明状态，页脚的阶段提示不再需要。
-  if (view === "run") clearStartPhase();
-  composeView.classList.toggle("hidden", view !== "compose");
-  runView.classList.toggle("hidden", view !== "run");
-  resultView.classList.toggle("hidden", view !== "result");
-  transferBtn.classList.toggle("hidden", view === "run");
-  cancelBtn.classList.toggle("hidden", view !== "run");
-  resultBackBtn.classList.toggle("hidden", view !== "result");
-  // 传输中和出结果后，用户最想知道「刚才到底发生了什么」，此时才露出日志入口。
-  viewLogBtn.classList.toggle("hidden", view === "compose");
-  syncDirectionLock();
-  updateTransferButtonLabel();
-}
-
-
-/** 方向只能在编辑视图里改：进行中/结果视图展示的是某个方向的具体任务，切换会让界面与任务对不上。 */
-export function syncDirectionLock() {
-  document
-    .querySelectorAll<HTMLInputElement>('input[name="transferDirection"]')
-    .forEach((el) => {
-      el.disabled = state.ui.view !== "compose";
-    });
-}
-
-
-export function updateTransferButtonLabel() {
-  const verb = isDownloadMode() ? t("下载") : t("上传");
-  // 成功后唯一的下一步是「再传一个」，把它升级为主按钮；其他情况它只是次要的「返回修改」。
-  // 「传完但命令失败」也算传输成功：下一步同样是「再传一个」，重试传输没有意义。
-  const successResult = state.ui.view === "result" && resultCard.dataset.transferOk === "1";
-  resultBackBtn.classList.toggle("btn-primary", successResult);
-  resultBackBtn.classList.toggle("btn-large", successResult);
-  resultBackBtn.classList.toggle("btn-secondary", !successResult);
-  if (successResult) {
-    transferBtn.classList.add("hidden");
-    resultBackBtn.textContent = t("再{verb}一个", { verb });
-    return;
-  }
-  resultBackBtn.textContent = t("返回修改");
-  if (state.ui.view === "result") {
-    const queued = state.selection[state.transferDirection].paths.length;
-    const retryLabel = isQueueSelection() ? t("重试 {length} 个文件", { length: queued }) : t("重试");
-    transferBtn.innerHTML = resultCard.classList.contains("paused") ? t("继续传输") : retryLabel;
-  } else {
-    // 用整句翻译而不是拼接动词：后端提示里会引用按钮原文（如 click "Start upload"），两边必须一致。
-    transferBtn.innerHTML = `${isDownloadMode() ? t("开始下载") : t("开始上传")} <kbd>⌘↩</kbd>`;
-  }
 }
 
 
@@ -248,14 +140,6 @@ async function prefillDownloadDir() {
     // 取不到只是少一个默认值，用户仍可手动选择。
     console.warn("cannot resolve the Downloads folder", error);
   }
-}
-
-
-export function isReliableMode(): boolean {
-  const selected = document.querySelector<HTMLInputElement>(
-    'input[name="transferMode"]:checked',
-  );
-  return selected?.value !== "fast";
 }
 
 
@@ -441,7 +325,14 @@ export async function startOneUpload(spec: RunSpec = readRunSpec()): Promise<Upl
 
 export function setTransferDirection(direction: TransferDirection) {
   if (state.transferDirection === direction) return;
+  const download = direction === "download";
+  const source = download ? remotePathInput : localPathInput;
+  const target = download ? localPathInput : remotePathInput;
+  state.selection[state.transferDirection].destination = source.value;
   state.transferDirection = direction;
+  source.value = state.selection[direction].paths[0] ?? "";
+  target.value = state.selection[direction].destination;
+  updateDropZoneState();
   const radio = document.querySelector<HTMLInputElement>(
     `input[name="transferDirection"][value="${direction}"]`,
   );

@@ -1,3 +1,4 @@
+import { syncServerActions, updateSaveCommandButton } from "./transferView";
 import { invalidateSelectionRequest } from "./selectionRequest";
 import { matchesSearch } from "./selectionReview";
 import { hasServerDraft, rememberServerDraft, resolveServerDraft, updateDraftIndicator } from "./serverDraft";
@@ -7,7 +8,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { restorePostCommand } from "./command";
 import { DEFAULT_SSH_PORT } from "./constants";
 import { loadProfileSecrets, sessionSecrets, setConnectionStatus, updateAuthFields, updateAuthHintVisibility, updateConnectionSummary } from "./connection";
-import { authTypeSelect, hostInput, hostSelect, jumpProfileSelect, keyPassphraseInput, keyPathInput, navServerCount, onboarding, onboardingActions, onboardingDetail, passwordInput, portInput, profileNameInput, profileSelect, rememberSecretsInput, saveProfileBtn, serverList, usernameInput } from "./dom";
+import { authTypeSelect, hostInput, hostSelect, jumpProfileSelect, keyPassphraseInput, keyPathInput, navServerCount, onboardingActions, onboardingDetail, passwordInput, portInput, postCommandInput, profileNameInput, profileSelect, rememberSecretsInput, saveProfileBtn, serverList, usernameInput } from "./dom";
 import { showPage } from "./nav";
 import { clearLastProbe } from "./probe";
 import { isBusy, state } from "./state";
@@ -15,11 +16,6 @@ import { ConnectionProfile, SshHostEntry } from "./types";
 
 /** 最近使用的目录最多列几个：太多会把收藏挤出视野。 */
 export const RECENT_DIR_LIMIT = 6;
-
-
-export function currentProfile(): ConnectionProfile | undefined {
-  return state.saved.profiles.find((p) => p.id === profileSelect.value);
-}
 
 
 export async function saveProfileExtras(
@@ -95,6 +91,7 @@ export async function restoreLastServer() {
 
 export async function applyProfile(profile: ConnectionProfile) {
   invalidateSelectionRequest();
+  hostSelect.value = "";
   localStorage.setItem(LAST_SERVER_STORAGE_KEY, profile.id);
   hostInput.value = profile.host;
   portInput.value = String(profile.port);
@@ -309,7 +306,6 @@ export function highlightSelectedServer() {
 /** 新建：清空编辑表单并取消选中，避免用户在已有服务器上改着改着覆盖了它。 */
 export async function startNewServer() {
   if (!(await resolveServerDraft())) return;
-  hostSelect.value = "";
   resetServerForm();
   rememberServerDraft();
   profileNameInput.focus();
@@ -320,10 +316,13 @@ export async function startNewServer() {
  * 清空编辑表单的所有连接字段。任何一项漏清都会被带进新服务器：
  * 曾出现过上一台的私钥路径残留，保存后新服务器拿着别人的私钥去认证。
  */
-function resetServerForm() {
+export function resetServerForm() {
+  hostSelect.value = "";
   invalidateSelectionRequest();
   profileSelect.value = "";
   profileNameInput.value = "";
+  postCommandInput.value = "";
+  updateSaveCommandButton();
   hostInput.value = "";
   portInput.value = String(DEFAULT_SSH_PORT);
   usernameInput.value = "";
@@ -364,9 +363,8 @@ export async function loadHosts() {
  * 而大多数人的 ~/.ssh/config 里已经有现成的主机，点一下就能导入。
  */
 export function renderOnboarding() {
-  const show = state.saved.profiles.length === 0;
-  onboarding.classList.toggle("hidden", !show);
-  if (!show) return;
+  syncServerActions();
+  if (state.saved.profiles.length) return;
   const aliases = sshConfigAliases.slice(0, ONBOARDING_HOST_LIMIT);
   onboardingDetail.textContent = aliases.length > 0
     ? t("在 ~/.ssh/config 里找到了这些主机，点一个即可导入：")
@@ -376,11 +374,14 @@ export function renderOnboarding() {
     btn.type = "button";
     btn.className = "btn btn-secondary btn-small";
     btn.textContent = alias;
+    btn.title = alias;
+    btn.disabled = isBusy();
     btn.addEventListener("click", () => void importFromOnboarding(alias));
     return btn;
   });
   const addBtn = document.createElement("button");
   addBtn.type = "button";
+  addBtn.disabled = isBusy();
   addBtn.className = aliases.length > 0 ? "btn btn-plain btn-small" : "btn btn-primary btn-small";
   addBtn.textContent = aliases.length > 0 ? t("手动添加…") : t("添加服务器");
   addBtn.addEventListener("click", () => {
@@ -394,9 +395,9 @@ export function renderOnboarding() {
 /** 导入后停在「服务器」页让用户确认再保存：ssh config 里没有密码等信息，可能还要补填。 */
 async function importFromOnboarding(alias: string) {
   showPage("servers");
-  await startNewServer();
+  if (!(await resolveServerDraft())) return;
   hostSelect.value = alias;
-  await applyHostSelection(alias);
+  if (!(await applyHostSelection(alias))) return;
   setConnectionStatus(t("已从 ~/.ssh/config 填入「{alias}」，确认无误后点「保存」", { alias }), "ok");
   saveProfileBtn.focus();
 }
@@ -404,10 +405,24 @@ async function importFromOnboarding(alias: string) {
 
 export async function applyHostSelection(alias: string) {
   if (!alias) return;
-  const entry = await invoke<SshHostEntry | null>("get_host", { alias });
-  if (!entry) return;
+  const selected = profileSelect.value;
+  const stillCurrent = () => hostSelect.value === alias && profileSelect.value === selected
+    && state.ui.page === "servers" && !hasServerDraft() && !isBusy();
+  let entry: SshHostEntry | null;
+  try {
+    entry = await invoke<SshHostEntry | null>("get_host", { alias });
+  } catch {
+    entry = null;
+  }
+  if (!stillCurrent()) return false;
+  if (!entry) {
+    hostSelect.value = "";
+    setConnectionStatus(t("无法读取主机配置，请检查 ~/.ssh/config 后重试。"), "error");
+    return false;
+  }
   // 导入即新建一台服务器：从空白表单开始，ssh config 没写的字段不能沿用之前选中的服务器。
   resetServerForm();
+  hostSelect.value = alias;
   rememberServerDraft();
 
   if (entry.hostname) hostInput.value = entry.hostname;
@@ -419,16 +434,17 @@ export async function applyHostSelection(alias: string) {
     updateAuthFields();
   }
   profileNameInput.value = alias;
-  applyProxyJump(entry.proxy_jump);
+  const jumpResolved = applyProxyJump(entry.proxy_jump);
   updateConnectionSummary();
   updateDraftIndicator();
+  return jumpResolved;
 }
 
 
 function applyProxyJump(spec: string | null) {
   if (!spec) {
     setJumpSelection(null);
-    return;
+    return true;
   }
   const jump = findProfileForJumpSpec(spec);
   setJumpSelection(jump?.id);
@@ -438,5 +454,6 @@ function applyProxyJump(spec: string | null) {
       "error",
     );
   }
+  return Boolean(jump);
 }
 

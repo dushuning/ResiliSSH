@@ -1,15 +1,14 @@
+import { currentProfile, syncBusyLock, updateSaveCommandButton } from "./transferView";
 import { commandEvents } from "./taskEvents";
 // 「传完后执行」：命令模板、常用命令收藏，以及远端命令输出的实时展示。
 import { t } from "../i18n";
-import { icons } from "../ui/icons";
 import { invoke } from "@tauri-apps/api/core";
 import { connectionPayload, type ConnectionPayload } from "./connection";
-import { cancelBtn, commandConsole, commandConsoleCmd, commandMenu, commandOutput, forceOverwriteInput, hostInput, navTransferLive, portInput, postCommandInput, profileSelect, resultCommand, resultCommandLine, resultCommandOutput, saveCommandBtn } from "./dom";
+import { cancelBtn, commandConsole, commandConsoleCmd, commandMenu, commandOutput, hostInput, navTransferLive, portInput, postCommandInput, profileSelect, resultCommand, resultCommandLine, resultCommandOutput } from "./dom";
 import { describeError, fileNameOf, remoteDirOf } from "./format";
 import { renderTaskStages, setBadge, setStatus } from "./progress";
-import { currentProfile, saveProfileExtras } from "./servers";
-import { isBusy, state, transitionTask } from "./state";
-import { syncBusyLock } from "./transfer";
+import { saveProfileExtras } from "./servers";
+import { state, transitionTask } from "./state";
 import { CommandContext, CommandOutcome } from "./types";
 
 /** 控制台只保留最近若干行，长时间输出的命令也不会让 DOM 无限增长。 */
@@ -29,34 +28,6 @@ export function commandStorageKey(): string {
 export function restorePostCommand() {
   postCommandInput.value = localStorage.getItem(commandStorageKey()) ?? "";
   updateSaveCommandButton();
-}
-
-
-/** 折叠选项仍展示已启用命令，避免沿用旧命令时发生隐性执行。 */
-export function updateTransferOptionsSummary() {
-  const summary = document.querySelector<HTMLElement>("#transferOptionsSummary")!;
-  const reliable = document.querySelector<HTMLInputElement>('input[name="transferMode"][value="reliable"]')!.checked;
-  const parts = [reliable ? t("弱网可靠") : t("快速")];
-  if (forceOverwriteInput.checked) parts.push(t("忽略断点，重新传输"));
-  const command = state.transferDirection === "upload" ? postCommandInput.value.trim() : "";
-  if (command) parts.push(t("随后执行：{command}", { command }));
-  summary.textContent = parts.join(" · ");
-  summary.title = summary.textContent;
-}
-
-export function updateSaveCommandButton() {
-  updateTransferOptionsSummary();
-  const profile = currentProfile();
-  const command = postCommandInput.value.trim();
-  const saved = Boolean(profile && command && profile.post_commands.includes(command));
-  saveCommandBtn.disabled = !profile || !command || isBusy();
-  saveCommandBtn.classList.toggle("is-active", saved);
-  saveCommandBtn.innerHTML = saved ? icons.starFilled : icons.star;
-  saveCommandBtn.title = !profile
-    ? t("保存服务器后才能保存常用命令")
-    : saved
-      ? t("从常用命令中移除")
-      : t("保存为常用命令");
 }
 
 

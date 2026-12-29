@@ -1,3 +1,4 @@
+import { isDownloadMode, isReliableMode } from "./transferView";
 // 传输进度展示：进度条、速度估算、分块地图与迷你进度条的刷新。
 import { t } from "../i18n";
 import { type BlockMapPhase } from "../ui/blockMap";
@@ -9,7 +10,6 @@ import { renderQueueResultFiles } from "./queue";
 import { updateDockProgress } from "./dock";
 import { clearReceipt } from "./receipt";
 import { state } from "./state";
-import { isDownloadMode, isReliableMode } from "./transfer";
 import { ByteRange, TransferDirection } from "./types";
 
 const MS_PER_SECOND = 1000;

@@ -1,8 +1,10 @@
+import { clearStartPhase, isDownloadMode, isQueueSelection, showTransferView, syncBusyLock, updateSaveCommandButton, updateTransferButtonLabel } from "./app/transferView";
 import { retryPostCommand } from "./app/result";
 import { commandFailureOf } from "./app/ipcErrors";
 import { transferEventRouter, commandEvents, type TaskEventIdentity } from "./app/taskEvents";
 import { invalidateSelectionRequest } from "./app/selectionRequest";
-import { setupSelectionReview } from "./app/selectionReview";
+import { SelectionConflictError } from "./app/selectionModel";
+import { revealSelectionConflicts, setupSelectionReview } from "./app/selectionReview";
 import { configureServerDraftSave, rememberServerDraft, resolveServerDraft, serverDraftProfileId, updateDraftIndicator } from "./app/serverDraft";
 import "./theme.css";
 import "./style.css";
@@ -15,26 +17,26 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { clarifyTransferError } from "./app/backendText";
 import { requestCancel } from "./app/cancelFlow";
 import { handleCloseRequest } from "./app/closeFlow";
-import { appendConsoleLine, commandStorageKey, openCommandMenu, toggleSavedCommand, updateSaveCommandButton } from "./app/command";
-import { connectionPayload, forgetJumpSecrets, prepareConnection, rememberForSession, setConnectionStatus, updateAuthFields, updateAuthHintVisibility, updateConnectionSummary } from "./app/connection";
+import { appendConsoleLine, commandStorageKey, openCommandMenu, toggleSavedCommand } from "./app/command";
+import { connectionPayload, forgetJumpSecrets, prepareConnection, rememberForSession, sessionSecrets, setConnectionStatus, updateAuthFields, updateAuthHintVisibility, updateConnectionSummary } from "./app/connection";
 import { COPY_FEEDBACK_MS, DEFAULT_SSH_PORT, PAGE_ORDER } from "./app/constants";
 import { closeConfirm, showConfirm } from "./app/dialogs";
 import { activityLog, appVersion, useServerBtn, authTypeSelect, bookmarkBtn, browseRemoteBtn, cancelBtn, changeFileBtn, clearCheckpointBtn, commandMenu, commandMenuBtn, confirmCancel, confirmOk, confirmOverlay, copyLogBtn, copyReceiptBtn, deleteProfileBtn, editServerBtn, forceOverwriteInput, hostInput, hostSelect, jumpProfileSelect, keyPassphraseInput, keyPathInput, languageHint, localPathInput, miniTransfer, newServerBtn, passwordInput, pathMenu, pathMenuBtn, pickFolderBtn, portInput, postCommandInput, profileNameInput, profileSelect, rememberSecretsInput, remoteBrowseCancelNewDirBtn, remoteBrowseCloseBtn, remoteBrowseCreateDirBtn, remoteBrowseCopyPathBtn, remoteBrowseGoBtn, remoteBrowseRefreshBtn, remoteBrowseNewDirBtn, remoteBrowseNewDirName, remoteBrowseOverlay, remoteBrowsePath, remoteBrowseSelectDirBtn, remoteBrowseUpBtn, remotePathInput, resultBackBtn, resultCard, saveCommandBtn, saveProfileBtn, saveReceiptBtn, statusText, testConnBtn, transferBtn, usernameInput, viewLogBtn } from "./app/dom";
 import { describeError } from "./app/format";
 import { clearCheckpointFor, renderHistory, loadHistory, refreshCheckpointFromDisk } from "./app/history";
 import { showPage } from "./app/nav";
-import { isQueueSelection, removeSelectedPath, openPathMenu, pickLocalFolders, pickLocalPaths, setupDragDrop, toggleBookmark, updateDropZoneState, updateResolvedPathHint } from "./app/paths";
+import { openPathMenu, pickLocalFolders, pickLocalPaths, removeSelectedPath, setupDragDrop, toggleBookmark, updateDropZoneState, updateResolvedPathHint } from "./app/paths";
 import { clearLastProbe, clearProbeResult, invalidateProbeOnEdit, runBackgroundProbe, updateTransferStatePanel } from "./app/probe";
 import { setStatus } from "./app/progress";
 import { startQueueFlow } from "./app/queue";
 import { clearSavedBatch } from "./app/savedBatch";
 import { applyRemoteBrowseSelection, applyRemoteDownloadPicks, closeRemoteBrowseOverlay, createRemoteBrowseDir, hideRemoteBrowseNewDirForm, loadRemoteBrowseDir, openRemoteBrowseDialog, remoteBrowsePicked, setRemoteBrowseStatus, showRemoteBrowseNewDirForm, updateRemoteBrowseModeUi } from "./app/remoteBrowse";
 import { startupSequence } from "./app/startup";
-import { applyHostSelection, applyProfile, defaultProfileName, renderServerList, loadHosts, loadProfiles, setJumpSelection, startNewServer } from "./app/servers";
+import { applyHostSelection, applyProfile, defaultProfileName, loadHosts, loadProfiles, resetServerForm, renderServerList, setJumpSelection, startNewServer } from "./app/servers";
 import { applyParallelConnections, applyThemePreference, initLanguagePreference, initParallelConnections, initThemePreference } from "./app/settings";
 import { copyReceipt, saveReceipt } from "./app/receipt";
 import { isBusy, occupy, state } from "./app/state";
-import { clearStartPhase, getActiveCheckpoint, handleProgressUpdate, handleRetryEvent, isDownloadMode, setTransferring, showStartPhase, showTransferView, startDownloadFlow, startUploadFlow, syncBusyLock, updateModeHint, updateTransferButtonLabel, updateTransferDirectionUI } from "./app/transfer";
+import { getActiveCheckpoint, handleProgressUpdate, handleRetryEvent, setTransferDirection, setTransferring, showStartPhase, startDownloadFlow, startUploadFlow, updateModeHint, updateTransferDirectionUI } from "./app/transfer";
 import { ConnectionProfile, DownloadProgressEvent, DownloadRetryEvent, PageId, ThemePreference, TransferDirection, UploadProgressEvent, UploadRetryEvent } from "./app/types";
 
 // 先告诉后端界面语言：之后后端生成的错误信息、活动日志都按这个语言输出。
@@ -73,8 +75,8 @@ profileSelect.addEventListener("change", async () => {
   if (!(await resolveServerDraft())) return;
   profileSelect.value = id;
   if (!id) {
-    setJumpSelection(null);
-    updateConnectionSummary();
+    resetServerForm();
+    rememberServerDraft();
     return;
   }
   const profile = state.saved.profiles.find((p) => p.id === id);
@@ -118,6 +120,8 @@ async function saveServerDraft(): Promise<boolean> {
     setJumpSelection(saved.jump_profile_id);
     // 这台服务器可能是别的服务器的跳板机，密码改过后要重新读取。
     forgetJumpSecrets(saved.id);
+    sessionSecrets.delete(saved.id);
+    updateConnectionSummary();
     rememberForSession();
     const stored = !rememberSecretsInput.checked
       ? t("，密码不保存（仅本次使用）")
@@ -156,15 +160,22 @@ deleteProfileBtn.addEventListener("click", async () => {
   );
   if (!confirmed) return;
 
+  occupy({ type: "lock", name: "savingServer" });
+  syncBusyLock();
   try {
     await invoke("delete_connection_profile", { id });
-    profileSelect.value = "";
-    profileNameInput.value = "";
-    await loadProfiles();
+    sessionSecrets.delete(id);
+    forgetJumpSecrets(id);
+    localStorage.removeItem(commandStorageKey());
+    resetServerForm();
     rememberServerDraft();
+    await loadProfiles();
     setConnectionStatus(t("连接配置已删除"), "ok");
   } catch (error) {
     setConnectionStatus(describeError(error), "error");
+  } finally {
+    occupy({ type: "unlock", name: "savingServer" });
+    syncBusyLock();
   }
 });
 
@@ -189,7 +200,6 @@ hostSelect.addEventListener("change", async () => {
 
 [passwordInput, keyPathInput, keyPassphraseInput].forEach((input) => {
   input.addEventListener("input", () => {
-    rememberForSession();
     updateConnectionSummary();
     updateAuthHintVisibility();
   });
@@ -201,8 +211,7 @@ document.querySelectorAll('input[name="transferDirection"]').forEach((input) => 
     const selected = document.querySelector<HTMLInputElement>(
       'input[name="transferDirection"]:checked',
     );
-    state.transferDirection = (selected?.value as TransferDirection) ?? "upload";
-    updateTransferDirectionUI();
+    setTransferDirection((selected?.value as TransferDirection) ?? "upload");
     clearProbeResult();
     // 只刷新断点状态，不回填表单：切方向时用断点里的服务器和路径覆盖用户正在填的内容，
     // 是把「看一眼另一个方向」变成了「丢掉当前输入」。回填只在启动时和点「继续」时做。
@@ -373,6 +382,11 @@ document.querySelector("#pickFileBtn")!.addEventListener("click", () => void pic
 pickFolderBtn.addEventListener("click", () => void pickLocalFolders());
 
 changeFileBtn.addEventListener("click", () => void pickLocalPaths());
+document.querySelector("#editLocalPathBtn")!.addEventListener("click", () => {
+  updateDropZoneState(true);
+  localPathInput.focus();
+  localPathInput.select();
+});
 
 
 forceOverwriteInput.addEventListener("change", () => {
@@ -413,7 +427,7 @@ document.querySelectorAll<HTMLInputElement>('input[name="parallelConnections"]')
 
 localPathInput.addEventListener("input", () => {
   invalidateSelectionRequest();
-  updateDropZoneState();
+  updateDropZoneState(document.activeElement === localPathInput);
   updateResolvedPathHint();
   invalidateProbeOnEdit();
 });
@@ -478,6 +492,10 @@ transferBtn.addEventListener("click", async () => {
       await startUploadFlow();
     }
   } catch (error) {
+    if (error instanceof SelectionConflictError) {
+      revealSelectionConflicts();
+      return;
+    }
     setTransferring(false);
     // 后端拒绝启动时已经切到了进行中视图，退回编辑视图让用户看到错误并修改。
     if (state.ui.view === "run") showTransferView("compose");
@@ -680,7 +698,7 @@ updateModeHint();
 
 updateTransferDirectionUI();
 
-void loadHosts();
+void loadHosts().catch((error) => setConnectionStatus(describeError(error), "error"));
 
 void loadHistory();
 

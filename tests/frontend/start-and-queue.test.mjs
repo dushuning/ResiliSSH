@@ -18,6 +18,7 @@ function startPath({ probe, invoke = async () => {}, duringProbe = () => {}, for
   });
   const log = { invoked: [], probed: [], confirms: [], retired: [] };
   const module = loadModule('src/app/transfer.ts', {
+    './transferView': loose({ isDownloadMode: () => false, isReliableMode: () => true }),
     './result': loose(), './selectionRequest': loose(), '../i18n': { t }, '../ui/icons': loose(),
     '@tauri-apps/api/path': loose(), './backendText': loose(), './command': loose(), './constants': loose(),
     './format': loose(), './history': loose(), './paths': loose(), './progress': loose(), './dock': loose(),
@@ -100,7 +101,8 @@ function batch({ files, relDirs = {}, startOne, confirm = true, targetsExist = f
   const log = { specs: [], saved: [], invoked: [], finished: 0 };
   const step = (result) => queueMicrotask(() => real.state.run.resolveQueueStep(result));
   const module = loadModule('src/app/queue.ts', {
-    './selectionReview': loadModule('src/app/selectionReview.ts', {
+    './transferView': loose({ currentProfile: () => ({ id: 'p1' }), isReliableMode: () => true }),
+    './selectionModel': loadModule('src/app/selectionModel.ts', {
       '../i18n': { t }, './state': real, './format': { fileNameOf: (path) => path.split('/').pop() },
     }),
     './ipcErrors': { commandFailureOf: () => null }, '../i18n': { t },
@@ -108,7 +110,7 @@ function batch({ files, relDirs = {}, startOne, confirm = true, targetsExist = f
     './backendText': { clarifyTransferError: (message) => message },
     './command': loose(), './constants': loose(), './nav': loose(), './paths': loose(), './dock': loose(), './probe': loose(),
     './history': loose({ loadHistory: async () => {}, refreshCheckpointFromDisk: async () => {} }),
-    './progress': loose(), './servers': loose({ currentProfile: () => ({ id: 'p1' }) }),
+    './progress': loose(), './servers': loose(),
     './connection': loose({ prepareConnection: async () => {}, connectionPayload: () => ({ host: 'h', port: 22, username: 'u' }) }),
     './dialogs': { showConfirm: async () => confirm, showConfirmChoice: async () => 'cancel' },
     './dom': dom,
@@ -121,8 +123,9 @@ function batch({ files, relDirs = {}, startOne, confirm = true, targetsExist = f
     './state': real,
     './transfer': loose({
       readRunSpec: () => ({ localPath: dom.localPathInput.value, remotePath: dom.remotePathInput.value, forceOverwrite: false, reliable: true, postCommand: '' }),
-      isReliableMode: () => true,
       startOneUpload: async (spec) => { log.specs.push(plain(spec)); return startOne({ spec, real, step, index: log.specs.length - 1 }); },
+    }),
+    './result': loose({
       finishSuccessfulRun: async (...args) => { log.finished++; log.receipt = plain(args[4]); },
     }),
   }, globals);
@@ -195,7 +198,7 @@ for (const direction of ['upload', 'download']) {
     const { module, real, log } = batch({ files });
     real.state.transferDirection = direction;
     real.state.selection[direction].paths = files;
-    await assert.rejects(module.startQueueFlow(), /多个文件指向同一目标/);
+    await assert.rejects(module.startQueueFlow(), /目标路径冲突/);
     assert.equal(log.invoked.length, 0);
     assert.equal(log.saved.length, 0);
     assert.equal(log.specs.length, 0);

@@ -1,10 +1,11 @@
-import { selectionRows } from "./selectionReview";
+import { clearStartPhase, currentProfile, isReliableMode, showTransferView, syncBusyLock, updateSaveCommandButton } from "./transferView";
+import { SelectionConflictError, selectionRows } from "./selectionModel";
 import { commandFailureOf } from "./ipcErrors";
 // 批量传输：把多个文件逐个交给单文件流程执行，并汇总结果。
 import { t } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
 import { clarifyTransferError } from "./backendText";
-import { showCommandResult, updateSaveCommandButton } from "./command";
+import { showCommandResult } from "./command";
 import { connectionPayload, prepareConnection } from "./connection";
 import { DEFAULT_SSH_PORT } from "./constants";
 import { showConfirm, showConfirmChoice } from "./dialogs";
@@ -17,9 +18,10 @@ import { loadHistory, refreshCheckpointFromDisk } from "./history";
 import { clearLastProbe } from "./probe";
 import { beginRunVisuals, hideProgressSpeed, hideVerifySummary, setBadge, setStatus, showProgressSpeed, showVerifySummary, updateQueueChip } from "./progress";
 import { LoadedBatch, SavedFileStatus, clearSavedBatch, loadSavedBatch, saveBatch, saveBatchStatuses, showBatchRecoveryStatus } from "./savedBatch";
-import { applyProfile, currentProfile, profileById } from "./servers";
+import { applyProfile, profileById } from "./servers";
 import { isBusy, occupy, state } from "./state";
-import { clearStartPhase, finishSuccessfulRun, isReliableMode, readRunSpec, resetCancelButton, setTransferDirection, setTransferring, showResult, showStartPhase, showTransferView, startOneDownload, startOneUpload, syncBusyLock, updateModeHint } from "./transfer";
+import { finishSuccessfulRun, showResult } from "./result";
+import { readRunSpec, resetCancelButton, setTransferDirection, setTransferring, showStartPhase, startOneDownload, startOneUpload, updateModeHint } from "./transfer";
 import { ConnectionProfile, LocalEntry, QueueItem, QueueItemStatus, RunStats, RunStepResult, TransferDirection, UploadStart } from "./types";
 
 /**
@@ -51,13 +53,16 @@ export async function startQueueFlow() {
   const excluded = [...picked.excluded];
   const sizes = new Map(picked.sizes);
   // 目标端为空时也可能有两个来源指向同一文件。恢复批次同样经过这里。
-  if (selectionRows(sources, relDirs, sizes).some((row) => row.conflict)) {
-    const panel = document.querySelector<HTMLDetailsElement>("#selectionReview");
-    if (panel) {
-      panel.open = true;
-      panel.scrollIntoView({ block: "nearest" });
-    }
-    throw new Error(t("多个文件指向同一目标，请先解决待传清单中的冲突。"));
+  const conflicts = (policy: "remote" | "sensitive" | "insensitive") =>
+    selectionRows(sources, relDirs, sizes, policy).some((row) => row.conflict);
+  let blocked = conflicts(download ? "sensitive" : "remote");
+  if (download && !blocked && conflicts("insensitive")) {
+    const sensitive = await invoke<boolean>("local_case_sensitive", { directory: baseDir });
+    state.ui.caseInsensitiveDirectory = sensitive ? null : baseDir;
+    blocked = !sensitive;
+  }
+  if (blocked) {
+    throw new SelectionConflictError(t("目标路径冲突。请移除重名文件，或检查文件名与目录名是否相同。"));
   }
   await prepareConnection();
   if (!download) showStartPhase(t("正在检查远端文件…"));

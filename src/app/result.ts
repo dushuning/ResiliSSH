@@ -1,14 +1,14 @@
+import { showTransferView, syncBusyLock } from "./transferView";
 // 结果展示独立于传输事件处理；保持凭证、命令与批量结果的既有语义。
 import { showConfirm } from "./dialogs";
 import { t } from "../i18n";
 import { icons } from "../ui/icons";
-import { retryableCommand, commandContextFor, describeCommandFailure, runPostCommand, showCommandResult } from "./command";
+import { commandContextFor, describeCommandFailure, retryableCommand, runPostCommand, showCommandResult } from "./command";
 import { blockMap, resultCard, resultCommand, resultIcon, resultStats, resultSubtitle, resultTitle } from "./dom";
 import { formatBytes, formatDuration } from "./format";
 import { hideVerifySummary } from "./progress";
 import { recordReceipt, syncReceiptVisibility } from "./receipt";
 import { isBusy, state, transitionTask } from "./state";
-import { showTransferView, syncBusyLock } from "./transfer";
 import type { ReceiptFile, ResultKind, RunStats } from "./types";
 
 /** 必须在 setTransferring(false) / resetSpeedTracker 之前取，之后计数会被清零。 */

@@ -86,6 +86,7 @@ export function appTemplate(appName: string): string {
                   <div class="file-chip-name" id="fileChipName"></div>
                   <div class="file-chip-path" id="fileChipPath"></div>
                 </div>
+                <button class="btn btn-plain btn-small" id="editLocalPathBtn" type="button">${t("编辑路径")}</button>
                 <button class="btn btn-secondary btn-small" id="changeFileBtn" type="button">${t("更换")}</button>
               </div>
               <div class="drop-zone" id="dropZone">
@@ -233,7 +234,7 @@ export function appTemplate(appName: string): string {
         </div>
 
         <footer class="page-footer">
-          <div class="status" id="statusText"></div>
+          <div class="status" id="statusText" role="status"></div>
           <div class="footer-actions">
             <button class="btn btn-plain hidden" id="viewLogBtn" type="button">${icons.logs}${t("查看日志")}</button>
             <button class="btn btn-secondary hidden" id="resultBackBtn" type="button">${t("返回修改")}</button>
@@ -310,7 +311,7 @@ export function appTemplate(appName: string): string {
               <span>${t("在钥匙串中记住密码与口令")}</span>
             </label>
             <p class="hint" id="authHint"></p>
-            <div class="connection-status" id="connectionStatus"></div>
+            <div class="connection-status" id="connectionStatus" role="status"></div>
             <div class="editor-actions">
               <button class="btn btn-danger-text" id="deleteProfileBtn" type="button">${t("删除")}</button>
               <span class="editor-actions-fill"></span>

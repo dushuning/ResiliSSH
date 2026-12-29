@@ -1,7 +1,9 @@
+import { isDownloadMode, showTransferView, syncBusyLock } from "./transferView";
 import { filterHistory } from "./listFilters";
-import { hasServerDraft, rememberServerDraft } from "./serverDraft";
+import { hasServerDraft, rememberServerDraft, resolveServerDraft } from "./serverDraft";
 // 传输历史与断点：列表渲染、一键复用、继续未完成的传输。
 import { t } from "../i18n";
+import { createEmptyState } from "../ui/emptyState";
 import { icons } from "../ui/icons";
 import { invoke } from "@tauri-apps/api/core";
 import { connectionPayload, prepareConnection, updateAuthFields, updateConnectionSummary } from "./connection";
@@ -12,9 +14,9 @@ import { showPage } from "./nav";
 import { checkpointForForm, checkpointMatchesForm, selectLocalPathsExpanded, selectRemotePathsExpanded, updateDropZoneState, updateResolvedPathHint } from "./paths";
 import { clearProbeResult, scheduleBackgroundProbe, updateTransferStatePanel } from "./probe";
 import { setProgressState, setStatus } from "./progress";
-import { applyProfile, findProfileFor, restoreCredentialsFromProfile, setJumpSelection } from "./servers";
+import { applyProfile, findProfileFor, restoreCredentialsFromProfile, resetServerForm } from "./servers";
 import { isBusy, occupy, state } from "./state";
-import { getTransferredBytes, isDownloadMode, setTransferDirection, showTransferView, syncBusyLock } from "./transfer";
+import { getTransferredBytes, setTransferDirection } from "./transfer";
 import { DownloadCheckpoint, TransferDirection, UploadCheckpoint, UploadHistoryEntry } from "./types";
 
 export const HISTORY_STATUS_LABEL: Record<string, string> = {
@@ -117,9 +119,23 @@ export function renderHistory() {
   const filter = document.querySelector<HTMLSelectElement>("#historyFilter")?.value ?? "";
   const entries = filterHistory(state.saved.history, query, filter);
   if (entries.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "list-empty";
-    empty.textContent = state.saved.history.length ? t("没有匹配的传输记录") : t("还没有传输记录");
+    const filtered = state.saved.history.length > 0;
+    const { empty, title, detail } = createEmptyState(icons.history);
+    title.textContent = filtered ? t("没有匹配的传输记录") : t("还没有传输记录");
+    detail.textContent = filtered ? t("试试其他关键词，或清除当前筛选。") : t("传输结束后，可在这里查看结果或复用路径。");
+    const action = document.createElement("button");
+    action.type = "button";
+    action.className = "btn btn-secondary btn-small";
+    action.textContent = filtered ? t("显示全部") : t("前往传输");
+    action.addEventListener("click", () => {
+      if (!filtered) return void showPage("transfer");
+      const search = document.querySelector<HTMLInputElement>("#historySearch")!;
+      search.value = "";
+      document.querySelector<HTMLSelectElement>("#historyFilter")!.value = "";
+      renderHistory();
+      search.focus();
+    });
+    empty.append(action);
     historyList.replaceChildren(empty);
     return;
   }
@@ -179,11 +195,11 @@ export async function reuseHistoryEntry(entry: UploadHistoryEntry) {
     profileSelect.value = profile.id;
     await applyProfile(profile);
   } else {
+    resetServerForm();
     hostInput.value = entry.host;
     portInput.value = String(entry.port);
     usernameInput.value = entry.username;
-    profileSelect.value = "";
-    setJumpSelection(null);
+    rememberServerDraft();
     updateConnectionSummary();
   }
   showTransferView("compose");
@@ -192,12 +208,19 @@ export async function reuseHistoryEntry(entry: UploadHistoryEntry) {
     await reuseBatch(entry);
     return;
   }
-  localPathInput.value = entry.local_path;
-  remotePathInput.value = entry.remote_path;
-  updateDropZoneState();
-  updateResolvedPathHint();
+  setSingleFilePaths(entry.local_path, entry.remote_path);
   clearProbeResult();
   scheduleBackgroundProbe();
+}
+
+/** 即使首个路径相同，复用单文件时也不能沿用旧批次中其余文件。 */
+function setSingleFilePaths(local: string, remote: string) {
+  const selection = state.selection[state.transferDirection];
+  selection.paths = [];
+  localPathInput.value = local;
+  remotePathInput.value = remote;
+  updateDropZoneState();
+  updateResolvedPathHint();
 }
 
 
@@ -221,14 +244,16 @@ export async function resumePendingTransfer(direction: TransferDirection, cp: Up
     reportHistoryFeedback(t("传输进行中，完成后再操作"), "error");
     return;
   }
+  // 启动提示可能与服务器编辑重叠。取消草稿确认时绝不能启动旧表单上的任务。
+  if (!(await resolveServerDraft()) || isBusy()) return false;
+  await showPage("transfer");
+  if (state.ui.page !== "transfer" || isBusy() || hasServerDraft()) return false;
   setTransferDirection(direction);
   showTransferView("compose");
-  showPage("transfer");
-  // 把这份断点的路径和服务器回填到表单，用户确认后点开始即可续传。
-  // 表单里有未保存的服务器编辑时不覆盖（与启动恢复一致），用户自己核对后再开始。
-  if (!hasServerDraft()) applyCheckpointToForm(cp);
+  applyCheckpointToForm(cp);
   updateTransferStatePanel();
   transferBtn.focus();
+  return true;
 }
 
 
@@ -333,8 +358,8 @@ export async function refreshCheckpointFromDisk() {
 
 /** 把一份断点的服务器和两端路径回填到表单。上传、下载的字段相同，只是含义对调，不需要两份代码。 */
 function applyCheckpointToForm(checkpoint: UploadCheckpoint | DownloadCheckpoint) {
-  localPathInput.value = checkpoint.local_path;
-  remotePathInput.value = checkpoint.remote_path;
+  resetServerForm();
+  setSingleFilePaths(checkpoint.local_path, checkpoint.remote_path);
   hostInput.value = checkpoint.host;
   portInput.value = String(checkpoint.port);
   usernameInput.value = checkpoint.username;
@@ -344,8 +369,6 @@ function applyCheckpointToForm(checkpoint: UploadCheckpoint | DownloadCheckpoint
   restoreCredentialsFromProfile(checkpoint.host, checkpoint.port, checkpoint.username);
   // 自动回填属于恢复基线，不能被导航守卫误判成用户尚未保存的编辑。
   rememberServerDraft();
-  updateDropZoneState();
-  updateResolvedPathHint();
   updateConnectionSummary();
 
   setProgressState("idle");
@@ -363,7 +386,10 @@ function applyCheckpointToForm(checkpoint: UploadCheckpoint | DownloadCheckpoint
 export async function restoreCheckpointForForm() {
   await loadPendingCheckpoints();
   const checkpoint = checkpointForForm(isDownloadMode());
-  if (checkpoint && !hasServerDraft()) applyCheckpointToForm(checkpoint);
+  // 取消后只更新路径，保留当前会话凭据和所选的同地址配置。
+  if (checkpoint && !hasServerDraft() && !state.activeQueue) {
+    setSingleFilePaths(checkpoint.local_path, checkpoint.remote_path);
+  }
   updateTransferStatePanel();
 }
 

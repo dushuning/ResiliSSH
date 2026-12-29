@@ -24,7 +24,7 @@ function setup({ expand = async () => ({ entries: [] }), confirm = async () => t
     './format': { describeError: String, formatBytes: String },
     './paths': { expandRemotePaths: expand, setSelectedDownloads: (...args) => selected.push(args), reportExpansionWarnings() {} },
     './probe': {}, './progress': {}, './state': { state, isBusy },
-    './transfer': { isDownloadMode: () => true },
+    './transferView': { isDownloadMode: () => true },
   }, { localStorage: memoryStorage(), document: { createElement: element, querySelector: () => null }, window: { setTimeout() {} } });
   return { module, dom, state, selected };
 }

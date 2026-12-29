@@ -26,7 +26,7 @@ function closeFlow({ busy = false, queue = null, confirm = async () => true, dra
     './progress': { showTransferStatus: (message, kind) => log.statuses.push([message, kind]) },
     './serverDraft': { resolveServerDraft: draft },
     './state': real,
-    './transfer': { syncBusyLock: () => { log.locks++; } },
+    './transferView': { syncBusyLock: () => { log.locks++; } },
   });
   return { module, state, log };
 }
