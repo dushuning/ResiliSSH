@@ -3,12 +3,12 @@ import { showConfirm } from "./dialogs";
 import { t } from "../i18n";
 import { icons } from "../ui/icons";
 import { retryableCommand, commandContextFor, describeCommandFailure, runPostCommand, showCommandResult } from "./command";
-import { blockMap, resultCard, resultCommand, resultIcon, resultStats, resultSubtitle, resultTitle, verifySummary } from "./dom";
+import { blockMap, resultCard, resultCommand, resultIcon, resultStats, resultSubtitle, resultTitle } from "./dom";
 import { formatBytes, formatDuration } from "./format";
 import { hideVerifySummary } from "./progress";
 import { recordReceipt, syncReceiptVisibility } from "./receipt";
 import { isBusy, state, transitionTask } from "./state";
-import { showTransferView, syncBusyLock, verificationModeText } from "./transfer";
+import { showTransferView, syncBusyLock } from "./transfer";
 import type { ReceiptFile, ResultKind, RunStats } from "./types";
 
 /** 必须在 setTransferring(false) / resetSpeedTracker 之前取，之后计数会被清零。 */
@@ -27,11 +27,10 @@ export async function finishSuccessfulRun(
   message: string,
   stats: RunStats,
   remotePaths: string[],
-  files: ReceiptFile[] = [{ local: state.run.localPath, remote: state.run.remotePath }],
-  verification = verifySummary.textContent || verificationModeText(),
+  files: ReceiptFile[],
 ) {
   // 走到这里说明文件都已送达且校验通过（命令失败不影响这一点），可以出具凭证。
-  recordReceipt(state.run.direction, files, stats, verification);
+  recordReceipt(state.run.direction, files, stats);
   if (!state.run.postCommand) {
     showCommandResult(null);
     showResult("ok", title, message, stats);

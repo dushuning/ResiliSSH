@@ -318,7 +318,8 @@ export async function loadHistory() {
 
 /** 从磁盘重新读取所有未完成的传输。 */
 async function loadPendingCheckpoints() {
-  const saved = await invoke<{ uploads: UploadCheckpoint[]; downloads: DownloadCheckpoint[] }>("list_saved_checkpoints");
+  const saved = await invoke<{ uploads: UploadCheckpoint[]; downloads: DownloadCheckpoint[]; newest: TransferDirection | null }>("list_saved_checkpoints");
+  state.saved.newestDirection = saved.newest;
   state.saved.pendingUploads = saved.uploads;
   state.saved.pendingDownloads = saved.downloads;
 }

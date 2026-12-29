@@ -100,6 +100,9 @@ function batch({ files, relDirs = {}, startOne, confirm = true, targetsExist = f
   const log = { specs: [], saved: [], invoked: [], finished: 0 };
   const step = (result) => queueMicrotask(() => real.state.run.resolveQueueStep(result));
   const module = loadModule('src/app/queue.ts', {
+    './selectionReview': loadModule('src/app/selectionReview.ts', {
+      '../i18n': { t }, './state': real, './format': { fileNameOf: (path) => path.split('/').pop() },
+    }),
     './ipcErrors': { commandFailureOf: () => null }, '../i18n': { t },
     '@tauri-apps/api/core': { invoke: async (command, args) => { log.invoked.push([command, args]); return command.endsWith('_paths_exist') ? args.request.paths.map(() => targetsExist) : null; } },
     './backendText': { clarifyTransferError: (message) => message },
@@ -120,7 +123,7 @@ function batch({ files, relDirs = {}, startOne, confirm = true, targetsExist = f
       readRunSpec: () => ({ localPath: dom.localPathInput.value, remotePath: dom.remotePathInput.value, forceOverwrite: false, reliable: true, postCommand: '' }),
       isReliableMode: () => true,
       startOneUpload: async (spec) => { log.specs.push(plain(spec)); return startOne({ spec, real, step, index: log.specs.length - 1 }); },
-      finishSuccessfulRun: async () => { log.finished++; },
+      finishSuccessfulRun: async (...args) => { log.finished++; log.receipt = plain(args[4]); },
     }),
   }, globals);
   return { module, real, dom, log };
@@ -184,4 +187,44 @@ test('cancelling the file in progress keeps its checkpoint and skips the rest; d
   await declined.module.startQueueFlow();
   assert.equal(declined.log.specs.length, 0);
   assert.equal(declined.real.isBusy(), false);
+});
+
+for (const direction of ['upload', 'download']) {
+  test(direction + ' rejects two sources with one destination before querying the server', async () => {
+    const files = ['/a/config.json', '/b/config.json'];
+    const { module, real, log } = batch({ files });
+    real.state.transferDirection = direction;
+    real.state.selection[direction].paths = files;
+    await assert.rejects(module.startQueueFlow(), /多个文件指向同一目标/);
+    assert.equal(log.invoked.length, 0);
+    assert.equal(log.saved.length, 0);
+    assert.equal(log.specs.length, 0);
+    assert.equal(real.isBusy(), false);
+  });
+}
+
+test('batch receipt retains each verification result and the skipped file digest', async () => {
+  const { module, log } = batch({
+    files: ['/one/a', '/two/a', '/three/b'],
+    relDirs: { '/one/a': 'one', '/two/a': 'two' },
+    startOne: ({ index, step, real, spec }) => {
+      real.state.run.localPath = spec.localPath;
+      real.state.run.remotePath = spec.remotePath + spec.localPath.split('/').pop();
+      if (index === 2) {
+        real.state.probe.last = { local_size: 13, verified_sha256: 'bb' };
+        return 'identical';
+      }
+      step({ ...completed, proof: index === 0
+        ? { size: 0, sha256: 'aa', verification: 'whole' }
+        : { size: 10, verification: 'chunks' } });
+      return 'started';
+    },
+  });
+  await module.startQueueFlow();
+  assert.deepEqual(log.receipt.map(file => [file.remote, file.size, file.sha256, file.verification]), [
+    ['/srv/www/one/a', 0, 'aa', 'whole'],
+    ['/srv/www/two/a', 10, undefined, 'chunks'],
+    ['/srv/www/b', 13, 'bb', '远端 SHA-256 与本地一致'],
+  ]);
+  assert.equal(log.receipt[2].skipped, true);
 });

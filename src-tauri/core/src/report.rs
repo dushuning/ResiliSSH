@@ -93,11 +93,11 @@ pub fn completed_verify_summary(
     verification: FinalVerification,
 ) -> String {
     match (verification, strict_chunk_verify) {
-        (FinalVerification::WholeFileHash, true) => crate::tr!(
+        (FinalVerification::WholeFileHash(_), true) => crate::tr!(
             "校验通过 · 逐块校验 + SHA-256 一致",
             "Verified · per-chunk check + SHA-256 match"
         ),
-        (FinalVerification::WholeFileHash, false) => {
+        (FinalVerification::WholeFileHash(_), false) => {
             crate::tr!("校验通过 · SHA-256 一致", "Verified · SHA-256 match")
         }
         // 只在服务器算不了哈希、且一口气传完时出现（见 sftp::transfer_common::CleanRun）。

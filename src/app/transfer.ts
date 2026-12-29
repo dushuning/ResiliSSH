@@ -384,7 +384,8 @@ export async function finishIdenticalTransfer(direction: TransferDirection) {
     download ? t("本地已有完全相同的文件，无需下载") : t("远端已有完全相同的文件，无需上传"),
     { elapsedMs: 0, movedBytes: 0, retries: 0 },
     [state.run.remotePath],
-    [{ local: state.run.localPath, remote: state.run.remotePath, skipped: true }],
+    [{ local: state.run.localPath, remote: state.run.remotePath, skipped: true, size,
+      sha256: probe?.verified_sha256, verification: t("远端 SHA-256 与本地一致") }],
   );
 }
 
@@ -449,14 +450,6 @@ export function setTransferDirection(direction: TransferDirection) {
 }
 
 
-/** 凭证里的校验方式说明，用于没有逐文件校验摘要的场景（如批量传输）。 */
-export function verificationModeText(): string {
-  return isReliableMode()
-    ? t("弱网可靠模式：每块写入后读回比对 SHA-256，必要时再做整体 SHA-256 比对")
-    : t("快速模式：传完后整体比对 SHA-256");
-}
-
-
 /** 完成后留给分块地图播放绿色波纹的时间，略长于 BlockMap 的波纹时长。 */
 export const COMPLETE_REVEAL_MS = 1100;
 
@@ -495,6 +488,7 @@ export function handleProgressUpdate(
   verify_summary?: string | null,
   doneRanges?: ByteRange[],
   failure?: TransferFailure,
+  verifiedSha256?: string | null,
 ) {
   state.run.retryCount = retry_count;
   if (status === "permission_warning") {
@@ -531,17 +525,13 @@ export function handleProgressUpdate(
     // 批量的文件之间保留取消按钮：此时点它是取消整个批量剩下的文件。
     if (!inQueue) cancelBtn.classList.add("hidden");
     blockMap.setPhase("completed");
-    showVerifySummary(
-      verify_summary ??
-        (isReliableMode()
-          ? t("校验通过 · 逐块校验 + SHA-256 一致")
-          : t("校验通过 · SHA-256 一致")),
-    );
+    const proof = { size: total, sha256: verifiedSha256, verification: verify_summary ?? t("校验通过") };
+    showVerifySummary(proof.verification);
     forgetCheckpointForRun(!uploading);
     updateTransferStatePanel();
     // 队列中的单个文件完成：交回调度器继续下一个，不展示单文件结果页。
     if (state.run.resolveQueueStep) {
-      state.run.resolveQueueStep({ status: "completed", message, stats });
+      state.run.resolveQueueStep({ status: "completed", message, stats, proof });
       return;
     }
     void loadHistory();
@@ -556,7 +546,9 @@ export function handleProgressUpdate(
           uploading ? `${hostInput.value.trim()}:${state.run.remotePath}` : state.run.localPath
         }`;
         const subtitle = message && message !== title ? `${route}\n${message}` : route;
-        void finishSuccessfulRun(title, subtitle, stats, [state.run.remotePath]);
+        void finishSuccessfulRun(title, subtitle, stats, [state.run.remotePath], [
+          { local: state.run.localPath, remote: state.run.remotePath, ...proof },
+        ]);
       }
       syncBusyLock();
     }, prefersReducedMotion() ? 0 : COMPLETE_REVEAL_MS);

@@ -31,6 +31,7 @@ pub struct RemoteUploadProbe {
     pub remote_size: u64,
     pub local_size: u64,
     pub verified_bytes: u64,
+    pub verified_sha256: Option<String>,
     pub action: String,
     pub message: String,
 }
@@ -52,6 +53,7 @@ pub struct RemoteDownloadProbe {
     pub remote_size: u64,
     pub local_size: u64,
     pub verified_bytes: u64,
+    pub verified_sha256: Option<String>,
     pub action: String,
     pub message: String,
 }
@@ -59,13 +61,30 @@ pub struct RemoteDownloadProbe {
 /// 预检结论：目标已存在且服务器无法安全替换它。前端据此在开始前拦下（见 src/app/transfer.ts）。
 pub const PROBE_ACTION_REPLACE_UNAVAILABLE: &str = "replace_unavailable";
 
+enum Preflight {
+    Identical { message: String, sha256: String },
+    InsufficientSpace(String),
+}
+
+impl Preflight {
+    fn into_action(self, verified_sha256: &mut Option<String>) -> (&'static str, String) {
+        match self {
+            Self::Identical { message, sha256 } => {
+                *verified_sha256 = Some(sha256);
+                ("identical", message)
+            }
+            Self::InsufficientSpace(message) => ("insufficient_space", message),
+        }
+    }
+}
+
 /// 上传预检中优先于续传/覆盖判断的两种结论：远端已是同一个文件（无需上传），
 /// 或远端空间不足（传到一半才失败不如现在就告诉用户）。都不成立时返回 None 走原流程。
 #[expect(
     clippy::too_many_arguments,
     reason = "两个方向的预检合并时改为传结构体；届时此标注会因不再触发而报错，提醒删除"
 )]
-pub fn upload_preflight(
+fn upload_preflight(
     session: &ssh2::Session,
     sftp: &ssh2::Sftp,
     local_path: &std::path::Path,
@@ -74,8 +93,8 @@ pub fn upload_preflight(
     remote_size: u64,
     reusable_bytes: u64,
     verified_bytes: u64,
-) -> Option<(&'static str, String)> {
-    if files_identical(
+) -> Option<Preflight> {
+    if let Some(hash) = matching_sha256(
         session,
         remote_path,
         local_path,
@@ -90,14 +109,14 @@ pub fn upload_preflight(
                 format!("{remote_path} already matches the local file (SHA-256); skipping upload")
             ),
         );
-        return Some((
-            "identical",
-            crate::tr!(
+        return Some(Preflight::Identical {
+            message: crate::tr!(
                 "远端已有完全相同的文件（SHA-256 一致），无需上传",
                 "The server already has an identical file (SHA-256 match); no upload needed"
             )
             .into(),
-        ));
+            sha256: hash,
+        });
     }
 
     let free = remote_free_bytes(session, sftp, remote_path)?;
@@ -119,33 +138,31 @@ pub fn upload_preflight(
             )
         );
         activity::error(activity::Category::Transfer, message.clone());
-        return Some(("insufficient_space", message));
+        return Some(Preflight::InsufficientSpace(message));
     }
     None
 }
 
 /// 两端是否已是同一个文件。大小一致且没有进行中的续传才值得比对哈希——正在续传的文件
 /// 两端大小本来就不同；任何一端算不出哈希（如服务器不允许执行命令）都按「不同」处理，照常传输。
-pub fn files_identical(
+pub(crate) fn matching_sha256(
     session: &ssh2::Session,
     remote_path: &str,
     local_path: &std::path::Path,
     source_size: u64,
     target_size: u64,
     verified_bytes: u64,
-) -> bool {
+) -> Option<String> {
     let resuming = verified_bytes > 0 && verified_bytes < source_size;
     if source_size == 0 || target_size != source_size || resuming {
-        return false;
+        return None;
     }
-    matches!(
-        (remote_sha256(session, remote_path), local_sha256(local_path)),
-        (Some(remote), Some(local)) if remote == local
-    )
+    let remote = remote_sha256(session, remote_path)?;
+    (local_sha256(local_path)? == remote).then_some(remote)
 }
 
 /// 下载预检，与 upload_preflight 对称：本地已是同一个文件则无需下载；本地磁盘不够则现在就拦下。
-pub fn download_preflight(
+fn download_preflight(
     session: &ssh2::Session,
     remote_path: &str,
     local_path: &std::path::Path,
@@ -153,8 +170,8 @@ pub fn download_preflight(
     local_size: u64,
     reusable_bytes: u64,
     verified_bytes: u64,
-) -> Option<(&'static str, String)> {
-    if files_identical(
+) -> Option<Preflight> {
+    if let Some(hash) = matching_sha256(
         session,
         remote_path,
         local_path,
@@ -175,14 +192,14 @@ pub fn download_preflight(
                 )
             ),
         );
-        return Some((
-            "identical",
-            crate::tr!(
+        return Some(Preflight::Identical {
+            message: crate::tr!(
                 "本地已有完全相同的文件（SHA-256 一致），无需下载",
                 "An identical file already exists locally (SHA-256 match); no download needed"
             )
             .into(),
-        ));
+            sha256: hash,
+        });
     }
 
     let free = local_free_bytes(local_path)?;
@@ -204,7 +221,7 @@ pub fn download_preflight(
             )
         );
         activity::error(activity::Category::Transfer, message.clone());
-        return Some(("insufficient_space", message));
+        return Some(Preflight::InsufficientSpace(message));
     }
     None
 }
@@ -286,8 +303,9 @@ pub fn probe_remote_upload(request: ProbeUploadRequest) -> Result<RemoteUploadPr
             verified_bytes,
         );
 
-        let (action, message) = if let Some(preflight) = preflight {
-            preflight
+        let mut verified_sha256 = None;
+        let (action, message) = if let Some(outcome) = preflight {
+            outcome.into_action(&mut verified_sha256)
         // 目标已存在时，新文件要靠服务器上的 mv 原子替换旧文件。只开放 SFTP 的服务器做不到，
         // 而「先删旧文件再改名」中途断线会让两份都丢，所以引擎宁可不替换。这一点必须现在就说：
         // 以前要等整个文件传完、校验完，才在最后一步报错。只在服务器明确答复「不能执行命令」时拦，
@@ -400,6 +418,7 @@ pub fn probe_remote_upload(request: ProbeUploadRequest) -> Result<RemoteUploadPr
             remote_size,
             local_size,
             verified_bytes,
+            verified_sha256,
             action: action.into(),
             message,
         })
@@ -490,8 +509,9 @@ pub fn probe_remote_download(
             reusable_bytes,
             verified_bytes,
         );
-        let (action, message) = if let Some(preflight) = preflight {
-            preflight
+        let mut verified_sha256 = None;
+        let (action, message) = if let Some(outcome) = preflight {
+            outcome.into_action(&mut verified_sha256)
         // 与上传预检相同：只看属于这次下载的断点，别的文件留下的失败状态不能影响这里的结论。
         } else if matching_checkpoint.is_some_and(|cp| {
             // 数据已全部到位、只差校验/替换（见 can_resume_from），无论上次是断网、取消还是退出。
@@ -576,6 +596,7 @@ pub fn probe_remote_download(
             remote_size,
             local_size,
             verified_bytes,
+            verified_sha256,
             action: action.into(),
             message,
         })

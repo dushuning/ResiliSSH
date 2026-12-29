@@ -53,6 +53,7 @@ pub struct TransferUpdate {
     pub retry_count: u32,
     /// 仅「完成」时给出：实际做了哪种校验。
     pub verify_summary: Option<String>,
+    pub verified_sha256: Option<String>,
     /// 仅普通进度时给出：已完成的字节区间，界面据此画分块地图。
     pub done_ranges: Option<Vec<(u64, u64)>>,
     /// 仅「失败」时给出：结构化的失败原因。
@@ -398,6 +399,7 @@ pub fn run_transfer<D: Direction>(
                     ),
                     retry_count,
                     verify_summary: None,
+                    verified_sha256: None,
                     done_ranges: None,
                     failure: None,
                 });
@@ -443,6 +445,7 @@ pub fn run_transfer<D: Direction>(
                     ),
                     retry_count,
                     verify_summary: None,
+                    verified_sha256: None,
                     done_ranges: Some(
                         checkpoint
                             .lock()
@@ -482,6 +485,7 @@ pub fn run_transfer<D: Direction>(
                     message,
                     retry_count,
                     verify_summary: None,
+                    verified_sha256: None,
                     done_ranges: None,
                     failure: None,
                 });
@@ -556,6 +560,7 @@ pub fn run_transfer<D: Direction>(
                 message,
                 retry_count,
                 verify_summary: Some(verify_summary),
+                verified_sha256: verification.sha256(),
                 done_ranges: None,
                 failure: None,
             });
@@ -596,6 +601,7 @@ pub fn run_transfer<D: Direction>(
                 message,
                 retry_count,
                 verify_summary: None,
+                verified_sha256: None,
                 done_ranges: None,
                 failure: None,
             });
@@ -630,6 +636,7 @@ pub fn run_transfer<D: Direction>(
                 message,
                 retry_count: D::retry_count(&cp),
                 verify_summary: None,
+                verified_sha256: None,
                 done_ranges: None,
                 failure: Some(failure),
             });

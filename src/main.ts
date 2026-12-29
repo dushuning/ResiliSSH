@@ -633,6 +633,7 @@ void listen<UploadProgressEvent>("upload-progress", (event) => {
     payload.verify_summary,
     payload.done_ranges,
     payload.failure,
+    payload.verified_sha256,
   ));
 });
 
@@ -649,6 +650,7 @@ void listen<DownloadProgressEvent>("download-progress", (event) => {
     payload.verify_summary,
     payload.done_ranges,
     payload.failure,
+    payload.verified_sha256,
   ));
 });
 

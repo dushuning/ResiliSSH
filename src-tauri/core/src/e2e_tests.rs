@@ -381,7 +381,12 @@ fn e2e_preflight_hash_and_free_space() {
     let (session, _) = crate::sftp::connect_session(&env.config).expect("connect");
     let sftp = session.sftp().expect("sftp");
     let remote = remote_sha256(&session, &file.to_string_lossy()).expect("remote sha256");
-    assert_eq!(Some(remote), local_sha256(&file));
+    assert_eq!(Some(remote.clone()), local_sha256(&file));
+    let size = file.metadata().unwrap().len();
+    assert_eq!(
+        crate::probe::matching_sha256(&session, &file.to_string_lossy(), &file, size, size, 0),
+        Some(remote)
+    );
     // 已存在的文件（走文件句柄）与尚未创建的子目录里的文件（走 df）都要能查到。
     let existing = remote_free_bytes(&session, sftp, &file.to_string_lossy());
     assert!(
@@ -1500,7 +1505,7 @@ fn e2e_strict_upload_and_download_end_with_whole_file_hash() {
     let (uploaded, _) = observing_upload(&env, &local, &remote_str, true, &cp, None);
     assert_eq!(
         uploaded.expect("strict upload should succeed"),
-        FinalVerification::WholeFileHash
+        FinalVerification::WholeFileHash(crate::sftp::sha256_of(&std::fs::read(&local).unwrap()))
     );
 
     let back = env.work.join("local/strict-back.bin");
@@ -1515,7 +1520,7 @@ fn e2e_strict_upload_and_download_end_with_whole_file_hash() {
     let (downloaded, _) = download(&env, &remote_str, &back_str, &cp, None);
     assert_eq!(
         downloaded.expect("strict download should succeed"),
-        FinalVerification::WholeFileHash
+        FinalVerification::WholeFileHash(crate::sftp::sha256_of(&std::fs::read(&local).unwrap()))
     );
     assert_same_file(&local, &back);
 }
@@ -2246,3 +2251,51 @@ fn e2e_block_hasher_answers_queued_requests_in_order() {
 
 /// 本机回环上服务器几十毫秒内就能算完 1 MB 并把回复送到。
 const QUEUED_REPLY_ARRIVAL: std::time::Duration = std::time::Duration::from_millis(300);
+
+#[test]
+fn e2e_missing_staged_download_never_accepts_same_size_old_file() {
+    let _guard = serial();
+    let Some(env) = env("missing-part") else {
+        return;
+    };
+    let remote = env.work.join("remote/report.pdf");
+    std::fs::write(&remote, sample_bytes(FILE_SIZE, 81)).unwrap();
+    let remote_str = remote.to_string_lossy().to_string();
+    let local = env.work.join("local/report.pdf");
+    let old = sample_bytes(FILE_SIZE, 82);
+    std::fs::write(&local, &old).unwrap();
+    let local_str = local.to_string_lossy().to_string();
+    let staging = crate::sftp::staging_path(&local_str);
+    let cp = Arc::new(Mutex::new(download_checkpoint(
+        &env,
+        &remote_str,
+        &local_str,
+        FILE_SIZE as u64,
+    )));
+
+    let result = download_with_resume(
+        env.config.clone(),
+        &remote_str,
+        &local_str,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AbortHandles::default()),
+        cp,
+        TransferCallbacks {
+            on_progress: Box::new(move |_, _, status, _| {
+                if status == "committing" {
+                    std::fs::rename(&staging, format!("{staging}.moved")).unwrap();
+                }
+            }),
+            on_retry: Box::new(|_, _, _| {}),
+            on_activity: Box::new(|| {}),
+        },
+        SINGLE_CONNECTION,
+    );
+    assert!(
+        matches!(result, Err(DownloadError::LocalIo(_))),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(&local).unwrap(), old);
+}

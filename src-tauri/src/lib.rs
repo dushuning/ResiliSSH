@@ -25,25 +25,22 @@ use resiliss_core::runner::{
 };
 use resiliss_core::saved_batch::SavedBatch;
 use resiliss_core::{
-    activity, checkpoint, command_error, download_checkpoint, history, i18n, local_files, probe,
-    profiles, remote_browse, saved_batch, sftp, ssh_config, storage, tr,
+    activity, command_error, history, i18n, local_files, probe, profiles, remote_browse,
+    saved_batch, sftp, ssh_config, storage, tr,
 };
 
 use command_error::CommandError;
 use task_events::{ProgressThrottle, TaskEvents};
 
-use checkpoint::{list_checkpoints, CheckpointStatus};
-use download_checkpoint::list_download_checkpoints;
 use history::list_history;
 use profiles::{
     delete_profile, list_profiles, profile_secrets, save_profile, update_profile_extras,
     ConnectionProfile, ProfileSecrets, SaveProfileRequest, UpdateProfileExtrasRequest,
 };
 use sftp::{
-    abort_socket, inspect_host_key, local_sha256, open_handshake,
-    run_remote_command as run_sftp_remote_command, test_connection as test_sftp_connection,
-    AbortHandles, CommandContext, CommandOutcome, HostKeyInfo, RemoteDirListing,
-    DEFAULT_CONNECTIONS,
+    abort_socket, inspect_host_key, open_handshake, run_remote_command as run_sftp_remote_command,
+    test_connection as test_sftp_connection, AbortHandles, CommandContext, CommandOutcome,
+    HostKeyInfo, RemoteDirListing, DEFAULT_CONNECTIONS,
 };
 
 use serde::{Deserialize, Serialize};
@@ -180,6 +177,8 @@ struct UploadProgressEvent {
     retry_count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     verify_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_sha256: Option<String>,
     /// 已完成的字节区间，供分块地图画出并行传输时不连续的进度。引擎的进度事件总会带上（哪怕还一块都没完成，为空数组），
     /// 界面据此区分「还没有任何块完成」与「这个事件不含区间信息」；其他事件里为 None。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -224,6 +223,8 @@ struct DownloadProgressEvent {
     retry_count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     verify_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_sha256: Option<String>,
     /// 已完成的字节区间，供分块地图画出并行传输时不连续的进度。引擎的进度事件总会带上（哪怕还一块都没完成，为空数组），
     /// 界面据此区分「还没有任何块完成」与「这个事件不含区间信息」；其他事件里为 None。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -301,6 +302,7 @@ impl TransferObserver for EventObserver {
                     message: update.message,
                     retry_count: update.retry_count,
                     verify_summary: update.verify_summary,
+                    verified_sha256: update.verified_sha256,
                     done_ranges: update.done_ranges,
                 },
             ),
@@ -315,6 +317,7 @@ impl TransferObserver for EventObserver {
                     message: update.message,
                     retry_count: update.retry_count,
                     verify_summary: update.verify_summary,
+                    verified_sha256: update.verified_sha256,
                     done_ranges: update.done_ranges,
                 },
             ),
@@ -491,16 +494,7 @@ fn get_host(alias: String) -> Result<Option<SshHostEntry>, String> {
 /// 这里读到的 completed 只可能是删除失败的残留。
 #[tauri::command]
 fn list_saved_checkpoints() -> SavedCheckpoints {
-    SavedCheckpoints {
-        uploads: list_checkpoints()
-            .into_iter()
-            .filter(|cp| cp.status != CheckpointStatus::Completed)
-            .collect(),
-        downloads: list_download_checkpoints()
-            .into_iter()
-            .filter(|cp| cp.status != CheckpointStatus::Completed)
-            .collect(),
-    }
+    SavedCheckpoints::load()
 }
 
 /// 清除上传断点，并删掉它在服务器上的临时文件（已无法续传）。只有当前连接正是断点所属的服务器时
@@ -642,27 +636,6 @@ fn expand_local_paths(paths: Vec<String>) -> local_files::ExpandedPaths {
     expanded
 }
 
-#[derive(Serialize)]
-struct FileDigest {
-    size: u64,
-    sha256: String,
-}
-
-/// 传输凭证里的文件指纹。取本地文件：传输已逐块或整体比对过两端一致，本地哈希即两端内容的哈希；
-/// 预检时算过的直接命中缓存。读不了的文件返回 None，凭证里如实标注。
-#[tauri::command(async)]
-fn local_file_digests(paths: Vec<String>) -> Vec<Option<FileDigest>> {
-    paths
-        .iter()
-        .map(|path| {
-            let path = std::path::Path::new(path);
-            let size = std::fs::metadata(path).ok()?.len();
-            let sha256 = local_sha256(path)?;
-            Some(FileDigest { size, sha256 })
-        })
-        .collect()
-}
-
 /// 保存传输凭证。路径来自系统保存对话框（用户亲自选的），这里只负责写入。
 #[tauri::command(async)]
 fn save_text_file(path: String, content: String) -> Result<(), String> {
@@ -761,6 +734,7 @@ fn cancel_upload(app: AppHandle, runtime: State<'_, Mutex<UploadRuntime>>) -> Re
             .into(),
             retry_count: 0,
             verify_summary: None,
+            verified_sha256: None,
             done_ranges: None,
         },
     );
@@ -874,6 +848,7 @@ fn cancel_download(
             .into(),
             retry_count: 0,
             verify_summary: None,
+            verified_sha256: None,
             done_ranges: None,
         },
     );
@@ -1140,7 +1115,6 @@ pub fn run() {
             notify_batch_result,
             reveal_app_location,
             local_paths_exist,
-            local_file_digests,
             save_text_file,
             list_activity_log,
             clear_activity_log,

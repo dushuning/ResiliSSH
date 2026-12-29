@@ -210,26 +210,34 @@ impl SavePacer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinalVerification {
     /// 整个文件的 SHA-256 在两端比对一致。
-    WholeFileHash,
+    WholeFileHash([u8; 32]),
     /// 每一块写入后都校验过，但没有做整文件哈希（服务器算不了哈希，且这次是一口气传完的）。
     ChunksOnly,
 }
 
-/// 记录本次传输是否做过整文件哈希；由最终校验置位，传输结束时读出。
+impl FinalVerification {
+    pub fn sha256(&self) -> Option<String> {
+        match self {
+            Self::WholeFileHash(hash) => Some(hex_encode(hash)),
+            Self::ChunksOnly => None,
+        }
+    }
+}
+
+/// 保留最终比对过的摘要，避免导出凭证时重新读取可能已经改变的文件。
 #[derive(Default)]
-pub struct VerificationRecord(AtomicBool);
+pub struct VerificationRecord(Mutex<Option<[u8; 32]>>);
 
 impl VerificationRecord {
-    pub fn whole_file_hash_matched(&self) {
-        self.0.store(true, Ordering::Relaxed);
+    pub fn whole_file_hash_matched(&self, hash: [u8; 32]) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(hash);
     }
 
     pub fn outcome(&self) -> FinalVerification {
-        if self.0.load(Ordering::Relaxed) {
-            FinalVerification::WholeFileHash
-        } else {
-            FinalVerification::ChunksOnly
-        }
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).map_or(
+            FinalVerification::ChunksOnly,
+            FinalVerification::WholeFileHash,
+        )
     }
 }
 

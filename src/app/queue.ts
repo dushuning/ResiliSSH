@@ -1,3 +1,4 @@
+import { selectionRows } from "./selectionReview";
 import { commandFailureOf } from "./ipcErrors";
 // 批量传输：把多个文件逐个交给单文件流程执行，并汇总结果。
 import { t } from "../i18n";
@@ -14,11 +15,11 @@ import { setSelectedDownloads, setSelectedUploads, updateResolvedPathHint } from
 import { clearDockProgress } from "./dock";
 import { loadHistory, refreshCheckpointFromDisk } from "./history";
 import { clearLastProbe } from "./probe";
-import { beginRunVisuals, hideProgressSpeed, hideVerifySummary, setBadge, setStatus, showProgressSpeed, updateQueueChip } from "./progress";
+import { beginRunVisuals, hideProgressSpeed, hideVerifySummary, setBadge, setStatus, showProgressSpeed, showVerifySummary, updateQueueChip } from "./progress";
 import { LoadedBatch, SavedFileStatus, clearSavedBatch, loadSavedBatch, saveBatch, saveBatchStatuses, showBatchRecoveryStatus } from "./savedBatch";
 import { applyProfile, currentProfile, profileById } from "./servers";
 import { isBusy, occupy, state } from "./state";
-import { clearStartPhase, finishSuccessfulRun, isReliableMode, readRunSpec, resetCancelButton, setTransferDirection, setTransferring, showResult, showStartPhase, showTransferView, startOneDownload, startOneUpload, syncBusyLock, updateModeHint, verificationModeText } from "./transfer";
+import { clearStartPhase, finishSuccessfulRun, isReliableMode, readRunSpec, resetCancelButton, setTransferDirection, setTransferring, showResult, showStartPhase, showTransferView, startOneDownload, startOneUpload, syncBusyLock, updateModeHint } from "./transfer";
 import { ConnectionProfile, LocalEntry, QueueItem, QueueItemStatus, RunStats, RunStepResult, TransferDirection, UploadStart } from "./types";
 
 /**
@@ -26,7 +27,6 @@ import { ConnectionProfile, LocalEntry, QueueItem, QueueItemStatus, RunStats, Ru
  * 传完后命令只在队列结束后执行一次——部署场景下应当全部传完再重启服务。
  */
 export async function startQueueFlow() {
-  await prepareConnection();
   const direction = state.transferDirection;
   // 整批都是「已相同、跳过」时不会经过 setTransferring，凭证里的方向要在这里就定下来。
   state.run.direction = direction;
@@ -38,9 +38,6 @@ export async function startQueueFlow() {
   }
   const baseDir = asDir(baseInput.value);
   baseInput.value = baseDir;
-  // 上传要连服务器逐个查同名文件，弱网下可达数秒；下载查的是本地磁盘，瞬间完成，不必提示。
-  if (!download) showStartPhase(t("正在检查远端文件…"));
-
   const queueStartedAt = Date.now();
   // 传完后命令只用于上传（把文件送到服务器之后再做点什么）；下载时该字段是隐藏的，不能悄悄执行。
   // 整批共用的设置在这里读一次；每个文件只替换两端路径。
@@ -53,6 +50,17 @@ export async function startQueueFlow() {
   const roots = [...picked.roots];
   const excluded = [...picked.excluded];
   const sizes = new Map(picked.sizes);
+  // 目标端为空时也可能有两个来源指向同一文件。恢复批次同样经过这里。
+  if (selectionRows(sources, relDirs, sizes).some((row) => row.conflict)) {
+    const panel = document.querySelector<HTMLDetailsElement>("#selectionReview");
+    if (panel) {
+      panel.open = true;
+      panel.scrollIntoView({ block: "nearest" });
+    }
+    throw new Error(t("多个文件指向同一目标，请先解决待传清单中的冲突。"));
+  }
+  await prepareConnection();
+  if (!download) showStartPhase(t("正在检查远端文件…"));
   const queue = {
     items: sources.map<QueueItem>((source) => {
       const rel = relDirs.get(source) ?? "";
@@ -153,6 +161,12 @@ export async function startQueueFlow() {
         item.remote = state.run.remotePath;
         item.local = state.run.localPath;
         item.identical = true;
+        const probe = state.probe.last;
+        if (probe) item.proof = {
+          size: download ? probe.remote_size : probe.local_size,
+          sha256: probe.verified_sha256,
+          verification: t("远端 SHA-256 与本地一致"),
+        };
         item.message = t("已是最新，跳过");
         continue;
       }
@@ -160,6 +174,7 @@ export async function startQueueFlow() {
       item.local = state.run.localPath;
       const result = await step;
       item.stats = result.stats;
+      item.proof = result.proof;
       if (result.status === "completed") {
         item.status = "done";
       } else if (result.status === "failed") {
@@ -534,6 +549,8 @@ export async function finishQueue(
     // 用户在结果页上直接退出应用的话，下次启动还能接着传。
     await clearSavedBatch();
     state.run.postCommand = template;
+    // 单个文件的校验方法只适用于该文件，混合批次的细节在凭证里逐项展示。
+    showVerifySummary(t("全部文件校验通过"));
     await finishSuccessfulRun(
       download
         ? t("{total} 个文件全部下载完成", { total })
@@ -543,8 +560,12 @@ export async function finishQueue(
         : t("已传到 {p1}:{p2}", { p1: hostInput.value.trim(), p2: remotePathInput.value.trim() }),
       stats,
       done.map((i) => i.remote),
-      done.map((i) => ({ local: i.local, remote: i.remote, skipped: i.identical })),
-      verificationModeText(),
+      done.map((i) => ({
+        local: i.local, remote: i.remote, skipped: i.identical,
+        size: i.proof?.size ?? selection.sizes.get(i.source),
+        sha256: i.proof?.sha256,
+        verification: i.proof?.verification ?? t("校验通过"),
+      })),
     );
     return;
   }

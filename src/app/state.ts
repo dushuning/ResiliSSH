@@ -91,6 +91,8 @@ export const state = {
      */
     pendingUploads: [] as UploadCheckpoint[],
     pendingDownloads: [] as DownloadCheckpoint[],
+    /** 最近一次读取断点时更新最晚的方向，供启动提示使用。 */
+    newestDirection: null as TransferDirection | null,
   },
   ui: {
     page: "transfer" as PageId,

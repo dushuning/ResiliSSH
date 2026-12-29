@@ -76,6 +76,11 @@ pub fn load_legacy<C: StoredCheckpoint>() -> Result<Option<C>, String> {
 /// 所有已保存的断点，最近更新的排在前面。
 /// 单个文件读不出来不影响其他断点：记日志后跳过（`read_checkpoint_file` 已带路径记录原因）。
 pub fn list<C: StoredCheckpoint>() -> Vec<C> {
+    list_with_times().into_iter().map(|(_, cp)| cp).collect()
+}
+
+/// 保留本次扫描拿到的修改时间，让启动恢复能跨方向选出最近的任务。
+pub(crate) fn list_with_times<C: StoredCheckpoint>() -> Vec<(SystemTime, C)> {
     let mut found: Vec<(SystemTime, C)> = Vec::new();
     let modified = |path: &PathBuf| {
         fs::metadata(path)
@@ -94,11 +99,11 @@ pub fn list<C: StoredCheckpoint>() -> Vec<C> {
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return found.into_iter().map(|(_, cp)| cp).collect();
+            return found;
         }
         Err(e) => {
             log::warn!("checkpoint_dir_unreadable path={} error={e}", dir.display());
-            return found.into_iter().map(|(_, cp)| cp).collect();
+            return found;
         }
     };
     for entry in entries.flatten() {
@@ -121,7 +126,7 @@ pub fn list<C: StoredCheckpoint>() -> Vec<C> {
         }
     }
     found.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
-    found.into_iter().map(|(_, cp)| cp).collect()
+    found
 }
 
 #[cfg(test)]
@@ -165,6 +170,40 @@ mod tests {
         test();
         crate::storage::set_checkpoint_dir(None);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_uses_the_newest_unfinished_checkpoint_across_directions() {
+        use crate::checkpoint::{CheckpointStatus, UploadCheckpoint};
+        use crate::download_checkpoint::DownloadCheckpoint;
+        use crate::resume::SavedCheckpoints;
+        use crate::saved_batch::Direction;
+        with_temp_dir(|| {
+            assert!(SavedCheckpoints::load().newest.is_none());
+            let upload = UploadCheckpoint::default();
+            save(&upload).unwrap();
+            let mut download: DownloadCheckpoint = serde_json::from_value(serde_json::json!({
+                "local_path": "b", "remote_path": "/b", "host": "example", "port": 22,
+                "username": "user", "auth_kind": "password", "file_size": 42,
+                "downloaded_bytes": 12, "status": "in_progress"
+            }))
+            .unwrap();
+            save(&download).unwrap();
+            fs::File::open(legacy_path::<UploadCheckpoint>())
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            assert!(matches!(
+                SavedCheckpoints::load().newest,
+                Some(Direction::Download)
+            ));
+            download.status = CheckpointStatus::Completed;
+            save(&download).unwrap();
+            assert!(matches!(
+                SavedCheckpoints::load().newest,
+                Some(Direction::Upload)
+            ));
+        });
     }
 
     #[test]

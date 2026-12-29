@@ -12,7 +12,6 @@ import { loadProfiles, restoreLastServer } from "./servers";
 import { isBusy, state } from "./state";
 import { taskEvents, transferEventRouter } from "./taskEvents";
 import { getTransferredBytes, setTransferring, updateTransferDirectionUI } from "./transfer";
-import { DownloadCheckpoint, TransferDirection, UploadCheckpoint } from "./types";
 
 
 /**
@@ -43,19 +42,17 @@ async function offerResumeOnLaunch() {
     setStatus(t("批量恢复记录无法读取，原记录已保留") + ": " + describeError(error), "error");
     return;
   }
-  const pending: [TransferDirection, UploadCheckpoint | DownloadCheckpoint][] = [
-    ...state.saved.pendingUploads.map((cp): [TransferDirection, UploadCheckpoint] => ["upload", cp]),
-    ...state.saved.pendingDownloads.map((cp): [TransferDirection, DownloadCheckpoint] => ["download", cp]),
-  ];
-  if (pending.length === 0) return;
-
-  const [direction, cp] = pending[0];
+  const { pendingUploads, pendingDownloads, newestDirection } = state.saved;
+  const count = pendingUploads.length + pendingDownloads.length;
+  if (!count) return;
+  const direction = newestDirection ?? (pendingUploads.length ? "upload" : "download");
+  const cp = direction === "download" ? pendingDownloads[0] : pendingUploads[0];
   const transferred = getTransferredBytes(cp);
   const name = fileNameOf(direction === "download" ? cp.remote_path : cp.local_path);
   const percent = floorPercent(transferred, cp.file_size);
   // 只问最近的一个；其余的留在历史页，不在启动时连着弹好几次。
-  const more = pending.length > 1
-    ? t("\n\n另有 {count} 个未完成的传输，可在「历史」页查看。", { count: pending.length - 1 })
+  const more = count > 1
+    ? t("\n\n另有 {count} 个未完成的传输，可在「历史」页查看。", { count: count - 1 })
     : "";
   const resume = await showConfirm(
     t("有未完成的传输"),

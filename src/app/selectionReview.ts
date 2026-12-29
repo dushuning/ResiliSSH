@@ -40,7 +40,7 @@ export function renderSelectionReview(reset = false) {
   document.querySelector("#selectionReviewTitle")!.textContent = t("待传清单 · {count} 个文件", { count: rows.length });
   const warning = document.querySelector<HTMLElement>("#selectionConflict")!;
   warning.classList.toggle("hidden", !rows.some((row) => row.conflict));
-  warning.textContent = t("存在同名目标，后传的文件可能替换先传的文件。请更换选择或调整目录结构。");
+  warning.textContent = t("多个文件指向同一目标，请先解决待传清单中的冲突。");
   const query = document.querySelector<HTMLInputElement>("#selectionSearch")!.value;
   const filtered = rows.filter((row) => matchesSearch(query, [row.path, row.relative]));
   const list = document.querySelector("#selectionRows")!;

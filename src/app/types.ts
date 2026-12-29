@@ -128,6 +128,7 @@ export interface RemoteUploadProbe {
   remote_size: number;
   local_size: number;
   verified_bytes: number;
+  verified_sha256?: string | null;
   action:
     | "new"
     | "resume"
@@ -158,6 +159,7 @@ export interface UploadProgressEvent extends TaskEventIdentity {
   message: string;
   retry_count: number;
   verify_summary?: string | null;
+  verified_sha256?: string | null;
   /** 已完成的字节区间，供分块地图画出不连续的进度；与进度无关的事件（取消、等待、完成等）不带。 */
   done_ranges?: ByteRange[];
 }
@@ -204,6 +206,7 @@ export interface RemoteDownloadProbe {
   remote_size: number;
   local_size: number;
   verified_bytes: number;
+  verified_sha256?: string | null;
   action:
     | "new"
     | "resume"
@@ -225,6 +228,7 @@ export interface DownloadProgressEvent extends TaskEventIdentity {
   message: string;
   retry_count: number;
   verify_summary?: string | null;
+  verified_sha256?: string | null;
   done_ranges?: ByteRange[];
 }
 
@@ -311,11 +315,13 @@ export interface QueueItem {
   stats?: RunStats;
   /** 两端已完全一致而跳过，凭证里需注明「本次未传输」。 */
   identical?: boolean;
+  proof?: FileProof;
 }
 
 
 /** 单个文件传输的终态，由 handleProgressUpdate 交回给队列调度。 */
 export interface RunStepResult {
+  proof?: FileProof;
   failure?: TransferFailure;
   status: "completed" | "failed" | "cancelled";
   message: string;
@@ -367,7 +373,13 @@ export interface ActiveQueue {
 }
 
 
-export interface ReceiptFile {
+export interface FileProof {
+  size?: number;
+  sha256?: string | null;
+  verification: string;
+}
+
+export interface ReceiptFile extends FileProof {
   local: string;
   remote: string;
   skipped?: boolean;
@@ -383,7 +395,6 @@ export interface RunReceipt {
   finishedAt: number;
   elapsedMs: number;
   retries: number;
-  verification: string;
   files: ReceiptFile[];
 }
 

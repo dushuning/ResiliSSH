@@ -496,7 +496,7 @@ impl<'a> Direction for DownloadShared<'a> {
                 "committing",
                 current_retry_count(checkpoint),
             );
-            promote_local_file(&target.write_path, &target.final_local, target.size)?;
+            promote_local_file(&target.write_path, &target.final_local)?;
         }
 
         let retry_count = current_retry_count(checkpoint);
@@ -541,16 +541,8 @@ fn local_write_path(final_local: &str, checkpoint: &Mutex<DownloadCheckpoint>) -
 
 /// 校验通过后把临时文件换成正式文件。本地 rename(2) 是原子的，已有同名文件会被直接替换，
 /// 正在打开旧文件的程序不受影响。
-fn promote_local_file(part: &str, final_path: &str, size: u64) -> Result<(), DownloadError> {
-    if let Err(e) = fs::metadata(part) {
-        // 已经换好（例如上一轮在改名后、更新断点前被中断）：正式文件已是完整大小即视为完成。
-        if e.kind() == std::io::ErrorKind::NotFound
-            && fs::metadata(final_path).is_ok_and(|m| m.len() == size)
-        {
-            return Ok(());
-        }
-        return Err(DownloadError::LocalIo(e.to_string()));
-    }
+fn promote_local_file(part: &str, final_path: &str) -> Result<(), DownloadError> {
+    // 校验只证明临时文件的内容。若它已经消失，同大小的正式文件也可能仍是旧版本。
     fs::rename(part, final_path).map_err(|e| {
         DownloadError::LocalIo(crate::tr!(
             format!("无法把下载好的文件改名为 {final_path}：{e}"),
@@ -1209,7 +1201,7 @@ fn verify_download_integrity(
         return Err(discard_corrupt_download(local_path, checkpoint));
     }
     log::info!("download sha256 verified for {remote_path}");
-    shared.core.verification.whole_file_hash_matched();
+    shared.core.verification.whole_file_hash_matched(local_hash);
     Ok(current_retry_count(checkpoint))
 }
 

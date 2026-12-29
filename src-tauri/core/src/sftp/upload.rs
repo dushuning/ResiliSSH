@@ -1725,7 +1725,7 @@ fn verify_upload_integrity(
     }
 
     log::info!("sha256 verified: {}", hex_encode(&local_hash));
-    shared.core.verification.whole_file_hash_matched();
+    shared.core.verification.whole_file_hash_matched(local_hash);
     Ok(current_retry_count(checkpoint))
 }
 

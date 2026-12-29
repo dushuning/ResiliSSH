@@ -70,6 +70,29 @@ pub fn file_name_of(path: &str) -> &str {
 pub struct SavedCheckpoints {
     pub uploads: Vec<UploadCheckpoint>,
     pub downloads: Vec<DownloadCheckpoint>,
+    pub newest: Option<crate::saved_batch::Direction>,
+}
+
+impl SavedCheckpoints {
+    pub fn load() -> Self {
+        use crate::checkpoint::CheckpointStatus;
+        use crate::saved_batch::Direction;
+        let mut uploads = checkpoint_store::list_with_times::<UploadCheckpoint>();
+        let mut downloads = checkpoint_store::list_with_times::<DownloadCheckpoint>();
+        uploads.retain(|(_, cp)| cp.status != CheckpointStatus::Completed);
+        downloads.retain(|(_, cp)| cp.status != CheckpointStatus::Completed);
+        let newest = match (uploads.first(), downloads.first()) {
+            (None, None) => None,
+            (Some((up, _)), Some((down, _))) if down > up => Some(Direction::Download),
+            (Some(_), _) => Some(Direction::Upload),
+            (None, Some(_)) => Some(Direction::Download),
+        };
+        Self {
+            newest,
+            uploads: uploads.into_iter().map(|(_, cp)| cp).collect(),
+            downloads: downloads.into_iter().map(|(_, cp)| cp).collect(),
+        }
+    }
 }
 
 #[derive(Serialize)]

@@ -11,17 +11,11 @@ import { setStatus } from "./progress";
 import { state } from "./state";
 import { ReceiptFile, RunReceipt, RunStats, TransferDirection } from "./types";
 
-interface FileDigest {
-  size: number;
-  sha256: string;
-}
-
 /** 成功收尾时调用：记下本次传输，结果页随之显示凭证按钮。 */
 export function recordReceipt(
   direction: TransferDirection,
   files: ReceiptFile[],
   stats: RunStats,
-  verification: string,
 ) {
   const payload = connectionPayload();
   const via: string[] = [];
@@ -36,8 +30,7 @@ export function recordReceipt(
     finishedAt,
     elapsedMs: stats.elapsedMs,
     retries: stats.retries,
-    verification,
-    files,
+    files: files.map((file) => ({ ...file })),
   };
 }
 
@@ -72,10 +65,7 @@ function formatTimestamp(ms: number): string {
 }
 
 
-async function buildReceiptText(receipt: RunReceipt): Promise<string> {
-  const digests = await invoke<(FileDigest | null)[]>("local_file_digests", {
-    paths: receipt.files.map((f) => f.local),
-  });
+export function buildReceiptText(receipt: RunReceipt): string {
   const download = receipt.direction === "download";
   const server = receipt.via.length > 0
     ? t("{endpoint}（经 {via}）", { endpoint: receipt.endpoint, via: receipt.via.join(" → ") })
@@ -90,25 +80,23 @@ async function buildReceiptText(receipt: RunReceipt): Promise<string> {
     field(t("目标服务器"), server),
     field(t("开始时间"), formatTimestamp(receipt.startedAt)),
     field(t("完成时间"), withNote(formatTimestamp(receipt.finishedAt), formatDuration(receipt.elapsedMs))),
-    field(t("校验方式"), receipt.verification),
     field(t("自动重连"), t("{retries} 次", { retries: receipt.retries })),
     "",
     t("文件（{count} 个）：", { count: receipt.files.length }),
   ];
-  receipt.files.forEach((file, i) => {
-    const digest = digests[i];
+  receipt.files.forEach((file) => {
     lines.push(
       "",
       `  ${field(t("本地"), file.local)}`,
       `  ${field(t("远端"), file.remote)}`,
-      `  ${field(t("大小"), digest ? withNote(formatBytes(digest.size), `${digest.size} B`) : t("无法读取"))}`,
-      `  ${field("SHA-256", digest?.sha256 ?? t("无法读取（本地文件可能已被移动或修改）"))}`,
+      `  ${field(t("大小"), file.size === undefined ? t("大小待检查") : withNote(formatBytes(file.size), `${file.size} B`))}`,
+      `  ${field(t("校验方式"), file.verification)}`,
+      `  ${field("SHA-256", file.sha256 ?? t("未记录整文件摘要"))}`,
     );
     if (file.skipped) lines.push(`  ${field(t("说明"), t("两端已完全一致，本次未传输"))}`);
   });
   lines.push(
     "",
-    t("SHA-256 为本地文件的哈希；传输时已与服务器上的文件逐块或整体比对一致。"),
     t("在服务器上可用 sha256sum <文件> 自行核对。"),
   );
   return lines.join("\n") + "\n";
@@ -120,9 +108,8 @@ export async function copyReceipt() {
   if (!receipt) return;
   const label = t("复制传输凭证");
   copyReceiptBtn.disabled = true;
-  copyReceiptBtn.textContent = t("正在计算 SHA-256…");
   try {
-    await copyText(await buildReceiptText(receipt));
+    await copyText(buildReceiptText(receipt));
     copyReceiptBtn.textContent = t("已复制");
     window.setTimeout(() => {
       copyReceiptBtn.textContent = label;
@@ -148,7 +135,7 @@ export async function saveReceipt() {
   if (!path) return;
   saveReceiptBtn.disabled = true;
   try {
-    await invoke("save_text_file", { path, content: await buildReceiptText(receipt) });
+    await invoke("save_text_file", { path, content: buildReceiptText(receipt) });
     setStatus(t("凭证已保存到 {path}", { path }));
   } catch (error) {
     setStatus(describeError(error), "error");
