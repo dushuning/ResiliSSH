@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Fixed
+- The startup prompt now offers the most recently updated unfinished transfer across both directions.
+- A missing temporary download now fails the final rename even if an old file of the same size exists at the destination.
+- The desktop app blocks batches that map two files to the same destination path, even when that path is initially empty.
+- Receipts preserve each file’s actual verification result and any matched SHA-256 at transfer time. Exporting a receipt no longer reads the current contents of the local path.
+- The Activity list now fills the available width below the filter and privacy notice in both languages.
+
 ### Changed
 - The app's data folder is now `~/Library/Application Support/ResiliSSH/` (it was `sshutil`, the project's first name). On first start the existing folder is renamed in one step, with everything in it. If you go back to 2.1 or earlier afterwards, that version will not see the data — it is still there, under the new name.
 - Internals: the application package is named `resilissh` like the product.

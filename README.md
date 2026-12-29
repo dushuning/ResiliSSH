@@ -25,15 +25,15 @@ Copying a large file over SFTP sounds trivial until the VPN drops at 87%, the ho
 ResiliSSH treats every transfer as something that **must finish correctly**:
 
 - **It never gives up on the network.** Timeouts, resets and stalls trigger automatic reconnection with backoff, forever — until the transfer completes or you cancel.
-- **It never starts over.** Progress is checkpointed in 1 MB blocks. After a crash, a reboot or a cancel, the next run continues from the last verified block.
-- **It proves the result.** In *Reliable* mode every block is read back and compared after writing; every transfer ends with a full SHA-256 comparison of local and remote files.
+- **Resume from a valid checkpoint.** Progress is saved in 1 MB blocks. After a crash, reboot or cancellation, resume if the source is unchanged and the checkpoint is valid.
+- **See what was verified.** Reliable mode checks individual blocks and compares whole-file SHA-256 digests when the server can compute them. If it cannot, the whole-file comparison is skipped only for uninterrupted transfers from the beginning with every block verified.
 
 ## Features
 
 **Transfer**
-- Upload and download files one at a time or in **batches** — drag in several files or a **whole folder**, or multi-select remote files and folders to download (folder structure is kept both ways)
+- Upload and download files one at a time or in **batches** — drag in several files or a **whole folder**, or multi-select remote files and folders to download (folder structure is kept both ways). Resolve duplicate destination paths before starting a batch.
 - **Preflight**: refuses early if the destination disk (server or local) is out of space; skips files that are already identical (SHA-256) in either direction
-- **Safe replace**: both uploads and downloads are written to a hidden temporary file next to the target and swapped in only after verification — neither the server nor your Downloads folder ever shows a half-written file, a failed transfer leaves the old version in place, and replaced remote files keep their permissions
+- **Safe replace**: both uploads and downloads are written to a hidden temporary file next to the target and swapped in only after verification — neither the server nor your Downloads folder ever shows a half-written file, a failed transfer leaves the old version in place, and the app warns if it cannot copy the original permissions when replacing a remote file
 - **Parallel connections**: large files are split across up to 8 SSH connections (4 by default) — on lossy links a single TCP stream crawls, several add up
 - **Only what changed**: when an older version already exists at the destination, unchanged 1 MB blocks are detected by hash and not sent again
 - **Verification without the round trip**: when the server allows commands, it computes the SHA-256 itself, so verifying no longer means reading the data back over the network (falls back to read-back on SFTP-only servers)
@@ -46,7 +46,7 @@ ResiliSSH treats every transfer as something that **must finish correctly**:
 - **Host key verification** against `~/.ssh/known_hosts`; unknown hosts must be confirmed by fingerprint, changed keys are refused
 - Passwords and key passphrases live in the **macOS Keychain**, never in config files — or, per server, aren't stored at all
 - Private keys stay where they are; `ssh-agent` is supported
-- **Transfer receipt**: copy or save a plain-text record of a verified transfer — server (and jump hosts), times, verification method, reconnects, and each file's paths, size and SHA-256 — for tickets, colleagues or your own records
+- **Transfer receipt**: capture the server, jump hosts, times, reconnects, and each file’s paths, size and verification method. Whole-file matches, including files skipped at preflight, include the verified SHA-256. Copying or saving a receipt never re-reads the files.
 
 **Everyday comfort**
 - Saved servers, import from `~/.ssh/config`, connection test
@@ -92,7 +92,7 @@ If you need those, great tools already exist. ResiliSSH does one job: getting fi
 | Per-block verification | ✅ | ❌ | ❌ | rare |
 | Parallel connections for one file | ✅ | ❌ | ❌ | some |
 | Skips unchanged blocks | ✅ same-offset blocks | ❌ | ✅ rolling checksum | rare |
-| Whole-file check after transfer | ✅ SHA-256 | ❌ | ✅ built-in checksum | rarely |
+| Whole-file check after transfer | SHA-256 (exceptions above) | ❌ | ✅ built-in checksum | rarely |
 | Host key confirmation UI | ✅ | terminal prompt | terminal prompt | ✅ |
 | Learning curve | fill a form | CLI | CLI | feature-heavy |
 
