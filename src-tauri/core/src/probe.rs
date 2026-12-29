@@ -6,7 +6,7 @@ use crate::checkpoint::list_checkpoints;
 use crate::command_error::CommandError;
 use crate::connection::{build_connection_config, ConnectionRequest};
 use crate::download_checkpoint::list_download_checkpoints;
-use crate::resume::{file_name_of, path_matches_checkpoint, FAILURE_HASH_MISMATCH};
+use crate::resume::FAILURE_HASH_MISMATCH;
 use crate::sftp::{
     self, bytes_needed, local_free_bytes, local_sha256, remote_file_name, remote_free_bytes,
     remote_parent_status, remote_sha256, resolve_local_path, resolve_remote_path,
@@ -266,12 +266,7 @@ pub fn probe_remote_upload(request: ProbeUploadRequest) -> Result<RemoteUploadPr
         let checkpoints = list_checkpoints();
         let matching_checkpoint = checkpoints.iter().find(|cp| {
             cp.local_path == request.local_path
-                && path_matches_checkpoint(
-                    &cp.remote_path,
-                    &actual_remote_path,
-                    &request.remote_path,
-                    file_name_of(&request.local_path),
-                )
+                && cp.remote_path == actual_remote_path
                 && cp.host == request.connection.host
                 && cp.port == request.connection.port
                 && cp.username == request.connection.username
@@ -475,12 +470,8 @@ pub fn probe_remote_download(
 
         let checkpoints = list_download_checkpoints();
         let matching_checkpoint = checkpoints.iter().find(|cp| {
-            path_matches_checkpoint(
-                &cp.local_path,
-                &resolved_local_path,
-                &request.local_path,
-                &file_name,
-            ) && cp.remote_path.trim() == remote_path
+            cp.local_path == resolved_local_path
+                && cp.remote_path.trim() == remote_path
                 && cp.host == request.connection.host
                 && cp.port == request.connection.port
                 && cp.username == request.connection.username

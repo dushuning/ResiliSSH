@@ -10,6 +10,7 @@ pub mod checkpoint_store;
 pub mod cli;
 pub mod command_error;
 pub mod connection;
+mod destination;
 pub mod download_checkpoint;
 pub mod history;
 pub mod i18n;

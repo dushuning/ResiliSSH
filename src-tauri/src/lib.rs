@@ -393,7 +393,10 @@ fn record_batch_history(entry: history::UploadHistoryEntry) -> Result<(), String
     history::record_batch(entry)
 }
 
-/// 批量上传前统计远端已有多少同名文件（只连接一次），供一次性确认。
+#[tauri::command(async)]
+fn local_case_sensitive(directory: String) -> bool {
+    resiliss_core::local_files::case_sensitive(std::path::Path::new(&directory))
+}
 
 #[tauri::command(async)]
 fn local_paths_exist(paths: Vec<String>) -> Vec<bool> {
@@ -776,6 +779,7 @@ fn start_upload(
         checkpoint,
         resolved_remote_path,
         resume,
+        reservations,
         ..
     } = plan;
 
@@ -803,6 +807,7 @@ fn start_upload(
     thread::spawn(move || {
         // 最先声明、最后析构：线程以任何方式结束（含 panic）都会把运行状态复位。
         let _reset = ResetRuntimeOnExit::<UploadRuntime>::new(&app);
+        let _reservations = reservations;
         run_transfer::<Upload>(
             options,
             controls,
@@ -889,6 +894,7 @@ fn start_download(
         config,
         checkpoint,
         resume,
+        reservations,
         ..
     } = plan;
 
@@ -915,6 +921,7 @@ fn start_download(
     let observer = Arc::new(EventObserver::new(&app, events, EventDirection::Download));
     thread::spawn(move || {
         let _reset = ResetRuntimeOnExit::<DownloadRuntime>::new(&app);
+        let _reservations = reservations;
         run_transfer::<Download>(
             options,
             controls,
@@ -1115,6 +1122,7 @@ pub fn run() {
             notify_batch_result,
             reveal_app_location,
             local_paths_exist,
+            local_case_sensitive,
             save_text_file,
             list_activity_log,
             clear_activity_log,

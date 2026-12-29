@@ -54,10 +54,7 @@ pub fn path_matches_checkpoint(
 ) -> bool {
     let cp = checkpoint_path.trim();
     let base = user_input.trim().trim_end_matches('/');
-    cp == resolved.trim()
-        || cp == user_input.trim()
-        || cp == base
-        || cp == format!("{base}/{source_name}")
+    cp == resolved.trim() || cp == format!("{base}/{source_name}")
 }
 
 /// 路径的最后一段（文件名）；取不到时为空串，此时只按完整路径比较。
@@ -108,6 +105,17 @@ pub fn discard_upload_checkpoint(
 ) -> Result<ClearCheckpointOutcome, String> {
     // 先读出来再删文件：临时文件的位置记在断点里。
     let checkpoint = list_checkpoints().into_iter().find(|cp| cp.id == id);
+    let Some(target) = checkpoint else {
+        return Ok(ClearCheckpointOutcome { leftover: None });
+    };
+    let _reservation = crate::destination::upload(&target.host, target.port, &target.remote_path)?;
+    // 查目标与获得锁之间，旧任务可能已经结束，不能删除新任务的临时文件。
+    let checkpoint = list_checkpoints()
+        .into_iter()
+        .find(|cp| cp.id == id && cp.remote_path == target.remote_path);
+    if checkpoint.is_none() {
+        return Ok(ClearCheckpointOutcome { leftover: None });
+    }
     remove_checkpoint(id)?;
     let Some(cp) = checkpoint.filter(|cp| cp.staged) else {
         return Ok(ClearCheckpointOutcome { leftover: None });
@@ -149,8 +157,18 @@ pub fn discard_download_checkpoint(id: &str) -> Result<(), String> {
     let checkpoint = list_download_checkpoints()
         .into_iter()
         .find(|cp| cp.id == id);
+    let Some(target) = checkpoint else {
+        return Ok(());
+    };
+    let _reservation = crate::destination::download(&target.local_path)?;
+    let Some(cp) = list_download_checkpoints()
+        .into_iter()
+        .find(|cp| cp.id == id && cp.local_path == target.local_path)
+    else {
+        return Ok(());
+    };
     remove_download_checkpoint(id)?;
-    if let Some(cp) = checkpoint.filter(|cp| cp.staged) {
+    if cp.staged {
         staging_cleanup::remove_local_staging(&cp.local_path);
     }
     Ok(())
@@ -192,6 +210,12 @@ mod tests {
             "/data/a.jar",
             "/data",
             "/data",
+            "a.jar"
+        ));
+        assert!(!path_matches_checkpoint(
+            "/data",
+            "/data/a.jar",
+            "/data/",
             "a.jar"
         ));
         // 同一文件改传到上级目录：不是同一个目标。

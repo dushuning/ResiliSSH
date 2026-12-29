@@ -893,6 +893,27 @@ fn plan_uploads(locals: &[String], remote: &str) -> Result<Vec<UploadJob>, Strin
     if jobs.is_empty() {
         return Err(tr!("没有可上传的文件", "Nothing to upload").into());
     }
+    // 相同文件名及文件/目录前缀冲突必须在连接前拒绝，避免部分上传后才发现。
+    let mut targets = std::collections::HashSet::new();
+    for job in &jobs {
+        let path = sftp::resolve_remote_path(&job.remote, Path::new(&job.local))
+            .map_err(|e| e.to_string())?;
+        if !targets.insert(PathBuf::from(&path)) {
+            return Err(tr!(
+                format!("多个文件指向同一目标 {path}"),
+                format!("Duplicate destination {path}")
+            ));
+        }
+    }
+    for target in &targets {
+        if let Some(parent) = target.ancestors().skip(1).find(|p| targets.contains(*p)) {
+            let name = parent.display();
+            return Err(tr!(
+                format!("目标同时是文件和目录 {name}"),
+                format!("Destination is both a file and a directory: {name}")
+            ));
+        }
+    }
     Ok(jobs)
 }
 
@@ -1267,6 +1288,8 @@ mod tests {
                 ("index.html".into(), "/srv/www/dist/".into())
             ]
         );
+        assert!(plan_uploads(&["a/app.jar".into(), "b/app.jar".into()], "/opt/").is_err());
+        assert!(plan_uploads(&[dist, "other/dist".into()], "/opt/").is_err());
         // 多个普通文件必须明确给出目录。
         assert!(plan_uploads(&["a.jar".into(), "b.jar".into()], "/opt/app.jar").is_err());
         let _ = std::fs::remove_dir_all(&root);

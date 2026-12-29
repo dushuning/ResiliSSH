@@ -5,6 +5,32 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// 查询目标所在卷。目录尚未创建时逐级回退，查询失败时保守地视为不区分大小写。
+#[cfg(target_os = "macos")]
+pub fn case_sensitive(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    for parent in path.ancestors() {
+        let Ok(name) = CString::new(parent.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: name 在调用期间有效且以 NUL 结尾，pathconf 不保留指针。
+        let result = unsafe { libc::pathconf(name.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        if result >= 0 {
+            return result != 0;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::NotFound {
+            break;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn case_sensitive(_: &Path) -> bool {
+    true
+}
+
 /// 单次最多展开的文件数：防止误把整个家目录拖进来，生成一个几十万项的队列。
 pub(crate) const MAX_EXPANDED_FILES: usize = 10_000;
 /// 这些是系统或编辑器生成的杂项，上传到服务器没有意义。

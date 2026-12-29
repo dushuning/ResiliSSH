@@ -1,7 +1,7 @@
 //! 开始一次传输之前的决定：这次传输对应哪份断点、是接着传还是从头来、要不要取代别的断点。
 //!
 //! 这些决定以前写在图形界面的「开始上传 / 开始下载」命令里，和窗口状态、线程启动缠在一起，
-//! 没法单独测试。这里把它们做成只读磁盘、不联网、不碰窗口的函数：先 `plan_*` 得出结论，
+//! 没法单独测试。这里把它们做成不改动断点、不联网、不碰窗口的函数：先 `plan_*` 得出结论，
 //! 调用方确认可以开始之后再 `commit` 把结论写到磁盘上。
 
 use crate::checkpoint::{
@@ -42,6 +42,8 @@ pub struct TransferSpec<'a> {
 
 /// 上传的开始方案。
 pub struct UploadPlan {
+    /// 移交给传输线程，防止其他进程同时写入或清理该目标。
+    pub reservations: Vec<crate::destination::Reservation>,
     pub config: ConnectionConfig,
     /// 这次传输使用的断点（续传时沿用原来的 id 和进度，新任务是一份全新的）。
     pub checkpoint: UploadCheckpoint,
@@ -55,6 +57,8 @@ pub struct UploadPlan {
 
 /// 下载的开始方案，各字段含义与 `UploadPlan` 相同。
 pub struct DownloadPlan {
+    /// 移交给传输线程，防止其他进程同时写入或清理该目标。
+    pub reservations: Vec<crate::destination::Reservation>,
     pub config: ConnectionConfig,
     pub checkpoint: DownloadCheckpoint,
     pub resume: bool,
@@ -85,7 +89,7 @@ fn is_unfinished(status: &CheckpointStatus) -> bool {
     )
 }
 
-/// 决定一次上传怎么开始。只读磁盘：不写断点、不联网。
+/// 决定一次上传怎么开始。预留目标，不写断点、不联网。
 ///
 /// 每个任务一份断点。这里找的是「占着同一个目标位置」的那一份：目标相同就共用同一个临时文件，
 /// 能续传就接着它传，不能续传（换了源文件、强制重传、上次校验失败）就由这次传输取代它。
@@ -104,6 +108,13 @@ pub fn plan_upload(spec: &TransferSpec<'_>) -> Result<UploadPlan, CommandError> 
     let (file_size, local_mtime) = file_fingerprint(&local_path)?;
 
     let connection = spec.config;
+    let reserve = |path: &str| crate::destination::upload(&connection.host, connection.port, path);
+    let mut reservations = vec![reserve(&resolved_remote_path)?];
+    // 无尾斜线的远端路径也可能是目录，连接后才知道；同时预留这两种解析结果。
+    if !spec.remote_path.trim().ends_with('/') {
+        let nested = format!("{resolved_remote_path}/{}", file_name_of(spec.local_path));
+        reservations.push(reserve(&nested)?);
+    }
     let existing = list_checkpoints().into_iter().find(|cp| {
         cp.host == connection.host
             && cp.port == connection.port
@@ -187,6 +198,7 @@ pub fn plan_upload(spec: &TransferSpec<'_>) -> Result<UploadPlan, CommandError> 
         checkpoint,
         resolved_remote_path,
         resume,
+        reservations,
         superseded: existing.filter(|_| !resume),
     })
 }
@@ -232,14 +244,10 @@ pub fn plan_download(spec: &TransferSpec<'_>) -> Result<DownloadPlan, CommandErr
     let config = spec.config.clone();
 
     let connection = spec.config;
-    let existing = list_download_checkpoints().into_iter().find(|cp| {
-        path_matches_checkpoint(
-            &cp.local_path,
-            &resolved_local_path,
-            spec.local_path,
-            file_name_of(&remote_path),
-        )
-    });
+    let reservations = vec![crate::destination::download(&resolved_local_path)?];
+    let existing = list_download_checkpoints()
+        .into_iter()
+        .find(|cp| cp.local_path == resolved_local_path);
     let resume = !spec.force_overwrite
         && existing.as_ref().is_some_and(|cp| {
             cp.remote_path.trim() == remote_path
@@ -283,6 +291,7 @@ pub fn plan_download(spec: &TransferSpec<'_>) -> Result<DownloadPlan, CommandErr
         config,
         checkpoint,
         resume,
+        reservations,
         superseded: existing.filter(|_| !resume),
     })
 }
@@ -423,6 +432,8 @@ mod tests {
         assert!(plan.resume);
         assert_eq!(plan.checkpoint.id, paused.id);
         assert_eq!(plan.checkpoint.uploaded_bytes, paused.uploaded_bytes);
+        assert!(plan_upload(&spec(&connection, &big, "/srv/releases/big.tar", true)).is_err());
+        assert!(crate::resume::discard_upload_checkpoint(None, &paused.id).is_err());
         assert_eq!(plan.commit().unwrap(), None);
         assert_eq!(list_checkpoints().len(), 1);
     }
@@ -449,6 +460,7 @@ mod tests {
         let remaining: Vec<String> = list_checkpoints().into_iter().map(|cp| cp.id).collect();
         assert_eq!(remaining, vec![plan.checkpoint.id.clone()]);
 
+        drop(plan);
         // 明确要求从头重传：同样取代，而不是接着传。
         let mut forced =
             plan_upload(&spec(&connection, &second, "/opt/app/app.jar", true)).unwrap();
@@ -505,6 +517,9 @@ mod tests {
         ))
         .unwrap();
         first.commit().unwrap();
+        assert!(crate::resume::discard_download_checkpoint(&first.checkpoint.id).is_err());
+        assert_eq!(list_download_checkpoints().len(), 1);
+        drop(first.reservations);
         let mut paused = first.checkpoint;
         paused.file_size = 4096;
         paused.downloaded_bytes = 2048;
@@ -531,6 +546,7 @@ mod tests {
         assert_eq!(again.checkpoint.id, paused.id);
         assert_eq!(again.checkpoint.downloaded_bytes, 2048);
 
+        drop(again);
         // 另一个远端文件要保存成同一个本地文件：取代旧任务。
         let mut replaced = plan_download(&spec(
             &connection,
