@@ -69,6 +69,9 @@ jobs:
       - name: Build frontend
         run: npm run build
 
+      - name: Exercise the production UI in headless Chrome
+        run: npm run test:ui
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

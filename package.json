@@ -12,6 +12,7 @@
     "app:debug": "tauri build --debug",
     "app": "scripts/build-app.sh",
     "check:i18n": "node scripts/check-i18n.mjs",
+    "test:ui": "node tests/browser/smoke.cjs",
     "test:frontend": "node --test tests/frontend/*.test.mjs",
     "app:all": "scripts/build-app.sh all"
   },
@@ -21,6 +22,7 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.4.0",
+    "playwright-core": "1.66.1",
     "typescript": "^5.8.2",
     "vite": "^6.2.0"
   }
