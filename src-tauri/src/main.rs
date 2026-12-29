@@ -9,9 +9,9 @@
 fn main() {
     let mut args = std::env::args_os();
     let invoked_as = args.next().unwrap_or_default();
-    if sshutil_lib::is_cli_invocation(&invoked_as) {
+    if resilissh_lib::is_cli_invocation(&invoked_as) {
         let arguments = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
         std::process::exit(resiliss_core::cli::run(arguments));
     }
-    sshutil_lib::run();
+    resilissh_lib::run();
 }

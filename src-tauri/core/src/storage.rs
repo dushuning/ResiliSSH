@@ -115,13 +115,69 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), String> {
 /// 不污染用户真实的应用数据；也可用于同时运行多个互不干扰的实例。
 pub const DATA_DIR_ENV: &str = "RESILISS_DATA_DIR";
 
+/// 数据目录的名字，与应用同名。
+const DATA_DIR_NAME: &str = "ResiliSSH";
+/// 2.1 及更早版本用的目录名（项目最初的名字）。
+const LEGACY_DATA_DIR_NAME: &str = "sshutil";
+
 pub fn app_data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os(DATA_DIR_ENV).filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("sshutil")
+    // 每个进程只判断一次：这个函数每次读写数据都会被调用，而目录在运行期间不该再变。
+    static DEFAULT_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DEFAULT_DIR
+        .get_or_init(|| {
+            // 测试进程绝不能碰真实的数据目录：没有指定临时目录的测试一旦在这里改了名，
+            // 开发者机器上装着的旧版本就再也找不到自己的数据了。
+            #[cfg(test)]
+            let base = std::env::temp_dir().join(format!("resiliss-test-{}", std::process::id()));
+            #[cfg(not(test))]
+            let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+            adopt_legacy_data_dir(&base)
+        })
+        .clone()
+}
+
+/// 决定用哪个数据目录，必要时把旧名字的目录改成新名字。
+///
+/// 改名是文件系统的一步操作，不存在「搬了一半」的中间状态。改不成（权限、被别的进程抢先）
+/// 就继续用仍然存在的那个，绝不因此从空数据开始——那等于让用户的服务器列表和断点凭空消失。
+/// 代价：改名之后若退回旧版本，旧版会在旧名字下新建一个空目录，看不到这里的数据（数据仍在）。
+fn adopt_legacy_data_dir(base: &Path) -> PathBuf {
+    let current = base.join(DATA_DIR_NAME);
+    let legacy = base.join(LEGACY_DATA_DIR_NAME);
+    if !legacy.exists() {
+        return current;
+    }
+    if current.exists() {
+        // 两个都在：多半是改名后又运行过旧版本。以新目录为准，旧目录原样留着，不自动合并。
+        log::warn!(
+            "data_dir_both_exist using={} ignored={}",
+            current.display(),
+            legacy.display()
+        );
+        return current;
+    }
+    match fs::rename(&legacy, &current) {
+        Ok(()) => {
+            log::info!(
+                "data_dir_renamed from={} to={}",
+                legacy.display(),
+                current.display()
+            );
+            current
+        }
+        // 图形界面和命令行工具同时首次启动时，另一个进程可能刚刚改完。
+        Err(_) if current.exists() => current,
+        Err(error) => {
+            log::warn!(
+                "data_dir_rename_failed keeping={} error={error}",
+                legacy.display()
+            );
+            legacy
+        }
+    }
 }
 
 /// 断点文件所在目录的覆盖值，见 `set_checkpoint_dir`。
@@ -232,6 +288,48 @@ pub fn new_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_data_dir_is_adopted_once_and_never_replaced_by_an_empty_one() {
+        let base = std::env::temp_dir().join(format!("resiliss-datadir-{}", new_id()));
+        let legacy = base.join(LEGACY_DATA_DIR_NAME);
+        let current = base.join(DATA_DIR_NAME);
+
+        // 全新安装：直接用新名字，不创建任何东西。
+        fs::create_dir_all(&base).unwrap();
+        assert_eq!(adopt_legacy_data_dir(&base), current);
+        assert!(!current.exists());
+
+        // 从旧版本升级：整个目录连同内容改名。
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("profiles.json"), b"{}").unwrap();
+        assert_eq!(adopt_legacy_data_dir(&base), current);
+        assert!(!legacy.exists());
+        assert_eq!(fs::read(current.join("profiles.json")).unwrap(), b"{}");
+
+        // 之后又出现了旧目录（运行过旧版本）：仍以新目录为准，旧的不动。
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("history.json"), b"[]").unwrap();
+        assert_eq!(adopt_legacy_data_dir(&base), current);
+        assert!(legacy.join("history.json").exists());
+        assert!(!current.join("history.json").exists());
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_data_dir_that_cannot_be_renamed_stays_in_use() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("resiliss-datadir-{}", new_id()));
+        let legacy = base.join(LEGACY_DATA_DIR_NAME);
+        fs::create_dir_all(&legacy).unwrap();
+        // 上级目录只读：改名会失败。
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o500)).unwrap();
+        let chosen = adopt_legacy_data_dir(&base);
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(chosen, legacy, "data must stay reachable where it is");
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn checkpoint_reader_separates_missing_from_damaged() {

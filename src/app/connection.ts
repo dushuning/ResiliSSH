@@ -180,7 +180,7 @@ async function ensureHopTrusted(hop: ConnectionPayload, isJumpHost: boolean): Pr
   if (info.status === "changed") {
     throw new Error(
       t("服务器 {hostId} 的指纹与已记录的不一致（当前 {fingerprint}），可能遭遇中间人攻击，已拒绝连接。\n", { hostId, fingerprint: info.fingerprint }) +
-        t("如确认服务器重装过系统，请从 ~/.ssh/known_hosts 或 ~/Library/Application Support/sshutil/known_hosts 中删除旧记录后重试。"),
+        t("如确认服务器重装过系统，请从 ~/.ssh/known_hosts 或 ~/Library/Application Support/ResiliSSH/known_hosts 中删除旧记录后重试。"),
     );
   }
   if (info.status === "unknown") {

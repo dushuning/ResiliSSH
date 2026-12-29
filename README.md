@@ -169,8 +169,8 @@ Replacing an existing remote file requires a safe server-side replacement. If co
 | What | Where |
 |---|---|
 | Passwords & passphrases | macOS Keychain (service `com.resiliss.desktop`) |
-| Saved servers, checkpoints, history (last 30) | `~/Library/Application Support/sshutil/` |
-| Host keys you trusted in the app | `~/Library/Application Support/sshutil/known_hosts` (your `~/.ssh/known_hosts` is read, never modified) |
+| Saved servers, checkpoints, history (last 30) | `~/Library/Application Support/ResiliSSH/` |
+| Host keys you trusted in the app | `~/Library/Application Support/ResiliSSH/known_hosts` (your `~/.ssh/known_hosts` is read, never modified) |
 | Diagnostic logs | `~/Library/Logs/com.resiliss.desktop/` |
 
 ResiliSSH has no telemetry and makes no network connections other than to the servers you configure.

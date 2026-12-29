@@ -3,7 +3,7 @@
 members = ["core"]
 
 [package]
-name = "sshutil"
+name = "resilissh"
 version = "2.1.0"
 description = "ResiliSSH — macOS SFTP upload/download with weak-network resume"
 authors = ["cabbage"]
@@ -13,7 +13,7 @@ license = "MIT"
 publish = false
 
 [lib]
-name = "sshutil_lib"
+name = "resilissh_lib"
 # 只做 macOS 桌面端：cdylib / staticlib 是移动端才需要的产物，开着只会让每次（尤其是 LTO 的 release）构建多链接两遍。
 crate-type = ["lib"]
 

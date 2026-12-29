@@ -169,8 +169,8 @@ resiliss get deploy@prod.example.com:/var/backups/db.dump ./backups/
 | 内容 | 位置 |
 |---|---|
 | 密码与私钥口令 | macOS 钥匙串（服务名 `com.resiliss.desktop`） |
-| 已保存的服务器、断点、历史（最近 30 条） | `~/Library/Application Support/sshutil/` |
-| 在应用中信任的服务器指纹 | `~/Library/Application Support/sshutil/known_hosts`（只读取你的 `~/.ssh/known_hosts`，从不修改） |
+| 已保存的服务器、断点、历史（最近 30 条） | `~/Library/Application Support/ResiliSSH/` |
+| 在应用中信任的服务器指纹 | `~/Library/Application Support/ResiliSSH/known_hosts`（只读取你的 `~/.ssh/known_hosts`，从不修改） |
 | 诊断日志 | `~/Library/Logs/com.resiliss.desktop/` |
 
 ResiliSSH 不收集任何数据，除了你配置的服务器外不发起任何网络连接。

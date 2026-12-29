@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Changed
+- The app's data folder is now `~/Library/Application Support/ResiliSSH/` (it was `sshutil`, the project's first name). On first start the existing folder is renamed in one step, with everything in it. If you go back to 2.1 or earlier afterwards, that version will not see the data — it is still there, under the new name.
+- Internals: the application package is named `resilissh` like the product.
+
 ## [2.1.0] - 2026-12-25
 
 ### Fixed

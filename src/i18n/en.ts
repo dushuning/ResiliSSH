@@ -191,7 +191,7 @@ export const en: Record<string, string> = {
   "还没有常用目录\n填好远端目录后点输入框里的 ☆ 收藏": "No saved folders yet\nEnter a remote folder, then click ☆ in the field",
   "这台服务器还没保存\n到「服务器」页保存后即可收藏目录": "This server isn't saved yet\nSave it on the Servers page to keep folders",
   "服务器 {hostId} 的指纹与已记录的不一致（当前 {fingerprint}），可能遭遇中间人攻击，已拒绝连接。\n": "The host key fingerprint of {hostId} does not match the recorded one (now {fingerprint}). This may be a man-in-the-middle attack, so the connection was refused.\n",
-  "如确认服务器重装过系统，请从 ~/.ssh/known_hosts 或 ~/Library/Application Support/sshutil/known_hosts 中删除旧记录后重试。": "If the server was reinstalled, remove the old entry from ~/.ssh/known_hosts or ~/Library/Application Support/sshutil/known_hosts and try again.",
+  "如确认服务器重装过系统，请从 ~/.ssh/known_hosts 或 ~/Library/Application Support/ResiliSSH/known_hosts 中删除旧记录后重试。": "If the server was reinstalled, remove the old entry from ~/.ssh/known_hosts or ~/Library/Application Support/ResiliSSH/known_hosts and try again.",
   "首次连接该服务器": "First connection to this server",
   "请与服务器管理员核对上面的指纹（服务器上可运行 ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub）。确认信任后将记住该服务器。": "Check this fingerprint with the server administrator (run ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub on the server). Once trusted, the server will be remembered.",
   "未信任该服务器，已取消连接": "Server not trusted; connection cancelled",
