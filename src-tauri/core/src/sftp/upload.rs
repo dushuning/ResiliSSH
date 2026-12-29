@@ -1,30 +1,27 @@
 use super::browse::join_remote_path;
 use super::client::{
-    connect_session, hurry_failed_session, is_responsive, is_sftp_not_found, keepalive_while_idle,
-    AbortHandles, AbortUnlessDone, ConnectError, ConnectionConfig, SftpSession,
+    is_responsive, is_sftp_not_found, keepalive_while_idle, AbortHandles, AbortUnlessDone,
+    ConnectError, ConnectionConfig, SftpSession,
 };
+use super::engine::{self, Core, Direction, Round, TransferCallbacks, IDLE_PROBE_AFTER, PLAN_POLL};
 #[cfg(test)]
 use super::errors::is_permanent_sftp_error;
-use super::exec::{run_script, ExecGate};
+use super::exec::run_script;
 use super::plan::{
-    effective_connections, watch_for_stalls, Claim, PlanStatus, RangeSet, TransferPlan,
-    DELTA_MIN_BYTES, PIECE_BYTES,
+    effective_connections, Claim, PlanStatus, RangeSet, DELTA_MIN_BYTES, PIECE_BYTES,
 };
-use super::pool;
 use super::preflight::{remote_free_bytes, shell_quote};
 use super::remote_hash::{
     remote_block_hashes, remote_copy, remote_file_sha256, start_remote_file_sha256, BlockHasher,
 };
 use super::transfer_common::{
     align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
-    ensure_not_cancelled, hex_encode, increment_retry_count, sha256_bytes, sha256_local_file,
-    sha256_remote_file, should_skip_full_file_hash, sleep_backoff, CleanRun, FinalVerification,
-    ProgressCallback, RetryCallback, SavePacer, TransferCheckpoint, TransferError,
-    VerificationRecord, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
+    ensure_not_cancelled, hex_encode, sha256_bytes, sha256_local_file, sha256_remote_file,
+    should_skip_full_file_hash, FinalVerification, TransferCheckpoint, TransferError, CHUNK_SIZE,
+    HASH_READ_BUFFER_SIZE,
 };
 pub use super::transfer_common::{is_staging_file, staging_path};
 use crate::checkpoint::{save_checkpoint, CheckpointStatus, UploadCheckpoint};
-use crate::retry::{whole_seconds, Backoff};
 use sha2::{Digest, Sha256};
 use ssh2::{File as RemoteFile, FileStat, OpenFlags, OpenType, Session, Sftp};
 use std::fs::File;
@@ -67,13 +64,6 @@ const MAX_ROUND_SECS: f64 = 4.0;
 /// 按实测往返延迟决定一轮写入大约持续多久。
 fn round_secs_for(rtt: Duration) -> f64 {
     (rtt.as_secs_f64() * ROUND_RTT_MULTIPLE).clamp(TARGET_SLICE_SECS, MAX_ROUND_SECS)
-}
-
-pub struct UploadCallbacks {
-    pub on_progress: ProgressCallback,
-    pub on_retry: RetryCallback,
-    /// 块读回校验等长时间无字节进度时刷新 stall 心跳，避免误判断连
-    pub on_activity: Box<dyn Fn() + Send + Sync>,
 }
 
 /// 不用 thiserror 的固定 `#[error]` 文案：错误会原样展示给用户，必须在展示时按界面语言选择。
@@ -188,6 +178,15 @@ impl From<ConnectError> for UploadError {
 impl TransferError for UploadError {
     fn cancelled() -> Self {
         UploadError::Cancelled
+    }
+    fn is_cancelled(&self) -> bool {
+        matches!(self, UploadError::Cancelled)
+    }
+    fn connect(error: ConnectError) -> Self {
+        UploadError::Connect(error)
+    }
+    fn is_connect(&self) -> bool {
+        matches!(self, UploadError::Connect(_))
     }
     fn sftp(detail: String) -> Self {
         UploadError::Sftp(detail)
@@ -565,51 +564,36 @@ fn replace_with_mv(session: &Session, part: &str, final_path: &str) -> bool {
     ok
 }
 
-/// 没有任务可领、但别的连接还在传时，多久再看一眼队列。
-const PLAN_POLL: Duration = Duration::from_millis(100);
-/// 连接空等超过这么久，再用它之前要先探活。
-const IDLE_PROBE_AFTER: Duration = Duration::from_secs(5);
-
 /// 一次上传中各连接共享的状态。
 struct UploadShared<'a> {
     local_path: &'a Path,
     local_size: u64,
-    cancel: &'a AtomicBool,
-    strict: &'a AtomicBool,
-    checkpoint: &'a Mutex<UploadCheckpoint>,
-    callbacks: &'a UploadCallbacks,
-    aborts: &'a AbortHandles,
-    plan: TransferPlan<UploadError>,
+    /// 两个方向都有的那部分状态（取消标记、断点、任务队列等）。
+    core: Core<'a, UploadCheckpoint>,
     /// 一轮写入的目标时长（毫秒），由准备阶段按实测往返延迟设定，各连接共用。
     round_millis: std::sync::atomic::AtomicU64,
     /// 准备阶段确定的（最终目标, 实际写入的文件）；主连接重连后不必重新确定。
     target: Mutex<Option<(String, String)>>,
-    /// 服务器是否允许执行命令，各连接共用一次探测的结论。
-    exec: ExecGate,
-    /// 最终是否做过整文件哈希，传输结束时作为结果返回。
-    verification: VerificationRecord,
-    /// 断点写盘的节拍（见 CHECKPOINT_SAVE_INTERVAL）。
-    saver: SavePacer,
-    /// 是否一口气传完；决定服务器算不了哈希时能否免去把整个文件读回来。
-    clean_run: CleanRun,
 }
 
 impl UploadShared<'_> {
     /// 汇报进度：已完成的块加上各连接正在传的那一块里已传的部分。
     fn report(&self, status: &str) {
         let (done, retries) = self
+            .core
             .checkpoint
             .lock()
             .map(|cp| (cp.uploaded_bytes, cp.retry_count))
             .unwrap_or((0, 0));
-        let transferred = (done + self.plan.partial_bytes()).min(self.local_size);
-        (self.callbacks.on_progress)(transferred, self.local_size, status, retries);
+        let transferred = (done + self.core.plan.partial_bytes()).min(self.local_size);
+        (self.core.callbacks.on_progress)(transferred, self.local_size, status, retries);
     }
 
     /// 一轮数据已写入（并按当前模式校验过）：记入内存里的断点，到了节拍再落盘。
     fn complete_range(&self, offset: u64, len: u64, read_back: bool) -> Result<(), UploadError> {
         let snapshot = {
             let mut cp = self
+                .core
                 .checkpoint
                 .lock()
                 .map_err(|e| UploadError::Sftp(e.to_string()))?;
@@ -618,7 +602,7 @@ impl UploadShared<'_> {
             cp.uploaded_bytes = total;
             cp.verified_bytes = total;
             cp.all_chunks_verified &= read_back;
-            if !self.saver.claim() {
+            if !self.core.saver.claim() {
                 return Ok(());
             }
             // 复制一份再放锁：写盘要几毫秒到几十毫秒，持着锁的话其他连接记进度、报进度都得等。
@@ -630,18 +614,12 @@ impl UploadShared<'_> {
     /// 立刻把断点落盘，不看节拍：传完准备校验时、以及以错误或取消结束时调用。
     fn persist_now(&self) -> Result<(), UploadError> {
         let snapshot = self
+            .core
             .checkpoint
             .lock()
             .map_err(|e| UploadError::Sftp(e.to_string()))?
             .clone();
         save_checkpoint(&snapshot).map_err(checkpoint_error)
-    }
-
-    fn transferred(&self) -> u64 {
-        self.checkpoint
-            .lock()
-            .map(|cp| cp.uploaded_bytes)
-            .unwrap_or(0)
     }
 }
 
@@ -679,7 +657,7 @@ pub fn upload_with_resume(
     strict_chunk_verify: Arc<AtomicBool>,
     aborts: Arc<AbortHandles>,
     checkpoint: Arc<Mutex<UploadCheckpoint>>,
-    callbacks: UploadCallbacks,
+    callbacks: TransferCallbacks,
     connections: usize,
 ) -> Result<FinalVerification, UploadError> {
     let resolved_remote_path = resolve_remote_path(remote_path, local_path)?;
@@ -697,142 +675,107 @@ pub fn upload_with_resume(
         cp.staged
     };
 
+    let callbacks: TransferCallbacks = callbacks;
     let shared = UploadShared {
         local_path,
         local_size,
-        cancel: &cancel_flag,
-        strict: &strict_chunk_verify,
-        checkpoint: &checkpoint,
-        callbacks: &callbacks,
-        aborts: &aborts,
-        plan: TransferPlan::new(),
+        core: Core::new(
+            &cancel_flag,
+            &strict_chunk_verify,
+            &checkpoint,
+            &callbacks,
+            &aborts,
+        ),
         round_millis: std::sync::atomic::AtomicU64::new((TARGET_SLICE_SECS * 1000.0) as u64),
         target: Mutex::new(None),
-        exec: ExecGate::default(),
-        clean_run: CleanRun::default(),
-        verification: VerificationRecord::default(),
-        saver: SavePacer::default(),
+    };
+    let lead = UploadLead {
+        resolved_remote_path: &resolved_remote_path,
+        staged,
+        started_fingerprint,
+        force_overwrite: &force_overwrite,
+        verified_target: None,
+        write_slice: INITIAL_WRITE_SLICE,
     };
     let helpers = effective_connections(connections, local_size) - 1;
-
-    thread::scope(|scope| {
-        for index in 1..=helpers {
-            let (config, shared) = (&config, &shared);
-            let spawned = thread::Builder::new()
-                .name(format!("upload-conn-{index}"))
-                .spawn_scoped(scope, move || helper_loop(config, shared, index));
-            if let Err(e) = spawned {
-                // 起不了线程只是少一条并行连接，主连接照常传完。
-                log::warn!("cannot start parallel upload connection {index}: {e}");
-            }
-        }
-        // 后台盯着卡死的连接；发送端在本作用域结束时被丢弃，它随即退出。
-        let (stop_watch, watch_stopped) = std::sync::mpsc::channel::<()>();
-        {
-            let shared = &shared;
-            scope.spawn(move || watch_for_stalls(&shared.plan, shared.aborts, watch_stopped));
-        }
-        let result = lead_loop(
-            &config,
-            &shared,
-            &resolved_remote_path,
-            staged,
-            started_fingerprint,
-            &force_overwrite,
-        );
-        drop(stop_watch);
-        shared.plan.finish();
-        // 无论成败都打断还登记着的连接（成功时主连接已交还连接池、不在其中，剩下的只有辅助连接）：
-        // 辅助连接若正卡在一条已经死掉的连接上做收尾，会让一个早已传完并校验通过的任务迟迟不结束。
-        aborts.abort_all();
-        if result.is_err() {
-            // 断点是按节拍落盘的，最后不到一个间隔的进度还只在内存里：以错误或取消结束时补写一次，
-            // 用户下次续传才不会白白重传这一小段。写不成不改变本次的结果，只记日志。
-            if let Err(error) = shared.persist_now() {
-                log::warn!("upload_final_checkpoint_failed error={error}");
-            }
-        }
-        result.map(|()| shared.verification.outcome())
-    })
+    engine::run(&config, &shared, lead, helpers)
 }
 
-/// 主连接：负责准备、对用户可见的重连提示、最终校验与替换；传输阶段与辅助连接一样从队列领任务。
-fn lead_loop(
-    config: &ConnectionConfig,
-    shared: &UploadShared<'_>,
-    resolved_remote_path: &str,
+/// 主连接跨重连保留的状态。
+struct UploadLead<'a> {
+    resolved_remote_path: &'a str,
+    /// 数据是否先写临时文件、校验通过后再替换目标（旧版断点直接写目标）。
     staged: bool,
     started_fingerprint: LocalFingerprint,
-    force_overwrite: &AtomicBool,
-) -> Result<(), UploadError> {
-    let (checkpoint, callbacks, local_size) =
-        (shared.checkpoint, shared.callbacks, shared.local_size);
-    // 临时文件路径必须由「连接后解析出的最终目标」推出，不能用用户填的路径算：
-    // 用户填的若是已存在的目录，临时文件会建到上一级，替换时被 mv 挪进目录里却报告成功。
-    let write_path_for = |final_path: &str| {
-        if staged {
-            staging_path(final_path)
-        } else {
-            final_path.to_string()
+    force_overwrite: &'a AtomicBool,
+    /// 已校验通过、只差替换这一步时记下最终目标。替换失败（多为断网）时只重试替换，不重传数据。
+    verified_target: Option<String>,
+    /// 分片大小跨重连保留：慢速链路上每次重连都从默认值重新试探，第一片就可能超时。
+    write_slice: usize,
+}
+
+/// 每条辅助连接跨重连保留的状态。
+struct UploadHelper {
+    write_slice: usize,
+}
+
+impl Default for UploadHelper {
+    fn default() -> Self {
+        Self {
+            write_slice: INITIAL_WRITE_SLICE,
         }
-    };
-    // 已校验通过、只差替换这一步时记下最终目标。替换失败（多为断网）时只重试替换，不重传数据。
-    let mut verified_target: Option<String> = None;
-    let mut backoff = Backoff::new();
-    let mut session: Option<(SftpSession, u64)> = None;
-    // 第一次连接优先接手预检刚用过的会话，省掉一次完整握手；之后的重连一律新建。
-    let mut first_connect = true;
-    // 分片大小跨重连保留：慢速链路上每次重连都从默认值重新试探，第一片就可能超时。
-    let mut write_slice = INITIAL_WRITE_SLICE;
+    }
+}
 
-    loop {
-        ensure_not_cancelled(shared.cancel, checkpoint)?;
+/// 出错后把分片调小：链路变差时，继续用原来的大小第一片就可能再次超时。
+fn shrink_write_slice(write_slice: &mut usize) {
+    *write_slice = (*write_slice / SLICE_SHRINK_ON_ERROR).max(MIN_WRITE_SLICE);
+}
 
-        if session.is_none() {
-            let connected = if std::mem::take(&mut first_connect) {
-                pool::acquire(config)
+impl<'a> Direction for UploadShared<'a> {
+    type Checkpoint = UploadCheckpoint;
+    type Error = UploadError;
+    type Lead = UploadLead<'a>;
+    type Helper = UploadHelper;
+
+    const NAME: &'static str = "upload";
+
+    fn core(&self) -> &Core<'_, UploadCheckpoint> {
+        &self.core
+    }
+
+    fn is_permanent(error: &UploadError) -> bool {
+        is_permanent(error)
+    }
+
+    fn persist_now(&self) -> Result<(), UploadError> {
+        UploadShared::persist_now(self)
+    }
+
+    fn lead_round(
+        &self,
+        session: &SftpSession,
+        connection: u64,
+        lead: &mut UploadLead<'a>,
+    ) -> Result<Round, UploadError> {
+        let shared = self;
+        let (checkpoint, callbacks, local_size) = (
+            shared.core.checkpoint,
+            shared.core.callbacks,
+            shared.local_size,
+        );
+        let (staged, started_fingerprint) = (lead.staged, lead.started_fingerprint);
+        // 临时文件路径必须由「连接后解析出的最终目标」推出，不能用用户填的路径算：
+        // 用户填的若是已存在的目录，临时文件会建到上一级，替换时被 mv 挪进目录里却报告成功。
+        let write_path_for = |final_path: &str| {
+            if staged {
+                staging_path(final_path)
             } else {
-                connect_session(config)
-            };
-            match connected {
-                Ok((s, abort_socket)) => session = Some((s, shared.aborts.register(abort_socket))),
-                Err(err) => {
-                    if shared.cancel.load(Ordering::Relaxed) {
-                        return Err(UploadError::Cancelled);
-                    }
-                    if err.is_permanent() {
-                        log::error!("connect failed permanently, stop retrying: {err}");
-                        return Err(UploadError::Connect(err));
-                    }
-                    let retry_count = increment_retry_count(checkpoint)?;
-                    let uploaded_bytes = shared.transferred();
-                    let backoff_ms = backoff.next_delay_ms(uploaded_bytes);
-                    let wait = whole_seconds(backoff_ms);
-                    let message = if uploaded_bytes > 0 {
-                        crate::tr!(
-                            format!(
-                                "连接失败（已传 {uploaded_bytes} 字节），{wait} 秒后重连续传: {err}"
-                            ),
-                            format!(
-                                "Connection failed ({uploaded_bytes} bytes sent), reconnecting to resume in {wait} s: {err}"
-                            )
-                        )
-                    } else {
-                        crate::tr!(
-                            format!("连接失败，{wait} 秒后重试: {err}"),
-                            format!("Connection failed, retrying in {wait} s: {err}")
-                        )
-                    };
-                    log::warn!("upload retry #{retry_count}: {message}");
-                    (callbacks.on_retry)(retry_count, backoff_ms, &message);
-                    sleep_backoff::<UploadError>(shared.cancel, backoff_ms)?;
-                    continue;
-                }
+                final_path.to_string()
             }
-        }
+        };
 
-        let (active_session, connection) = session.as_ref().unwrap();
-        let transfer_result = if let Some(final_path) = &verified_target {
+        if let Some(final_path) = lead.verified_target.clone() {
             (callbacks.on_progress)(
                 local_size,
                 local_size,
@@ -840,9 +783,9 @@ fn lead_loop(
                 current_retry_count(checkpoint),
             );
             promote_staged_file(
-                active_session,
-                &write_path_for(final_path),
-                final_path,
+                session,
+                &write_path_for(&final_path),
+                &final_path,
                 local_size,
                 || {
                     // 仅在提交回复不明确时读回摘要；不能复用会删除校验失败目标的验证函数。
@@ -850,30 +793,26 @@ fn lead_loop(
                         return Err(UploadError::LocalFileChanged);
                     }
                     let local_hash = sha256_local_file(
-                        active_session,
+                        session,
                         shared.local_path,
-                        shared.cancel,
+                        shared.core.cancel,
                         checkpoint,
                     )?;
                     let server_hash = shared
+                        .core
                         .exec
-                        .allowed(active_session)
+                        .allowed(session)
                         .then(|| {
-                            remote_file_sha256(
-                                active_session,
-                                final_path,
-                                local_size,
-                                shared.cancel,
-                            )
+                            remote_file_sha256(session, &final_path, local_size, shared.core.cancel)
                         })
                         .flatten();
                     let remote_hash = match server_hash {
                         Some(hash) => hash,
                         None => sha256_remote_file(
-                            active_session.sftp().map_err(UploadError::SftpProtocol)?,
-                            final_path,
+                            session.sftp().map_err(UploadError::SftpProtocol)?,
+                            &final_path,
                             local_size,
-                            shared.cancel,
+                            shared.core.cancel,
                             checkpoint,
                         )?,
                     };
@@ -890,112 +829,93 @@ fn lead_loop(
                         current_retry_count(checkpoint),
                     );
                 },
-            )
-            .map(|()| final_path.clone())
+            )?;
         } else {
-            lead_transfer(
-                active_session,
+            let final_path = lead_transfer(
+                session,
                 shared,
-                resolved_remote_path,
+                lead.resolved_remote_path,
                 staged,
-                force_overwrite,
-                &mut write_slice,
-                *connection,
-            )
-            // 校验与传输放在同一个结果里：校验阶段的网络错误和传输中的一样，交给下面的重试分支
-            // 重连后再校验一次，而不是让一个已经传完的文件以失败告终。
-            .and_then(|final_path| {
-                // 逐块校验只能证明「写进去的等于当时读到的」。文件若在途中被改写，各块来自不同版本，
-                // 每一块都能通过校验，拼起来却不是任何一个版本；所以必须先确认源文件没变。
-                if local_fingerprint(shared.local_path)? != started_fingerprint {
-                    log::error!(
-                        "local file changed during upload: {}",
-                        shared.local_path.display()
-                    );
-                    return Err(UploadError::LocalFileChanged);
-                }
-                // 服务器算不了哈希时，只有「每块都读回校验过，且一口气传完」才免去整文件读回。
-                let may_skip_read_back =
-                    should_skip_full_file_hash(shared.strict, checkpoint, local_size)?
-                        && shared.clean_run.is_clean();
-                (callbacks.on_progress)(
-                    local_size,
-                    local_size,
-                    "verifying",
-                    current_retry_count(checkpoint),
+                lead.force_overwrite,
+                &mut lead.write_slice,
+                connection,
+            )?;
+            // 校验与传输放在同一轮里：校验阶段的网络错误和传输中的一样，由骨架重连后再校验一次，
+            // 而不是让一个已经传完的文件以失败告终。
+            // 逐块校验只能证明「写进去的等于当时读到的」。文件若在途中被改写，各块来自不同版本，
+            // 每一块都能通过校验，拼起来却不是任何一个版本；所以必须先确认源文件没变。
+            if local_fingerprint(shared.local_path)? != started_fingerprint {
+                log::error!(
+                    "local file changed during upload: {}",
+                    shared.local_path.display()
                 );
-                verify_upload_integrity(
-                    active_session,
-                    shared,
-                    &write_path_for(&final_path),
-                    started_fingerprint,
-                    may_skip_read_back,
-                )?;
-                Ok(final_path)
-            })
-        };
-
-        match transfer_result {
+                return Err(UploadError::LocalFileChanged);
+            }
+            // 服务器算不了哈希时，只有「每块都读回校验过，且一口气传完」才免去整文件读回。
+            let may_skip_read_back =
+                should_skip_full_file_hash(shared.core.strict, checkpoint, local_size)?
+                    && shared.core.clean_run.is_clean();
+            (callbacks.on_progress)(
+                local_size,
+                local_size,
+                "verifying",
+                current_retry_count(checkpoint),
+            );
+            verify_upload_integrity(
+                session,
+                shared,
+                &write_path_for(&final_path),
+                started_fingerprint,
+                may_skip_read_back,
+            )?;
             // 数据已校验、但还在临时文件里：下一轮只做替换。
-            Ok(final_path) if staged && verified_target.is_none() => {
+            if staged {
                 log::info!("staged upload verified, replacing {final_path}");
-                verified_target = Some(final_path);
-            }
-            Ok(_) => {
-                finish_upload(
-                    checkpoint,
-                    callbacks,
-                    local_size,
-                    current_retry_count(checkpoint),
-                )?;
-                // 会话还完好：留给紧接着的下一步（批量中的下一个文件、传完后命令）复用。
-                if let Some((session, abort_id)) = session.take() {
-                    if let Some(abort) = shared.aborts.remove(abort_id) {
-                        pool::release(config, session, abort);
-                    }
-                }
-                return Ok(());
-            }
-            Err(UploadError::Cancelled) => {
-                checkpoint
-                    .lock()
-                    .map_err(|e| UploadError::Sftp(e.to_string()))?
-                    .status = CheckpointStatus::Failed;
-                return Err(UploadError::Cancelled);
-            }
-            Err(err) => {
-                if shared.cancel.load(Ordering::Relaxed) {
-                    return Err(UploadError::Cancelled);
-                }
-                if is_permanent(&err) {
-                    checkpoint
-                        .lock()
-                        .map_err(|e| UploadError::Sftp(e.to_string()))?
-                        .status = CheckpointStatus::Failed;
-                    return Err(err);
-                }
-
-                let retry_count = increment_retry_count(checkpoint)?;
-                shared.clean_run.interrupt();
-                if let Some((failed_session, abort_id)) = session.take() {
-                    // 先打断再丢弃：会话析构时还要向服务器道别，在一条死连接上会空等一次超时。
-                    shared.aborts.abort(abort_id);
-                    hurry_failed_session(&failed_session);
-                    drop(failed_session);
-                    shared.aborts.remove(abort_id);
-                }
-                write_slice = (write_slice / SLICE_SHRINK_ON_ERROR).max(MIN_WRITE_SLICE);
-                let backoff_ms = backoff.next_delay_ms(shared.transferred());
-                let wait = whole_seconds(backoff_ms);
-                let message = crate::tr!(
-                    format!("传输中断（{err}），{wait} 秒后重连续传"),
-                    format!("Transfer interrupted ({err}), reconnecting to resume in {wait} s")
-                );
-                log::warn!("upload retry #{retry_count}: {message}");
-                (callbacks.on_retry)(retry_count, backoff_ms, &message);
-                sleep_backoff::<UploadError>(shared.cancel, backoff_ms)?;
+                lead.verified_target = Some(final_path);
+                return Ok(Round::Continue);
             }
         }
+
+        finish_upload(
+            checkpoint,
+            callbacks,
+            local_size,
+            current_retry_count(checkpoint),
+        )?;
+        Ok(Round::Done)
+    }
+
+    fn lead_interrupted(lead: &mut UploadLead<'a>) {
+        shrink_write_slice(&mut lead.write_slice);
+    }
+
+    fn ready_for_helpers(&self) -> bool {
+        self.target.lock().is_ok_and(|target| target.is_some())
+    }
+
+    fn helper_round(
+        &self,
+        session: &SftpSession,
+        connection: u64,
+        helper: &mut UploadHelper,
+    ) -> Result<(), UploadError> {
+        let Some((_, write_path)) = self.target.lock().ok().and_then(|target| target.clone())
+        else {
+            return Ok(());
+        };
+        let sftp = session.sftp().map_err(UploadError::SftpProtocol)?;
+        pump_pieces(
+            session,
+            sftp,
+            &write_path,
+            self,
+            &mut helper.write_slice,
+            connection,
+        )
+    }
+
+    fn helper_interrupted(helper: &mut UploadHelper) {
+        shrink_write_slice(&mut helper.write_slice);
     }
 }
 
@@ -1044,7 +964,7 @@ fn lead_transfer(
     // 通道归会话所有，后面的校验、替换接着用它，不在这里关。
     let sftp = session.sftp().map_err(UploadError::SftpProtocol)?;
     // 出错时先打断连接：调用方随后丢弃会话（连同通道），它们的析构才不会在一条死连接上空等。
-    let teardown = AbortUnlessDone::new(shared.aborts, session, connection);
+    let teardown = AbortUnlessDone::new(shared.core.aborts, session, connection);
     let lock_target = || {
         shared
             .target
@@ -1069,7 +989,7 @@ fn lead_transfer(
     };
 
     pump_pieces(session, sftp, &write_path, shared, write_slice, connection)?;
-    if let Some(fatal) = shared.plan.take_fatal() {
+    if let Some(fatal) = shared.core.plan.take_fatal() {
         return Err(fatal);
     }
     // 全部数据已写完：校验和替换之前把断点落盘（平时按节拍写，最后一小段可能还只在内存里）。
@@ -1101,7 +1021,7 @@ fn prepare_upload(
     staged: bool,
     force_overwrite: &AtomicBool,
 ) -> Result<(String, String), UploadError> {
-    let (checkpoint, local_size) = (shared.checkpoint, shared.local_size);
+    let (checkpoint, local_size) = (shared.core.checkpoint, shared.local_size);
     let lock = || {
         checkpoint
             .lock()
@@ -1121,7 +1041,7 @@ fn prepare_upload(
     // 这里兜住命令行和批量传输；探测没问出结果时照常继续，由最后一步自己判断。
     if staged {
         match sftp.stat(Path::new(&final_path)) {
-            Ok(_) if !shared.exec.allowed(session) => {
+            Ok(_) if !shared.core.exec.allowed(session) => {
                 log::error!("safe_replace_unavailable target={final_path} stage=prepare");
                 return Err(safe_replace_unavailable());
             }
@@ -1171,9 +1091,14 @@ fn prepare_upload(
     done.truncate(remote_size.unwrap_or(0));
 
     let fresh = done.is_empty();
-    shared.clean_run.begin(fresh);
+    shared.core.clean_run.begin(fresh);
     // 比对旧版本要在服务器上复制文件、算哈希，只开放 SFTP 的服务器做不了，不必去试。
-    if fresh && staged && !force && local_size >= DELTA_MIN_BYTES && shared.exec.allowed(session) {
+    if fresh
+        && staged
+        && !force
+        && local_size >= DELTA_MIN_BYTES
+        && shared.core.exec.allowed(session)
+    {
         done = seed_from_existing_target(session, sftp, shared, &final_path, &write_path);
     }
 
@@ -1215,7 +1140,7 @@ fn prepare_upload(
 
     // 每次开始都记录从哪里接着传：用户能在日志里看到断点续传确实生效、没有从头再来。
     log_resume_point(done.total(), local_size);
-    shared.plan.start(&done.gaps(local_size));
+    shared.core.plan.start(&done.gaps(local_size));
     shared.report("uploading");
     Ok((final_path, write_path))
 }
@@ -1233,7 +1158,7 @@ fn seed_from_existing_target(
 ) -> RangeSet {
     use crate::activity::{format_bytes, info, Category};
     let nothing = RangeSet::default();
-    let on_activity = &shared.callbacks.on_activity;
+    let on_activity = &shared.core.callbacks.on_activity;
     let Some(existing_size) = sftp
         .stat(Path::new(final_path))
         .ok()
@@ -1262,14 +1187,14 @@ fn seed_from_existing_target(
         final_path,
         write_path,
         existing_size,
-        shared.cancel,
+        shared.core.cancel,
         on_activity,
     ) {
         log::info!("server-side copy unavailable, uploading {final_path} in full");
         return nothing;
     }
     let Some(remote_hashes) =
-        remote_block_hashes(session, write_path, blocks, shared.cancel, on_activity)
+        remote_block_hashes(session, write_path, blocks, shared.core.cancel, on_activity)
     else {
         return nothing;
     };
@@ -1286,7 +1211,8 @@ fn seed_from_existing_target(
     let mut buffer = vec![0_u8; CHUNK_SIZE as usize];
     let mut same = RangeSet::default();
     for (index, remote_hash) in remote_hashes.iter().enumerate() {
-        if shared.cancel.load(Ordering::Relaxed) || local_file.read_exact(&mut buffer).is_err() {
+        if shared.core.cancel.load(Ordering::Relaxed) || local_file.read_exact(&mut buffer).is_err()
+        {
             return nothing;
         }
         on_activity();
@@ -1352,10 +1278,10 @@ fn remote_block_hash(
     len: u64,
     shared: &UploadShared<'_>,
 ) -> Result<[u8; 32], UploadError> {
-    let on_activity = &shared.callbacks.on_activity;
+    let on_activity = &shared.core.callbacks.on_activity;
     on_activity();
     if let Some(active) = hasher.as_mut() {
-        match active.hash(offset, len, shared.cancel) {
+        match active.hash(offset, len, shared.core.cancel) {
             Ok(hash) => return Ok(hash),
             Err(e) => {
                 log::info!("remote block hasher unavailable ({e}), reading blocks back instead");
@@ -1382,7 +1308,7 @@ fn confirm_written_run(
     on_activity();
     let mut hasher_disagreed = false;
     if let Some(active) = hasher.as_mut().filter(|_| requested) {
-        match active.read_reply(shared.cancel) {
+        match active.read_reply(shared.core.cancel) {
             Ok(remote_hash) if remote_hash == sha256_bytes(local_bytes) => {
                 log::debug!(
                     "run verified by the server offset={offset} len={}",
@@ -1465,7 +1391,7 @@ fn pump_pieces(
     let mut hasher: Option<BlockHasher> = None;
     let mut hasher_started = false;
     // 在文件句柄和哈希通道之后声明，出错时先于它们执行（见 AbortUnlessDone）。
-    let teardown = AbortUnlessDone::new(shared.aborts, session, connection);
+    let teardown = AbortUnlessDone::new(shared.core.aborts, session, connection);
     let mut idle_since: Option<Instant> = None;
     // 一轮最多写一整段任务，缓冲区按这个上限分配一次。
     let mut run_buffer = vec![0_u8; PIECE_BYTES as usize];
@@ -1474,13 +1400,13 @@ fn pump_pieces(
     let mut pending_buffer = vec![0_u8; PIECE_BYTES as usize];
 
     loop {
-        if shared.cancel.load(Ordering::Relaxed) {
+        if shared.core.cancel.load(Ordering::Relaxed) {
             return Err(UploadError::Cancelled);
         }
         // 空等了一阵之后、要接新任务或收尾之前，先确认这条连接还通（原因见 is_responsive）。
         // 不探的话，最后一段任务会被一条条早已卡死的空闲连接轮流抢走，每条各白等一次操作超时。
         if idle_since.is_some_and(|since| since.elapsed() >= IDLE_PROBE_AFTER)
-            && shared.plan.status() != PlanStatus::Wait
+            && shared.core.plan.status() != PlanStatus::Wait
         {
             if !is_responsive(session) {
                 return Err(UploadError::Sftp(
@@ -1493,7 +1419,7 @@ fn pump_pieces(
             }
             idle_since = None;
         }
-        let mut piece = match shared.plan.claim(connection) {
+        let mut piece = match shared.core.plan.claim(connection) {
             Claim::Piece(piece) => piece,
             Claim::Wait => {
                 idle_since.get_or_insert_with(Instant::now);
@@ -1513,7 +1439,7 @@ fn pump_pieces(
         // 以前每轮都要停两个往返（等最后一个写确认、等哈希），高延迟链路上链路有一成多的时间是空着的。
         let mut pending: Option<PendingRun> = None;
         while piece.next < piece.end {
-            if shared.cancel.load(Ordering::Relaxed) {
+            if shared.core.cancel.load(Ordering::Relaxed) {
                 // 取消时还有一轮写完了没确认：数据已经在服务器上，只差一个回复。能确认就记进断点，
                 // 下次续传不必重传这一轮；确认不了（连接已被打断）就算了，照常按取消结束。
                 if let Some(run) = pending.take() {
@@ -1551,7 +1477,7 @@ fn pump_pieces(
                         shared,
                         &|| {
                             // 校验不产生字节进度：除了给界面的无响应检测报平安，也要让调度知道这条连接还活着。
-                            (shared.callbacks.on_activity)();
+                            (shared.core.callbacks.on_activity)();
                             piece.touch();
                         },
                     )?;
@@ -1590,7 +1516,7 @@ fn pump_pieces(
             *write_slice = next_write_slice(run_len, write_started.elapsed(), round_secs)
                 .min(run_len * SLICE_GROWTH_LIMIT);
 
-            let read_back = shared.strict.load(Ordering::Relaxed);
+            let read_back = shared.core.strict.load(Ordering::Relaxed);
             if read_back && !std::mem::replace(&mut hasher_started, true) {
                 hasher = start_block_hasher(session, shared, write_path);
             }
@@ -1607,7 +1533,7 @@ fn pump_pieces(
                     shared,
                     &|| {
                         // 校验不产生字节进度：除了给界面的无响应检测报平安，也要让调度知道这条连接还活着。
-                        (shared.callbacks.on_activity)();
+                        (shared.core.callbacks.on_activity)();
                         piece.touch();
                     },
                 )?;
@@ -1637,7 +1563,7 @@ fn pump_pieces(
                         shared,
                         &|| {
                             // 校验不产生字节进度：除了给界面的无响应检测报平安，也要让调度知道这条连接还活着。
-                            (shared.callbacks.on_activity)();
+                            (shared.core.callbacks.on_activity)();
                             piece.touch();
                         },
                     )?;
@@ -1661,86 +1587,9 @@ fn pump_pieces(
     Ok(())
 }
 
-/// 辅助连接：只在有任务可领时才建立连接，默默地传、默默地重连；它的失败不打扰用户
-/// （主连接还在工作，进度仍在前进），只有「重连也不会好」的错误才交给主连接上报。
-fn helper_loop(config: &ConnectionConfig, shared: &UploadShared<'_>, index: usize) {
-    let mut backoff = Backoff::new();
-    let mut write_slice = INITIAL_WRITE_SLICE;
-    loop {
-        if shared.cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        match shared.plan.status() {
-            PlanStatus::Done => return,
-            PlanStatus::Wait => {
-                thread::sleep(PLAN_POLL);
-                continue;
-            }
-            PlanStatus::Work => {}
-        }
-        let Some((_, write_path)) = shared.target.lock().ok().and_then(|target| target.clone())
-        else {
-            return;
-        };
-
-        let result = connect_session(config)
-            .map_err(UploadError::Connect)
-            .and_then(|(session, abort)| {
-                let abort_id = shared.aborts.register(abort);
-                log::debug!("parallel upload thread {index} now uses connection {abort_id}");
-                let result = session
-                    .sftp()
-                    .map_err(UploadError::SftpProtocol)
-                    .and_then(|sftp| {
-                        let result = pump_pieces(
-                            &session,
-                            sftp,
-                            &write_path,
-                            shared,
-                            &mut write_slice,
-                            abort_id,
-                        );
-                        log::debug!(
-                            "connection {abort_id}: pump returned (ok={})",
-                            result.is_ok()
-                        );
-                        result
-                    });
-                log::debug!("connection {abort_id}: sftp channel released");
-                shared.aborts.remove(abort_id);
-                drop(session);
-                log::debug!("connection {abort_id}: session released");
-                result
-            });
-        match result {
-            Ok(()) | Err(UploadError::Cancelled) => return,
-            Err(err) if is_permanent(&err) => {
-                log::error!("parallel upload connection {index} failed permanently: {err}");
-                // 连不上（如服务器限制了同一来源的连接数）只是少一条并行连接；
-                // 传输过程中的永久错误（权限、路径）则对整个任务成立，交给主连接上报。
-                if !matches!(err, UploadError::Connect(_)) {
-                    shared.plan.fail(err);
-                }
-                return;
-            }
-            Err(err) => {
-                shared.clean_run.interrupt();
-                let delay = backoff.next_delay_ms(shared.transferred());
-                write_slice = (write_slice / SLICE_SHRINK_ON_ERROR).max(MIN_WRITE_SLICE);
-                log::warn!(
-                    "parallel upload thread {index} interrupted ({err}), retrying in {delay}ms"
-                );
-                if sleep_backoff::<UploadError>(shared.cancel, delay).is_err() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
 fn finish_upload(
     checkpoint: &Mutex<UploadCheckpoint>,
-    callbacks: &UploadCallbacks,
+    callbacks: &TransferCallbacks,
     local_size: u64,
     retry_count: u32,
 ) -> Result<(), UploadError> {
@@ -1763,6 +1612,7 @@ fn start_block_hasher(
     path: &str,
 ) -> Option<BlockHasher> {
     shared
+        .core
         .exec
         .allowed(session)
         .then(|| BlockHasher::start(session, path))
@@ -1781,13 +1631,14 @@ fn verify_upload_integrity(
     let (local_path, local_size, cancel_flag, checkpoint) = (
         shared.local_path,
         shared.local_size,
-        shared.cancel,
-        shared.checkpoint,
+        shared.core.cancel,
+        shared.core.checkpoint,
     );
     ensure_not_cancelled(cancel_flag, checkpoint)?;
 
     // 先让服务器开始算，本机同时算自己的那一份：两边各要读一遍整个文件，同时进行只花较长的那一个的时间。
     let pending = shared
+        .core
         .exec
         .allowed(session)
         .then(|| start_remote_file_sha256(session, remote_path, local_size))
@@ -1874,7 +1725,7 @@ fn verify_upload_integrity(
     }
 
     log::info!("sha256 verified: {}", hex_encode(&local_hash));
-    shared.verification.whole_file_hash_matched();
+    shared.core.verification.whole_file_hash_matched();
     Ok(current_retry_count(checkpoint))
 }
 

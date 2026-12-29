@@ -1,6 +1,7 @@
 mod browse;
 mod client;
 mod download;
+mod engine;
 mod errors;
 mod exec;
 mod failure;
@@ -18,6 +19,7 @@ mod transfer_common;
 mod tunnel;
 mod upload;
 
+pub use engine::TransferCallbacks;
 pub use exec::{probe as probe_exec, ExecSupport};
 pub use transfer_common::{FinalVerification, ProgressCallback, RetryCallback};
 
@@ -31,9 +33,7 @@ pub use client::{
 };
 #[cfg(test)]
 pub(crate) use client::{connect_session, SFTP_CHANNELS_OPENED};
-pub use download::{
-    download_with_resume, remote_file_name, resolve_local_path, DownloadCallbacks, DownloadError,
-};
+pub use download::{download_with_resume, remote_file_name, resolve_local_path, DownloadError};
 pub use host_key::{app_known_hosts_path, inspect_host_key, trust_host_key, HostKeyInfo};
 pub use plan::{RangeSet, DEFAULT_CONNECTIONS, MAX_CONNECTIONS};
 pub use pool::{acquire as acquire_session, release as release_session, with_session};
@@ -49,7 +49,7 @@ pub(crate) use remote_hash::{remote_file_sha256, BlockHasher};
 pub(crate) use upload::promote_staged_file;
 pub use upload::{
     format_remote_sftp_error, is_staging_file, remote_parent_status, resolve_remote_path,
-    resolve_upload_target, staging_path, upload_with_resume, UploadCallbacks, UploadError,
+    resolve_upload_target, staging_path, upload_with_resume, UploadError,
 };
 
 /// 测试里用来算期望值。

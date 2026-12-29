@@ -1,24 +1,20 @@
 use super::client::{
-    connect_session, hurry_failed_session, is_responsive, is_sftp_not_found, keepalive_while_idle,
-    AbortHandles, AbortUnlessDone, ConnectError, ConnectionConfig, SftpSession,
+    is_responsive, is_sftp_not_found, keepalive_while_idle, AbortHandles, AbortUnlessDone,
+    ConnectError, ConnectionConfig, SftpSession,
 };
-use super::exec::ExecGate;
+use super::engine::{self, Core, Direction, Round, TransferCallbacks, IDLE_PROBE_AFTER, PLAN_POLL};
 use super::plan::{
-    effective_connections, watch_for_stalls, Claim, PlanStatus, RangeSet, TransferPlan,
-    DELTA_MIN_BYTES, MAX_CONNECTIONS,
+    effective_connections, Claim, PlanStatus, RangeSet, DELTA_MIN_BYTES, MAX_CONNECTIONS,
 };
-use super::pool;
 use super::remote_hash::{remote_block_hashes, start_remote_file_sha256, BlockHasher};
 use super::transfer_common::{
     align_down, bounded_read_len, current_retry_count, effective_verified_bytes,
-    ensure_not_cancelled, increment_retry_count, sha256_bytes, sha256_local_file,
-    sha256_remote_file, should_skip_full_file_hash, sleep_backoff, staging_path, CleanRun,
-    FinalVerification, ProgressCallback, RetryCallback, SavePacer, TransferCheckpoint,
-    TransferError, VerificationRecord, CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
+    ensure_not_cancelled, sha256_bytes, sha256_local_file, sha256_remote_file,
+    should_skip_full_file_hash, staging_path, FinalVerification, TransferCheckpoint, TransferError,
+    CHUNK_SIZE, HASH_READ_BUFFER_SIZE,
 };
 use crate::checkpoint::CheckpointStatus;
 use crate::download_checkpoint::{save_download_checkpoint, DownloadCheckpoint};
-use crate::retry::{whole_seconds, Backoff};
 use sha2::{Digest, Sha256};
 use ssh2::{File as RemoteFile, OpenFlags, OpenType, Session, Sftp};
 use std::collections::BTreeMap;
@@ -28,14 +24,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
-
-pub struct DownloadCallbacks {
-    pub on_progress: ProgressCallback,
-    pub on_retry: RetryCallback,
-    /// 块读回校验等长时间无字节进度时刷新 stall 心跳，避免误判断连
-    pub on_activity: Box<dyn Fn() + Send + Sync>,
-}
+use std::time::Instant;
 
 /// 不用 thiserror 的固定 `#[error]` 文案：错误会原样展示给用户，必须在展示时按界面语言选择。
 /// 注意 `is_permanent_sftp_error` 依赖这里的部分措辞（远端不是文件、续传边界、SHA-256），改文案时同步关键字表。
@@ -138,6 +127,15 @@ impl TransferError for DownloadError {
     fn cancelled() -> Self {
         DownloadError::Cancelled
     }
+    fn is_cancelled(&self) -> bool {
+        matches!(self, DownloadError::Cancelled)
+    }
+    fn connect(error: ConnectError) -> Self {
+        DownloadError::Connect(error)
+    }
+    fn is_connect(&self) -> bool {
+        matches!(self, DownloadError::Connect(_))
+    }
     fn sftp(detail: String) -> Self {
         DownloadError::Sftp(detail)
     }
@@ -206,11 +204,6 @@ pub fn remote_file_name(remote_path: &str) -> Result<String, DownloadError> {
     Ok(name.to_string())
 }
 
-/// 没有任务可领、但别的连接还在传时，多久再看一眼队列。
-const PLAN_POLL: Duration = Duration::from_millis(100);
-/// 连接空等超过这么久，再用它之前要先探活。
-const IDLE_PROBE_AFTER: Duration = Duration::from_secs(5);
-
 /// 准备阶段确定的路径与大小。
 #[derive(Clone)]
 struct DownloadTarget {
@@ -223,21 +216,10 @@ struct DownloadTarget {
 
 /// 一次下载中各连接共享的状态。
 struct DownloadShared<'a> {
-    cancel: &'a AtomicBool,
-    strict: &'a AtomicBool,
-    checkpoint: &'a Mutex<DownloadCheckpoint>,
-    callbacks: &'a DownloadCallbacks,
-    aborts: &'a AbortHandles,
-    plan: TransferPlan<DownloadError>,
+    /// 两个方向都有的那部分状态（取消标记、断点、任务队列等）。
+    core: Core<'a, DownloadCheckpoint>,
+    /// 准备阶段确定的路径与大小；主连接重连后不必重新确定。
     target: Mutex<Option<DownloadTarget>>,
-    /// 服务器是否允许执行命令，各连接共用一次探测的结论。
-    exec: ExecGate,
-    /// 最终是否做过整文件哈希，传输结束时作为结果返回。
-    verification: VerificationRecord,
-    /// 断点写盘的节拍（见 CHECKPOINT_SAVE_INTERVAL）。
-    saver: SavePacer,
-    /// 是否一口气传完；决定服务器算不了哈希时能否免去把整个文件再读一遍。
-    clean_run: CleanRun,
     /// 可靠模式下每一块收到时算的哈希（见 ReceivedDigests）。
     received: ReceivedDigests,
 }
@@ -312,12 +294,13 @@ impl DownloadShared<'_> {
     /// 汇报进度：已完成的块加上各连接正在传的那一块里已传的部分。
     fn report(&self, status: &str) {
         let (done, total, retries) = self
+            .core
             .checkpoint
             .lock()
             .map(|cp| (cp.downloaded_bytes, cp.file_size, cp.retry_count))
             .unwrap_or((0, 0, 0));
-        let transferred = (done + self.plan.partial_bytes()).min(total);
-        (self.callbacks.on_progress)(transferred, total, status, retries);
+        let transferred = (done + self.core.plan.partial_bytes()).min(total);
+        (self.core.callbacks.on_progress)(transferred, total, status, retries);
     }
 
     /// 一块已写入本地：记入内存里的断点，到了节拍再落盘。`hashed` 表示这一块收到时记了哈希。
@@ -331,6 +314,7 @@ impl DownloadShared<'_> {
     ) -> Result<(), DownloadError> {
         let snapshot = {
             let mut cp = self
+                .core
                 .checkpoint
                 .lock()
                 .map_err(|e| DownloadError::Sftp(e.to_string()))?;
@@ -339,7 +323,7 @@ impl DownloadShared<'_> {
             cp.downloaded_bytes = total;
             cp.verified_bytes = total;
             cp.all_chunks_verified &= hashed;
-            if !self.saver.claim() {
+            if !self.core.saver.claim() {
                 return Ok(());
             }
             // 复制一份再放锁：写盘要几毫秒到几十毫秒，持着锁的话其他连接记进度、报进度都得等。
@@ -355,7 +339,12 @@ impl DownloadShared<'_> {
         let Some(target) = self.target.lock().map_err(|e| lock_error(&e))?.clone() else {
             return Ok(());
         };
-        let snapshot = self.checkpoint.lock().map_err(|e| lock_error(&e))?.clone();
+        let snapshot = self
+            .core
+            .checkpoint
+            .lock()
+            .map_err(|e| lock_error(&e))?
+            .clone();
         let local = match File::open(&target.write_path) {
             Ok(file) => file,
             // 文件不在（如刚被用户清掉）：没有数据可刷，断点照常保存，续传时会按实际大小校正。
@@ -365,13 +354,6 @@ impl DownloadShared<'_> {
             Err(e) => return Err(DownloadError::LocalIo(e.to_string())),
         };
         persist_progress(&local, &snapshot)
-    }
-
-    fn transferred(&self) -> u64 {
-        self.checkpoint
-            .lock()
-            .map(|cp| cp.downloaded_bytes)
-            .unwrap_or(0)
     }
 }
 
@@ -419,208 +401,131 @@ pub fn download_with_resume(
     strict_chunk_verify: Arc<AtomicBool>,
     aborts: Arc<AbortHandles>,
     checkpoint: Arc<Mutex<DownloadCheckpoint>>,
-    callbacks: DownloadCallbacks,
+    callbacks: TransferCallbacks,
     connections: usize,
 ) -> Result<FinalVerification, DownloadError> {
+    let callbacks: TransferCallbacks = callbacks;
     let shared = DownloadShared {
-        cancel: &cancel_flag,
-        strict: &strict_chunk_verify,
-        checkpoint: &checkpoint,
-        callbacks: &callbacks,
-        aborts: &aborts,
-        plan: TransferPlan::new(),
+        core: Core::new(
+            &cancel_flag,
+            &strict_chunk_verify,
+            &checkpoint,
+            &callbacks,
+            &aborts,
+        ),
         target: Mutex::new(None),
-        exec: ExecGate::default(),
-        clean_run: CleanRun::default(),
         received: ReceivedDigests::default(),
-        verification: VerificationRecord::default(),
-        saver: SavePacer::default(),
     };
-    // 文件大小要连上之后才知道，所以辅助线程先按请求的数量起好；
-    // 它们只在有任务可领时才真正建立连接，小文件不会多出任何连接。
+    let lead = DownloadLead {
+        remote_path,
+        local_path,
+        force_overwrite: &force_overwrite,
+    };
+    // 文件大小要连上之后才知道，所以辅助连接先按请求的数量算；小文件不会真的多出连接。
     let helpers = connections.clamp(1, MAX_CONNECTIONS) - 1;
-
-    thread::scope(|scope| {
-        for index in 1..=helpers {
-            let (config, shared) = (&config, &shared);
-            let spawned = thread::Builder::new()
-                .name(format!("download-conn-{index}"))
-                .spawn_scoped(scope, move || helper_loop(config, shared, index));
-            if let Err(e) = spawned {
-                // 起不了线程只是少一条并行连接，主连接照常下完。
-                log::warn!("cannot start parallel download connection {index}: {e}");
-            }
-        }
-        // 后台盯着卡死的连接；发送端在本作用域结束时被丢弃，它随即退出。
-        let (stop_watch, watch_stopped) = std::sync::mpsc::channel::<()>();
-        {
-            let shared = &shared;
-            scope.spawn(move || watch_for_stalls(&shared.plan, shared.aborts, watch_stopped));
-        }
-        let result = lead_loop(&config, &shared, remote_path, local_path, &force_overwrite);
-        drop(stop_watch);
-        shared.plan.finish();
-        // 无论成败都打断还登记着的连接（成功时主连接已交还连接池、不在其中，剩下的只有辅助连接），
-        // 理由同上传侧：别让卡在死连接上的收尾拖住一个已经完成的任务。
-        aborts.abort_all();
-        if result.is_err() {
-            // 断点是按节拍落盘的，最后不到一个间隔的进度还只在内存里：以错误或取消结束时补写一次，
-            // 用户下次续传才不会白白重传这一小段。写不成不改变本次的结果，只记日志。
-            if let Err(error) = shared.persist_now() {
-                log::warn!("download_final_checkpoint_failed error={error}");
-            }
-        }
-        result.map(|()| shared.verification.outcome())
-    })
+    engine::run(&config, &shared, lead, helpers)
 }
 
-/// 主连接：负责准备、对用户可见的重连提示、最终校验与换成正式文件；传输阶段与辅助连接一样从队列领任务。
-fn lead_loop(
-    config: &ConnectionConfig,
-    shared: &DownloadShared<'_>,
-    remote_path: &str,
-    local_path: &str,
-    force_overwrite: &AtomicBool,
-) -> Result<(), DownloadError> {
-    let (checkpoint, callbacks) = (shared.checkpoint, shared.callbacks);
-    let mut backoff = Backoff::new();
-    let mut session: Option<(SftpSession, u64)> = None;
-    // 第一次连接优先接手预检刚用过的会话，省掉一次完整握手；之后的重连一律新建。
-    let mut first_connect = true;
+/// 主连接每一轮都要用到的请求参数。
+struct DownloadLead<'a> {
+    remote_path: &'a str,
+    local_path: &'a str,
+    force_overwrite: &'a AtomicBool,
+}
 
-    loop {
-        ensure_not_cancelled(shared.cancel, checkpoint)?;
+impl<'a> Direction for DownloadShared<'a> {
+    type Checkpoint = DownloadCheckpoint;
+    type Error = DownloadError;
+    type Lead = DownloadLead<'a>;
+    type Helper = ();
 
-        if session.is_none() {
-            let connected = if std::mem::take(&mut first_connect) {
-                pool::acquire(config)
-            } else {
-                connect_session(config)
-            };
-            match connected {
-                Ok((s, abort_socket)) => session = Some((s, shared.aborts.register(abort_socket))),
-                Err(err) => {
-                    if shared.cancel.load(Ordering::Relaxed) {
-                        return Err(DownloadError::Cancelled);
-                    }
-                    if err.is_permanent() {
-                        log::error!("connect failed permanently, stop retrying: {err}");
-                        return Err(DownloadError::Connect(err));
-                    }
-                    let retry_count = increment_retry_count(checkpoint)?;
-                    let backoff_ms = backoff.next_delay_ms(shared.transferred());
-                    let wait = whole_seconds(backoff_ms);
-                    let message = crate::tr!(
-                        format!("连接失败，{wait} 秒后重试: {err}"),
-                        format!("Connection failed, retrying in {wait} s: {err}")
-                    );
-                    log::warn!("download retry #{retry_count}: {message}");
-                    (callbacks.on_retry)(retry_count, backoff_ms, &message);
-                    sleep_backoff::<DownloadError>(shared.cancel, backoff_ms)?;
-                    continue;
-                }
-            }
-        }
+    const NAME: &'static str = "download";
 
-        let (active_session, connection) = session.as_ref().unwrap();
-        // 传输、校验、换成正式文件放在同一个结果里：校验阶段的网络错误与传输中的一样走下面的
-        // 重试分支，重连后再校验，而不是让一个已经下完的文件以失败告终。
-        let transfer_result = lead_transfer(
-            active_session,
+    fn core(&self) -> &Core<'_, DownloadCheckpoint> {
+        &self.core
+    }
+
+    fn is_permanent(error: &DownloadError) -> bool {
+        is_permanent(error)
+    }
+
+    fn persist_now(&self) -> Result<(), DownloadError> {
+        DownloadShared::persist_now(self)
+    }
+
+    /// 传输、校验、换成正式文件放在同一轮里：校验阶段的网络错误与传输中的一样由骨架重连后再校验，
+    /// 而不是让一个已经下完的文件以失败告终。
+    fn lead_round(
+        &self,
+        session: &SftpSession,
+        connection: u64,
+        lead: &mut DownloadLead<'a>,
+    ) -> Result<Round, DownloadError> {
+        let shared = self;
+        let (checkpoint, callbacks) = (shared.core.checkpoint, shared.core.callbacks);
+        let target = lead_transfer(
+            session,
             shared,
-            remote_path,
-            local_path,
-            force_overwrite,
-            *connection,
-        )
-        .and_then(|target| {
-            // 服务器算不了哈希时，只有「每块都校验过，且一口气传完」才免去把整个文件再读一遍。
-            let may_skip_read_back =
-                should_skip_full_file_hash(shared.strict, checkpoint, target.size)?
-                    && shared.clean_run.is_clean();
+            lead.remote_path,
+            lead.local_path,
+            lead.force_overwrite,
+            connection,
+        )?;
+        // 服务器算不了哈希时，只有「每块都校验过，且一口气传完」才免去把整个文件再读一遍。
+        let may_skip_read_back =
+            should_skip_full_file_hash(shared.core.strict, checkpoint, target.size)?
+                && shared.core.clean_run.is_clean();
+        (callbacks.on_progress)(
+            target.size,
+            target.size,
+            "verifying",
+            current_retry_count(checkpoint),
+        );
+        verify_download_integrity(
+            session,
+            shared,
+            Path::new(&target.write_path),
+            &target.remote_path,
+            target.size,
+            may_skip_read_back,
+        )?;
+        if target.write_path != target.final_local {
             (callbacks.on_progress)(
                 target.size,
                 target.size,
-                "verifying",
+                "committing",
                 current_retry_count(checkpoint),
             );
-            verify_download_integrity(
-                active_session,
-                shared,
-                Path::new(&target.write_path),
-                &target.remote_path,
-                target.size,
-                may_skip_read_back,
-            )?;
-            if target.write_path != target.final_local {
-                (callbacks.on_progress)(
-                    target.size,
-                    target.size,
-                    "committing",
-                    current_retry_count(checkpoint),
-                );
-                promote_local_file(&target.write_path, &target.final_local, target.size)?;
-            }
-            Ok(target.size)
-        });
-
-        match transfer_result {
-            Ok(remote_size) => {
-                let retry_count = current_retry_count(checkpoint);
-                {
-                    let mut cp = checkpoint
-                        .lock()
-                        .map_err(|e| DownloadError::Sftp(e.to_string()))?;
-                    cp.downloaded_bytes = remote_size;
-                    cp.status = CheckpointStatus::Completed;
-                }
-                (callbacks.on_progress)(remote_size, remote_size, "completed", retry_count);
-                // 会话还完好：留给紧接着的下一步（批量中的下一个文件）复用。
-                if let Some((session, abort_id)) = session.take() {
-                    if let Some(abort) = shared.aborts.remove(abort_id) {
-                        pool::release(config, session, abort);
-                    }
-                }
-                return Ok(());
-            }
-            Err(DownloadError::Cancelled) => {
-                checkpoint
-                    .lock()
-                    .map_err(|e| DownloadError::Sftp(e.to_string()))?
-                    .status = CheckpointStatus::Failed;
-                return Err(DownloadError::Cancelled);
-            }
-            Err(err) => {
-                if shared.cancel.load(Ordering::Relaxed) {
-                    return Err(DownloadError::Cancelled);
-                }
-                if is_permanent(&err) {
-                    checkpoint
-                        .lock()
-                        .map_err(|e| DownloadError::Sftp(e.to_string()))?
-                        .status = CheckpointStatus::Failed;
-                    return Err(err);
-                }
-                let retry_count = increment_retry_count(checkpoint)?;
-                shared.clean_run.interrupt();
-                if let Some((failed_session, abort_id)) = session.take() {
-                    // 先打断再丢弃：会话析构时还要向服务器道别，在一条死连接上会空等一次超时。
-                    shared.aborts.abort(abort_id);
-                    hurry_failed_session(&failed_session);
-                    drop(failed_session);
-                    shared.aborts.remove(abort_id);
-                }
-                let backoff_ms = backoff.next_delay_ms(shared.transferred());
-                let wait = whole_seconds(backoff_ms);
-                let message = crate::tr!(
-                    format!("传输中断（{err}），{wait} 秒后重连续传"),
-                    format!("Transfer interrupted ({err}), reconnecting to resume in {wait} s")
-                );
-                log::warn!("download retry #{retry_count}: {message}");
-                (callbacks.on_retry)(retry_count, backoff_ms, &message);
-                sleep_backoff::<DownloadError>(shared.cancel, backoff_ms)?;
-            }
+            promote_local_file(&target.write_path, &target.final_local, target.size)?;
         }
+
+        let retry_count = current_retry_count(checkpoint);
+        {
+            let mut cp = checkpoint
+                .lock()
+                .map_err(|e| DownloadError::Sftp(e.to_string()))?;
+            cp.downloaded_bytes = target.size;
+            cp.status = CheckpointStatus::Completed;
+        }
+        (callbacks.on_progress)(target.size, target.size, "completed", retry_count);
+        Ok(Round::Done)
+    }
+
+    fn ready_for_helpers(&self) -> bool {
+        self.target.lock().is_ok_and(|target| target.is_some())
+    }
+
+    fn helper_round(
+        &self,
+        session: &SftpSession,
+        connection: u64,
+        _helper: &mut (),
+    ) -> Result<(), DownloadError> {
+        let Some(target) = self.target.lock().ok().and_then(|target| target.clone()) else {
+            return Ok(());
+        };
+        let sftp = session.sftp().map_err(DownloadError::SftpProtocol)?;
+        pump_pieces(session, sftp, &target, self, connection)
     }
 }
 
@@ -668,7 +573,7 @@ fn lead_transfer(
     // 通道归会话所有，后面的校验、替换接着用它，不在这里关。
     let sftp = session.sftp().map_err(DownloadError::SftpProtocol)?;
     // 出错时先打断连接：调用方随后丢弃会话（连同通道），它们的析构才不会在一条死连接上空等。
-    let teardown = AbortUnlessDone::new(shared.aborts, session, connection);
+    let teardown = AbortUnlessDone::new(shared.core.aborts, session, connection);
     let lock_target = || {
         shared
             .target
@@ -693,7 +598,7 @@ fn lead_transfer(
     };
 
     pump_pieces(session, sftp, &target, shared, connection)?;
-    if let Some(fatal) = shared.plan.take_fatal() {
+    if let Some(fatal) = shared.core.plan.take_fatal() {
         return Err(fatal);
     }
     // 全部数据已写完：校验和换成正式文件之前，把数据和断点都落盘。
@@ -713,6 +618,7 @@ fn lead_transfer(
         .stat(Path::new(&target.remote_path))
         .map_err(DownloadError::SftpProtocol)?;
     let cp = shared
+        .core
         .checkpoint
         .lock()
         .map_err(|e| DownloadError::Sftp(e.to_string()))?;
@@ -739,7 +645,7 @@ fn prepare_download(
     local_path: &str,
     force_overwrite: &AtomicBool,
 ) -> Result<DownloadTarget, DownloadError> {
-    let checkpoint = shared.checkpoint;
+    let checkpoint = shared.core.checkpoint;
     let lock = || {
         checkpoint
             .lock()
@@ -807,9 +713,14 @@ fn prepare_download(
     done.truncate(local_size.unwrap_or(0));
 
     let fresh = done.is_empty();
-    shared.clean_run.begin(fresh);
+    shared.core.clean_run.begin(fresh);
     // 比对旧版本要让服务器算每一块的哈希，只开放 SFTP 的服务器做不了，不必去试。
-    if fresh && staged && !force && remote_size >= DELTA_MIN_BYTES && shared.exec.allowed(session) {
+    if fresh
+        && staged
+        && !force
+        && remote_size >= DELTA_MIN_BYTES
+        && shared.core.exec.allowed(session)
+    {
         done = seed_from_existing_local(
             session,
             shared,
@@ -858,9 +769,9 @@ fn prepare_download(
     // 小文件只用主连接：辅助连接看到没有任务（或任务很快被领完）就不会建立连接。
     let gaps = done.gaps(remote_size);
     if effective_connections(MAX_CONNECTIONS, remote_size) == 1 {
-        shared.plan.start_exclusive(&gaps);
+        shared.core.plan.start_exclusive(&gaps);
     } else {
-        shared.plan.start(&gaps);
+        shared.core.plan.start(&gaps);
     }
     shared.report("downloading");
     Ok(DownloadTarget {
@@ -884,7 +795,7 @@ fn seed_from_existing_local(
 ) -> RangeSet {
     use crate::activity::{format_bytes, info, Category};
     let nothing = RangeSet::default();
-    let on_activity = &shared.callbacks.on_activity;
+    let on_activity = &shared.core.callbacks.on_activity;
     let Some(existing_size) = fs::metadata(final_local)
         .ok()
         .filter(|meta| meta.is_file())
@@ -908,9 +819,13 @@ fn seed_from_existing_local(
         ),
     );
     // 先问服务器：它算不了哈希的话就不必白白复制一份本地文件。
-    let Some(remote_hashes) =
-        remote_block_hashes(session, remote_path, blocks, shared.cancel, on_activity)
-    else {
+    let Some(remote_hashes) = remote_block_hashes(
+        session,
+        remote_path,
+        blocks,
+        shared.core.cancel,
+        on_activity,
+    ) else {
         return nothing;
     };
     if fs::copy(final_local, write_path).is_err() {
@@ -929,7 +844,8 @@ fn seed_from_existing_local(
     let mut buffer = vec![0_u8; CHUNK_SIZE as usize];
     let mut same = RangeSet::default();
     for (index, remote_hash) in remote_hashes.iter().enumerate() {
-        if shared.cancel.load(Ordering::Relaxed) || local_file.read_exact(&mut buffer).is_err() {
+        if shared.core.cancel.load(Ordering::Relaxed) || local_file.read_exact(&mut buffer).is_err()
+        {
             return nothing;
         }
         on_activity();
@@ -964,10 +880,11 @@ fn verify_resume_boundaries(
     write_path: &Path,
     done: &RangeSet,
 ) -> Result<(), DownloadError> {
-    let on_activity = &shared.callbacks.on_activity;
+    let on_activity = &shared.core.callbacks.on_activity;
     let mut remote_file = open_remote_for_download(sftp, remote_path)?;
     // 优先让服务器自己算这一块的哈希；走不通再把这一块读回来。
     let mut hasher = shared
+        .core
         .exec
         .allowed(session)
         .then(|| BlockHasher::start(session, remote_path))
@@ -980,7 +897,7 @@ fn verify_resume_boundaries(
         on_activity();
         let hashed = hasher
             .as_mut()
-            .map(|active| active.hash(start, len, shared.cancel));
+            .map(|active| active.hash(start, len, shared.core.cancel));
         let remote_hash = match hashed {
             Some(Ok(hash)) => hash,
             other => {
@@ -1023,17 +940,17 @@ fn pump_pieces(
     let mut remote_position: Option<u64> = None;
     let mut chunk_buffer = vec![0_u8; CHUNK_SIZE as usize];
     // 在文件句柄之后声明，出错时先于它们执行（见 AbortUnlessDone）。
-    let teardown = AbortUnlessDone::new(shared.aborts, session, connection);
+    let teardown = AbortUnlessDone::new(shared.core.aborts, session, connection);
     let mut idle_since: Option<Instant> = None;
 
     loop {
-        if shared.cancel.load(Ordering::Relaxed) {
+        if shared.core.cancel.load(Ordering::Relaxed) {
             return Err(DownloadError::Cancelled);
         }
         // 空等了一阵之后、要接新任务或收尾之前，先确认这条连接还通（原因见 is_responsive）。
         // 不探的话，最后一段任务会被一条条早已卡死的空闲连接轮流抢走，每条各白等一次操作超时。
         if idle_since.is_some_and(|since| since.elapsed() >= IDLE_PROBE_AFTER)
-            && shared.plan.status() != PlanStatus::Wait
+            && shared.core.plan.status() != PlanStatus::Wait
         {
             if !is_responsive(session) {
                 return Err(DownloadError::Sftp(
@@ -1046,7 +963,7 @@ fn pump_pieces(
             }
             idle_since = None;
         }
-        let mut piece = match shared.plan.claim(connection) {
+        let mut piece = match shared.core.plan.claim(connection) {
             Claim::Piece(piece) => piece,
             Claim::Wait => {
                 idle_since.get_or_insert_with(Instant::now);
@@ -1071,7 +988,7 @@ fn pump_pieces(
         let (remote, local) = (remote_file.as_mut().unwrap(), local_file.as_mut().unwrap());
 
         while piece.next < piece.end {
-            if shared.cancel.load(Ordering::Relaxed) {
+            if shared.core.cancel.load(Ordering::Relaxed) {
                 return Err(DownloadError::Cancelled);
             }
             let offset = piece.next;
@@ -1092,7 +1009,7 @@ fn pump_pieces(
             write_local_chunk(local, offset, chunk)?;
 
             // 可靠模式：记下这一块收到时的哈希，传完后用来证明本地文件（见 ReceivedDigests）。
-            let hashed = shared.strict.load(Ordering::Relaxed);
+            let hashed = shared.core.strict.load(Ordering::Relaxed);
             if hashed {
                 shared.received.record(offset, chunk);
             }
@@ -1100,59 +1017,6 @@ fn pump_pieces(
             shared.complete_block(offset, chunk_len as u64, hashed, local)?;
             piece.advance(chunk_len as u64);
             shared.report("downloading");
-        }
-    }
-}
-
-/// 辅助连接：只在有任务可领时才建立连接，默默地传、默默地重连；它的失败不打扰用户
-/// （主连接还在工作，进度仍在前进），只有「重连也不会好」的错误才交给主连接上报。
-fn helper_loop(config: &ConnectionConfig, shared: &DownloadShared<'_>, index: usize) {
-    let mut backoff = Backoff::new();
-    loop {
-        if shared.cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        match shared.plan.status() {
-            PlanStatus::Done => return,
-            PlanStatus::Wait => {
-                thread::sleep(PLAN_POLL);
-                continue;
-            }
-            PlanStatus::Work => {}
-        }
-        let Some(target) = shared.target.lock().ok().and_then(|target| target.clone()) else {
-            return;
-        };
-
-        let result = connect_session(config)
-            .map_err(DownloadError::Connect)
-            .and_then(|(session, abort)| {
-                let abort_id = shared.aborts.register(abort);
-                let result = session
-                    .sftp()
-                    .map_err(DownloadError::SftpProtocol)
-                    .and_then(|sftp| pump_pieces(&session, sftp, &target, shared, abort_id));
-                shared.aborts.remove(abort_id);
-                result
-            });
-        match result {
-            Ok(()) | Err(DownloadError::Cancelled) => return,
-            Err(err) if is_permanent(&err) => {
-                log::error!("parallel download connection {index} failed permanently: {err}");
-                // 连不上只是少一条并行连接；传输过程中的永久错误对整个任务成立，交给主连接上报。
-                if !matches!(err, DownloadError::Connect(_)) {
-                    shared.plan.fail(err);
-                }
-                return;
-            }
-            Err(err) => {
-                let delay = backoff.next_delay_ms(shared.transferred());
-                shared.clean_run.interrupt();
-                log::warn!("parallel download connection {index} interrupted ({err}), retrying in {delay}ms");
-                if sleep_backoff::<DownloadError>(shared.cancel, delay).is_err() {
-                    return;
-                }
-            }
         }
     }
 }
@@ -1263,10 +1127,11 @@ fn verify_download_integrity(
     remote_size: u64,
     may_skip_read_back: bool,
 ) -> Result<u32, DownloadError> {
-    let (cancel_flag, checkpoint) = (shared.cancel, shared.checkpoint);
+    let (cancel_flag, checkpoint) = (shared.core.cancel, shared.core.checkpoint);
     ensure_not_cancelled(cancel_flag, checkpoint)?;
     // 先让服务器开始算，本机同时算自己的那一份：两边各要读一遍整个文件，同时进行只花较长的那一个的时间。
     let pending = shared
+        .core
         .exec
         .allowed(session)
         .then(|| start_remote_file_sha256(session, remote_path, remote_size))
@@ -1281,7 +1146,7 @@ fn verify_download_integrity(
             local_path,
             remote_size,
             cancel_flag,
-            &shared.callbacks.on_activity,
+            &shared.core.callbacks.on_activity,
         )?;
         log::info!(
             "final_hash_local_proof bytes={remote_size} server_hash={server_hash} result={proof:?}"
@@ -1344,7 +1209,7 @@ fn verify_download_integrity(
         return Err(discard_corrupt_download(local_path, checkpoint));
     }
     log::info!("download sha256 verified for {remote_path}");
-    shared.verification.whole_file_hash_matched();
+    shared.core.verification.whole_file_hash_matched();
     Ok(current_retry_count(checkpoint))
 }
 

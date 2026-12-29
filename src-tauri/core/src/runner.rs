@@ -17,8 +17,8 @@ use crate::report::{
 };
 use crate::resume::keep_checkpoint_if_resumable;
 use crate::sftp::{
-    self, AbortHandles, ConnectionConfig, DownloadCallbacks, DownloadError, FinalVerification,
-    TransferFailure, UploadCallbacks, UploadError,
+    self, AbortHandles, ConnectionConfig, DownloadError, FinalVerification, TransferCallbacks,
+    TransferFailure, UploadError,
 };
 use crate::stall::{spawn_stall_watchdog, ProgressHeartbeat};
 use crate::{activity, power, staging_cleanup, tr};
@@ -218,7 +218,7 @@ impl Direction for Upload {
             strict,
             controls.aborts.clone(),
             checkpoint,
-            UploadCallbacks {
+            TransferCallbacks {
                 on_progress: callbacks.on_progress,
                 on_retry: callbacks.on_retry,
                 on_activity: callbacks.on_activity,
@@ -295,7 +295,7 @@ impl Direction for Download {
             strict,
             controls.aborts.clone(),
             checkpoint,
-            DownloadCallbacks {
+            TransferCallbacks {
                 on_progress: callbacks.on_progress,
                 on_retry: callbacks.on_retry,
                 on_activity: callbacks.on_activity,

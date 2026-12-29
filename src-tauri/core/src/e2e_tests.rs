@@ -10,8 +10,8 @@ use crate::checkpoint::{AuthKind, CheckpointStatus, UploadCheckpoint};
 use crate::download_checkpoint::DownloadCheckpoint;
 use crate::sftp::{
     download_with_resume, local_sha256, remote_free_bytes, remote_sha256, upload_with_resume,
-    AbortHandles, AuthMethod, ConnectionConfig, DownloadCallbacks, DownloadError,
-    FinalVerification, UploadCallbacks, UploadError,
+    AbortHandles, AuthMethod, ConnectionConfig, DownloadError, FinalVerification,
+    TransferCallbacks, UploadError,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -120,10 +120,10 @@ struct Run {
     first_offset: Arc<AtomicU64>,
 }
 
-fn upload_callbacks(cancel_at: Option<(u64, Arc<AtomicBool>)>) -> (UploadCallbacks, Run) {
+fn upload_callbacks(cancel_at: Option<(u64, Arc<AtomicBool>)>) -> (TransferCallbacks, Run) {
     let first_offset = Arc::new(AtomicU64::new(u64::MAX));
     let first = first_offset.clone();
-    let callbacks = UploadCallbacks {
+    let callbacks = TransferCallbacks {
         on_progress: Box::new(move |done, _total, _status, _retries| {
             let _ = first.compare_exchange(u64::MAX, done, Ordering::Relaxed, Ordering::Relaxed);
             if let Some((at, flag)) = &cancel_at {
@@ -316,7 +316,7 @@ fn download(
     let flag = cancel.clone();
     let first_offset = Arc::new(AtomicU64::new(u64::MAX));
     let first = first_offset.clone();
-    let callbacks = DownloadCallbacks {
+    let callbacks = TransferCallbacks {
         on_progress: Box::new(move |done, _total, _status, _retries| {
             let _ = first.compare_exchange(u64::MAX, done, Ordering::Relaxed, Ordering::Relaxed);
             if cancel_at.is_some_and(|at| done >= at) {
@@ -1076,7 +1076,7 @@ fn observing_upload(
     let statuses = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = statuses.clone();
     let fired = AtomicBool::new(false);
-    let callbacks = UploadCallbacks {
+    let callbacks = TransferCallbacks {
         on_progress: Box::new(move |done, _total, status, _retries| {
             let mut seen = seen.lock().unwrap();
             if seen.last().map(String::as_str) != Some(status) {
@@ -1455,7 +1455,7 @@ fn e2e_upload_stops_when_the_server_disk_is_full() {
         Arc::new(AtomicBool::new(false)),
         Arc::new(AbortHandles::default()),
         cp.clone(),
-        UploadCallbacks {
+        TransferCallbacks {
             on_progress: Box::new(|_, _, _, _| {}),
             on_retry: Box::new(move |count, _, _| {
                 if count >= RETRIES_BEFORE_GIVING_UP {
@@ -1855,7 +1855,7 @@ fn parallel_upload(
     let watched = aborts.clone();
     let peak = Arc::new(AtomicU64::new(0));
     let peak_seen = peak.clone();
-    let callbacks = UploadCallbacks {
+    let callbacks = TransferCallbacks {
         on_progress: Box::new(move |done, _total, _status, _retries| {
             peak_seen.fetch_max(watched.count() as u64, Ordering::Relaxed);
             if cancel_at.is_some_and(|at| done >= at) {
@@ -1972,7 +1972,7 @@ fn e2e_parallel_download_and_resume() {
     let run = |cancel_at: Option<u64>| {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
-        let callbacks = DownloadCallbacks {
+        let callbacks = TransferCallbacks {
             on_progress: Box::new(move |done, _total, _status, _retries| {
                 if cancel_at.is_some_and(|at| done >= at) {
                     flag.store(true, Ordering::Relaxed);
@@ -2103,7 +2103,7 @@ fn e2e_upload_sends_only_changed_blocks() {
             Arc::new(AtomicBool::new(true)),
             Arc::new(AbortHandles::default()),
             cp.clone(),
-            UploadCallbacks {
+            TransferCallbacks {
                 on_progress,
                 on_retry: Box::new(|_, _, _| {}),
                 on_activity: Box::new(|| {}),
@@ -2154,7 +2154,7 @@ fn e2e_download_fetches_only_changed_blocks() {
             Arc::new(AtomicBool::new(true)),
             Arc::new(AbortHandles::default()),
             cp.clone(),
-            DownloadCallbacks {
+            TransferCallbacks {
                 on_progress,
                 on_retry: Box::new(|_, _, _| {}),
                 on_activity: Box::new(|| {}),

@@ -24,6 +24,10 @@ const BACKOFF_POLL_MS: u64 = 200;
 /// 方向相关的错误构造：协议和读写错误保留类型，文案仍由各方向的 Display 决定。
 pub trait TransferError {
     fn cancelled() -> Self;
+    fn is_cancelled(&self) -> bool;
+    /// 建立连接阶段的失败（区别于连接建立之后传输中的失败）。
+    fn connect(error: super::client::ConnectError) -> Self;
+    fn is_connect(&self) -> bool;
     fn sftp(detail: String) -> Self;
     fn protocol(error: ssh2::Error) -> Self;
     fn remote_io(error: std::io::Error) -> Self;
@@ -465,6 +469,15 @@ mod tests {
         impl TransferError for E {
             fn cancelled() -> Self {
                 E("cancelled")
+            }
+            fn is_cancelled(&self) -> bool {
+                self.0 == "cancelled"
+            }
+            fn connect(_: crate::sftp::ConnectError) -> Self {
+                E("connect")
+            }
+            fn is_connect(&self) -> bool {
+                self.0 == "connect"
             }
             fn sftp(_: String) -> Self {
                 E("sftp")
