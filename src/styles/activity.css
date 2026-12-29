@@ -1,0 +1,144 @@
+/* ───────── 日志 ───────── */
+
+.header-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 历史页标题栏右侧的操作反馈：占满剩余宽度并靠右，长消息在两行内截断而不是把标题挤走。 */
+#page-history .header-tools {
+  flex: 1;
+  min-width: 0;
+}
+
+#historyStatus {
+  text-align: right;
+}
+
+.nav-badge-error {
+  background: var(--danger-fill);
+}
+
+.logs-layout {
+  flex-direction: column;
+  gap: 8px;
+  position: relative;
+  display: flex;
+  overflow: hidden;
+}
+
+.log-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  /* 纵向 flex：空状态靠 margin: auto 居中；日志行各占自己的高度。 */
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-l);
+  background: var(--bg-elevated);
+  font-size: 12.5px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.log-row {
+  flex: none;
+  display: grid;
+  /* 分类列按最长的英文分类（Verification）留宽；中文分类都是两个字，单独收窄，免得留白挤压正文 */
+  grid-template-columns: 58px 8px 72px minmax(0, 1fr);
+  /* 时间、分类的字号比正文小：按基线对齐，三列的首行才落在同一条线上 */
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--radius-s);
+}
+
+:lang(zh) .log-row {
+  grid-template-columns: 58px 8px 30px minmax(0, 1fr);
+}
+
+.log-row:hover {
+  background: var(--bg-hover);
+}
+
+/* 警告和错误整行铺一层底色：几百行里往下扫，靠色块就能找到出问题的地方，不必逐行读圆点。 */
+.log-row.warn {
+  background: var(--warn-soft);
+}
+
+.log-row.error {
+  background: var(--danger-soft);
+}
+
+.log-time {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.log-level {
+  width: 7px;
+  height: 7px;
+  /* 圆点没有文字，基线对齐时取它的下边缘；上移一点让它落在首行小写字母的中部 */
+  transform: translateY(-1.5px);
+  border-radius: 50%;
+  background: var(--text-tertiary);
+}
+
+.log-row.success .log-level {
+  background: var(--ok);
+}
+
+.log-row.warn .log-level {
+  background: var(--warn);
+}
+
+.log-row.error .log-level {
+  background: var(--danger);
+}
+
+.log-category {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.log-row.warn .log-category {
+  color: var(--warn-text);
+}
+
+.log-row.error .log-category {
+  color: var(--danger-text);
+}
+
+/* 正文一律用主文字色：整行已有底色标出级别，长段的棕色、红色文字反而不好读。 */
+.log-message {
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.log-jump {
+  position: absolute;
+  left: 50%;
+  bottom: 30px;
+  transform: translateX(-50%);
+  padding: 5px 14px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--action-fill);
+  color: #fff;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: var(--shadow-modal);
+  cursor: default;
+}

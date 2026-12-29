@@ -1,0 +1,222 @@
+/* ───────── 历史 ───────── */
+
+.history-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  overflow: hidden;
+}
+
+.history-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.history-section-grow {
+  flex: 1;
+}
+
+.history-section h2 {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+}
+
+/* 每个任务一份断点之后，未完成的传输不再最多两条：超过三条左右时在自己的区域内滚动，
+   不把下面的历史记录挤出窗口（窗口最小高度只有 630px）。 */
+.pending-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 34vh;
+  overflow-y: auto;
+}
+
+.pending-list .pending-item {
+  flex-shrink: 0;
+}
+
+.pending-item {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-l);
+  background: var(--bg-elevated);
+}
+
+.pending-item .entry-icon {
+  grid-row: span 2;
+}
+
+.pending-progress {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.pending-track {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--map-pending);
+  overflow: hidden;
+}
+
+.pending-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--map-resumed);
+}
+
+.pending-actions {
+  grid-row: span 2;
+  display: flex;
+  gap: 6px;
+}
+
+.entry-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-m);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.entry-icon.is-download {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.entry-main {
+  min-width: 0;
+}
+
+.entry-title {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 无法复用的批量记录：占住按钮的位置，说明原因而不是让按钮凭空消失。 */
+.entry-note {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.entry-meta {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  /* 纵向 flex：没有记录时空状态靠 margin: auto 在列表里居中，与服务器列表一致。 */
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-l);
+}
+
+.history-row {
+  position: relative;
+  flex: none;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.history-row:last-child {
+  border-bottom: 0;
+}
+
+.history-row:hover {
+  background: var(--bg-hover);
+}
+
+/*
+ * 「复用」按钮（或「无法复用」说明）只在悬停时浮在行尾、盖住状态标签，平时不占宽度：
+ * 占位隐藏会让说明文字（大小、重连次数）无谓地被截断。
+ */
+.history-row .btn,
+.history-row .entry-note {
+  position: absolute;
+  right: 14px;
+  top: 50%;
+  transform: translateY(-50%);
+  /* 用透明而不是 visibility: hidden：后者会让按钮无法获得焦点，键盘用户永远 Tab 不到它，
+     下面的 :focus-visible 规则也就永远不会生效。透明时关掉鼠标事件，避免挡住下面的状态标签。 */
+  opacity: 0;
+  pointer-events: none;
+}
+
+.history-row .entry-note {
+  padding: 4px 8px;
+  border-radius: var(--radius-s);
+  background: var(--bg-hover);
+}
+
+.history-row:hover .btn,
+.history-row:hover .entry-note,
+.history-row .btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* 按钮背景是半透明的，叠在状态标签上会两段文字重影：悬停（或键盘聚焦按钮）时让出位置 */
+.history-row:hover .status-chip,
+.history-row:has(.btn:focus-visible) .status-chip {
+  visibility: hidden;
+}
+
+.status-chip {
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.status-chip.completed {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.status-chip.failed {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+/* 批量里部分文件成功：和全部失败区分开，一眼看出「大部分送到了」。 */
+.status-chip.partial {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.status-chip.cancelled {
+  background: var(--btn-secondary-bg);
+  color: var(--text-secondary);
+}
+.history-filters { display:flex; gap:10px; margin-bottom:12px; }
+.history-filters input { flex:1; min-width:0; }
+.history-filters select { width:auto; }

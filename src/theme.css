@@ -27,7 +27,10 @@
   --text-tertiary: #68686e;
 
   /* 动作色使用稳定的实色，确保所有按钮白字的背景对比度一致。 */
-  --brand-gradient: #0964cb;
+  --action-fill: #0964cb;
+  --danger-fill: #bd2a24;
+  --badge-warning: #905000;
+  --drop-border: #a6b9d1;
   --shadow-primary: 0 1px 2px rgba(10, 97, 216, 0.28);
   --accent: #0a6cde;
   --accent-hover: #0b78f0;
@@ -35,10 +38,10 @@
   --accent-text: #0a5bbd;
   --ok: #28a745;
   --ok-soft: rgba(40, 167, 69, 0.12);
-  --ok-text: #1d7a35;
+  --ok-text: #17692f;
   --warn: #f29100;
   --warn-soft: rgba(242, 145, 0, 0.13);
-  --warn-text: #995c00;
+  --warn-text: #854c00;
   --danger: #e0352b;
   --danger-soft: rgba(224, 53, 43, 0.1);
   --danger-text: #b3261e;
@@ -84,7 +87,10 @@
   --text-secondary: #c7c7cc;
   --text-tertiary: #a0a0a6;
 
-  --brand-gradient: #176bce;
+  --action-fill: #1665bf;
+  --danger-fill: #c0322c;
+  --badge-warning: #915500;
+  --drop-border: #586b86;
   --shadow-primary: 0 1px 2px rgba(0, 0, 0, 0.4);
   --accent: #2f8cff;
   --accent-hover: #4d9dff;

@@ -1,0 +1,25 @@
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+.page-header, .header-tools, .editor-actions { flex-wrap:wrap; }
+@media (max-width: 860px) {
+  .app-shell { grid-template-columns:160px minmax(0,1fr); }
+  .page-body, .page-header, .page-footer { padding-inline: 18px; }
+  .form-grid { gap: 9px 10px; }
+  .editor-actions { gap: 6px; }
+  .editor-actions .btn { padding-inline: 10px; }
+  .server-editor .hint, .remember-row { padding-left:0; }
+  .connection-status { padding-left: 0; }
+  .run-head { flex-wrap:wrap; }
+  .remote-browse-toolbar { flex-wrap:wrap; }
+}
+@media (max-height: 680px) {
+  .page-header { padding-top:16px; padding-bottom:12px; }
+  .page-body { padding-top:12px; padding-bottom:12px; }
+  #composeView { gap: 14px; }
+}

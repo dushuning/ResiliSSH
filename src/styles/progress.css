@@ -1,0 +1,406 @@
+/* ───────── 传输：进行中视图 ───────── */
+
+.progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+}
+
+.run-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.run-summary {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.run-summary .icon {
+  color: var(--text-tertiary);
+}
+
+/* 窄窗口加上批量进度标签后这一行很挤：文件名优先保住，让目标路径先省略。 */
+.run-summary strong {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.run-summary .run-target {
+  flex: 1 1 0;
+  min-width: 0;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.queue-chip {
+  flex: none;
+  padding: 3px 9px;
+  border-radius: 11px;
+  background: var(--btn-secondary-bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.badge {
+  flex: none;
+  padding: 3px 10px;
+  border-radius: 11px;
+  background: var(--btn-secondary-bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.badge.uploading {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.badge.verifying {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.badge.retrying,
+.badge.stalled {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+/* 连接、重连、无响应时徽章前有一个呼吸的圆点：说明应用仍在处理，而不是停在了一个出错的状态上。 */
+.badge.retrying::before,
+.badge.stalled::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin: 0 6px 1px 0;
+  border-radius: 50%;
+  background: var(--warn);
+  animation: live-pulse 1.6s ease-in-out infinite;
+}
+
+.map-frame {
+  flex: 1;
+  min-height: 150px;
+  padding: 14px;
+  border-radius: var(--radius-l);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.block-map {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.map-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* 占位但不可见，见 syncMapLegend。 */
+.map-legend .is-reserved {
+  visibility: hidden;
+}
+
+.swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 2.5px;
+}
+
+.swatch-resumed {
+  background: var(--map-resumed);
+}
+
+.swatch-done {
+  background: var(--map-done);
+}
+
+/* 可靠模式下已传即已校验，图例颜色与地图一致切到绿色系 */
+.map-legend.per-block .swatch-done {
+  background: var(--map-verified);
+}
+
+.map-legend.per-block .swatch-resumed {
+  background: var(--map-resumed-verified);
+}
+
+/* 与地图一致：当前块是描边而不是实心，避免与「之前已续传」的浅色实心混淆 */
+.swatch-active {
+  box-shadow: inset 0 0 0 2px var(--map-active);
+  animation: live-pulse 1.2s ease-in-out infinite;
+}
+
+.swatch-pending {
+  background: var(--map-pending);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.swatch-retry {
+  background: var(--map-retry);
+  border-radius: 50%;
+}
+
+.map-caption {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.run-stats {
+  display: flex;
+  align-items: flex-end;
+  gap: 18px;
+}
+
+.run-percent {
+  font-size: 40px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-wrap.stalled .run-percent,
+.progress-wrap.retrying .run-percent {
+  color: var(--warn-text);
+}
+
+.run-stats-side {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  padding-bottom: 2px;
+}
+
+/* 这两行固定各占一行：重连时文案变长也只是省略，不能换行把上面的地图挤矮。 */
+.progress-detail,
+.progress-speed-line {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.progress-detail {
+  color: var(--text-secondary);
+}
+
+.progress-speed-line {
+  font-weight: 600;
+}
+
+/* 重连 / 无响应：这一行此刻说的是「出了什么事、正在怎么处理」，保持与速度同样的字重，只换成提醒色。 */
+.progress-speed-line.stale {
+  color: var(--warn-text);
+}
+
+/* ───────── 传输：结果视图 ───────── */
+
+.result-card {
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 440px;
+  text-align: center;
+}
+
+.result-icon {
+  display: grid;
+  place-items: center;
+  width: 60px;
+  height: 60px;
+  margin-bottom: 6px;
+  border-radius: 50%;
+}
+
+.result-card.ok .result-icon {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.result-card.error .result-icon {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.result-card.warn .result-icon {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.result-files {
+  width: min(520px, 100%);
+  max-height: 150px;
+  overflow: auto;
+  margin: 14px 0 0;
+  padding: 4px 0;
+  list-style: none;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-m);
+  text-align: left;
+}
+
+.result-files li {
+  display: grid;
+  grid-template-columns: 16px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  font-size: 12.5px;
+}
+
+.result-files .file-mark {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+}
+
+.result-files .done .file-mark {
+  background: var(--ok);
+}
+
+.result-files .failed .file-mark {
+  background: var(--danger);
+}
+
+.result-files .cancelled .file-mark {
+  background: var(--warn);
+}
+
+.result-files .file-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.result-files .file-status {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  max-width: 220px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.result-command {
+  width: min(520px, 100%);
+  margin-top: 14px;
+  text-align: left;
+}
+
+.result-command-line {
+  margin-bottom: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.result-command-output {
+  max-height: 120px;
+  overflow: auto;
+  padding: 8px 12px;
+  border: 1px solid var(--console-border);
+  border-radius: var(--radius-m);
+  background: var(--console-bg);
+  color: var(--console-text);
+}
+
+.result-card.paused .result-icon {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.result-title {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.result-subtitle {
+  color: var(--text-secondary);
+  white-space: pre-line;
+  /* 长路径没有空格，要允许在任意处断开；但不能用 break-all，那样普通单词也会被拦腰截断。 */
+  overflow-wrap: anywhere;
+}
+
+.verify-summary {
+  padding: 4px 12px;
+  border-radius: 12px;
+  background: var(--ok-soft);
+  color: var(--ok-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.result-receipt {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.result-stats {
+  display: grid;
+  grid-template-columns: repeat(3, auto);
+  gap: 4px 28px;
+  margin: 14px 0 0;
+}
+
+.result-stats div {
+  display: flex;
+  flex-direction: column-reverse;
+}
+
+.result-stats dt {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.result-stats dd {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+/* 阶段是主信息，块图保留为按需展开的技术细节。 */
+.task-stages { display:flex; flex-wrap:wrap; gap:8px 18px; list-style:none; padding:0; margin:16px 0 8px; color:var(--text-secondary); }
+.task-stages .current { color:var(--accent-text); font-weight:600; }
+.task-stage-note { color:var(--text-secondary); font-size:13px; line-height:1.6; margin:0 0 14px; }
+.block-details summary { cursor:pointer; color:var(--text-secondary); padding:8px 0; }
+.block-details .map-frame { min-height:120px; height:160px; }

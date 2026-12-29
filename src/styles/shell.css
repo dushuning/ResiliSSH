@@ -1,0 +1,285 @@
+/* ResiliSSH 界面：侧边栏 + 单屏页面。颜色、圆角等只引用 theme.css 中的变量。 */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  background: var(--bg-window);
+  -webkit-font-smoothing: antialiased;
+  /* 桌面应用里随手拖选到界面文字很突兀，只在输入框和明确可复制的地方允许选择 */
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#app {
+  height: 100%;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.icon {
+  flex: none;
+  display: block;
+}
+
+code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+h1,
+h2 {
+  margin: 0;
+}
+
+/* ───────── 外壳 ───────── */
+
+.app-shell {
+  display: grid;
+  grid-template-columns: var(--sidebar-width) 1fr;
+  height: 100%;
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  padding: 0 10px;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border-subtle);
+  min-height: 0;
+}
+
+/* 给 macOS 红绿灯按钮留位置（窗口使用 Overlay 标题栏） */
+.sidebar-titlebar {
+  height: 40px;
+  flex: none;
+}
+
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 2px 8px 16px;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.sidebar-logo {
+  border-radius: 6px;
+}
+
+.sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-weight: 500;
+  text-align: left;
+  cursor: default;
+}
+
+.nav-item:hover {
+  background: var(--bg-hover);
+}
+
+.nav-item.active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.nav-item.active .icon {
+  color: var(--accent);
+}
+
+.nav-label {
+  flex: 1;
+}
+
+.nav-count {
+  color: var(--text-tertiary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--badge-warning);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+}
+
+.nav-live {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: live-pulse 1.6s ease-in-out infinite;
+}
+
+.nav-live.is-waiting {
+  background: var(--warn);
+}
+
+@keyframes live-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.sidebar-fill {
+  flex: 1;
+}
+
+.mini-transfer {
+  display: block;
+  width: 100%;
+  margin: 0 0 14px;
+  padding: 10px 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-m);
+  background: var(--bg-window);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+
+.mini-transfer:hover {
+  border-color: var(--border);
+}
+
+.mini-transfer-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.mini-transfer-pct {
+  font-variant-numeric: tabular-nums;
+}
+
+.mini-transfer-track {
+  height: 4px;
+  margin: 7px 0 6px;
+  border-radius: 2px;
+  background: var(--map-pending);
+  overflow: hidden;
+}
+
+.mini-transfer-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 0.4s ease;
+}
+
+.mini-transfer.is-waiting .mini-transfer-fill {
+  background: var(--warn);
+}
+
+/* 连接出问题时这里显示的是整句状态里的一段（如 reconnecting in 6 s），单独成行时首字母要大写。 */
+.mini-transfer-speed::first-letter {
+  text-transform: uppercase;
+}
+
+.mini-transfer-speed {
+  min-height: 15px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.content {
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-window);
+}
+
+.page {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 56px;
+  flex: none;
+  padding: 8px 28px 0;
+}
+
+.page-header h1 {
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.page-body {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 28px 18px;
+  overflow: auto;
+}
+
+.page-footer {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex: none;
+  min-height: 64px;
+  padding: 12px 28px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.footer-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+  flex: none;
+}
+
+.view {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  height: 100%;
+}

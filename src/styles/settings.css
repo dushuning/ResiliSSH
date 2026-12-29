@@ -1,0 +1,69 @@
+/* ───────── 设置 ───────── */
+
+.settings-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  max-width: 640px;
+}
+
+.settings-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-group h2 {
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 40px;
+  padding: 6px 14px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-top-width: 0;
+}
+
+/* 可点击在访达中打开的路径行 */
+.settings-row.is-link {
+  cursor: pointer;
+}
+
+.settings-row.is-link:hover {
+  background: var(--bg-hover);
+}
+
+.settings-row.is-link:hover .settings-value {
+  color: var(--accent);
+}
+
+.settings-group h2 + .settings-row {
+  border-top-width: 1px;
+  border-radius: var(--radius-m) var(--radius-m) 0 0;
+}
+
+.settings-row:last-of-type {
+  border-radius: 0 0 var(--radius-m) var(--radius-m);
+}
+
+.settings-group h2 + .settings-row:last-of-type {
+  border-radius: var(--radius-m);
+}
+
+.settings-value {
+  color: var(--text-tertiary);
+  user-select: text;
+  -webkit-user-select: text;
+  text-align: right;
+}
+
+.settings-group .hint {
+  margin-top: 8px;
+}

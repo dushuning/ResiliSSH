@@ -1,0 +1,209 @@
+/* ───────── 弹窗 ───────── */
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--modal-overlay);
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+/* 确认框可能从「浏览远端目录」弹窗里触发（首次连接确认指纹），必须盖在它上面 */
+#confirmOverlay {
+  z-index: 101;
+}
+
+.modal-overlay.is-visible {
+  opacity: 1;
+}
+
+.modal {
+  width: min(440px, 100%);
+  padding: 20px;
+  border-radius: var(--radius-l);
+  background: var(--bg-window);
+  box-shadow: var(--shadow-modal);
+  transform: scale(0.97);
+  transition: transform 0.2s ease;
+}
+
+.modal-overlay.is-visible .modal {
+  transform: scale(1);
+}
+
+.modal-title {
+  margin-bottom: 8px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.modal-body {
+  margin-bottom: 18px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  /* 主机指纹等长串没有空格可断行，不允许它撑破弹窗 */
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* 确认框：左侧图标按语气着色（提示 / 有代价 / 危险），一眼看出这是哪一类问题。 */
+.modal-confirm {
+  width: min(460px, 100%);
+}
+
+.modal-confirm-head {
+  display: flex;
+  gap: 14px;
+}
+
+.modal-confirm-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.modal-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.modal-overlay[data-tone="warn"] .modal-icon {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.modal-overlay[data-tone="danger"] .modal-icon {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.modal-browse {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(600px, 100%);
+  height: min(480px, 100%);
+}
+
+.modal-browse .modal-title {
+  margin-bottom: 0;
+}
+
+.remote-browse-hint-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.remote-browse-hidden-toggle {
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.remote-browse-status {
+  min-height: 16px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+.remote-browse-status.error {
+  color: var(--danger-text);
+}
+
+.remote-browse-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-m);
+}
+
+.remote-browse-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+
+.remote-browse-item:hover {
+  background: var(--bg-hover);
+}
+
+.remote-browse-item.selected {
+  background: var(--action-fill);
+  color: #fff;
+}
+
+.remote-browse-icon {
+  color: var(--accent);
+}
+
+.remote-browse-item.is-file .remote-browse-icon {
+  color: var(--text-tertiary);
+}
+
+.remote-browse-item.selected .remote-browse-icon {
+  color: inherit;
+}
+
+.remote-browse-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.remote-browse-meta {
+  font-size: 11.5px;
+  opacity: 0.65;
+  font-variant-numeric: tabular-nums;
+}
+
+.remote-browse-empty {
+  padding: 24px;
+  color: var(--text-tertiary);
+  text-align: center;
+}
+/* 名称是独立导航按钮，勾选框保留原生键盘行为。 */
+.remote-browse-name { border: 0; background: transparent; color: inherit; font: inherit; text-align: left; padding: 4px 0; cursor: pointer; }
+.remote-browse-item input[type="checkbox"] { flex: 0 0 auto; accent-color: var(--accent); }
+.remote-browse-list[aria-busy="true"] { opacity: 0.65; }
+.remote-breadcrumbs { display:flex; flex-wrap:wrap; gap:2px; max-height:72px; overflow:auto; }
+.remote-breadcrumbs button { max-width:100%; overflow:hidden; text-overflow:ellipsis; }
+.temporary-secret { z-index:102; }
+.temporary-secret .modal-actions { margin-top:18px; }
