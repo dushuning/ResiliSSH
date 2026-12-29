@@ -14,7 +14,7 @@ import { TRANSFER_LOCK_SELECTORS } from "./constants";
 import { blockMap, browseRemoteBtn, cancelBtn, composeView, dropHint, dropZoneIcon, hostInput, pickFileBtn, forceOverwriteInput, languageHint, forceOverwriteLabel, localPathInput, localPathLabel, modeHint, pathHint, pickFolderBtn, postCommandInput, progressDetail, progressWrap, remotePathInput, remotePathLabel, resultBackBtn, resultCard, resultView, runView, statusText, testConnBtn, transferBtn, localField, remoteField, viewLogBtn } from "./dom";
 import { asDir, fileNameOf, prefersReducedMotion } from "./format";
 import { loadHistory, refreshCheckpointFromDisk, restoreCheckpointForForm } from "./history";
-import { checkpointForForm, forgetCheckpointForForm, isQueueSelection, updateBookmarkButton, updateResolvedPathHint } from "./paths";
+import { checkpointForForm, forgetCheckpointForRun, isQueueSelection, updateBookmarkButton, updateResolvedPathHint } from "./paths";
 import { clearLastProbe, clearProbeDebounce, confirmDownloadAction, confirmUploadAction, probeRemoteDownload, probeRemoteUpload, showDownloadProbeResult, showProbeResult, updateTransferStatePanel } from "./probe";
 import { applyActiveTransferBadge, beginRunVisuals, hideProgressSpeed, hideTransferStatus, hideVerifySummary, markProgressActivity, recordSpeedSample, refreshLiveVisuals, refreshSpeedDisplay, resetSpeedTracker, setBadge, setProgressState, showLinkTrouble, showProgressSpeed, showTransferStatus, showVerifySummary, startProgressWatchdog, stopProgressWatchdog, syncMapLegend, updateProgress, updateProgressDetail } from "./progress";
 import { clearDockProgress } from "./dock";
@@ -306,6 +306,9 @@ export async function startDownloadFlow() {
 
 /** 预检、确认、启动一个下载；与 startOneUpload 对称，批量下载逐个调用它。 */
 export async function startOneDownload(spec: RunSpec = readRunSpec()): Promise<UploadStart> {
+  // 预检之前先按请求的路径记下，进行中画面据此显示「正在处理哪个文件」；预检解析出确切路径后再更新。
+  state.runRemotePath = spec.remotePath;
+  state.runLocalPath = spec.localPath;
   const probe = await probeRemoteDownload(spec.localPath, spec.remotePath);
   clearStartPhase();
   // 批量中用户在预检期间点了取消：这个文件不再启动，交回队列收尾。
@@ -387,6 +390,9 @@ export async function finishIdenticalTransfer(direction: TransferDirection) {
 
 
 export async function startOneUpload(spec: RunSpec = readRunSpec()): Promise<UploadStart> {
+  // 预检之前先按请求的路径记下，进行中画面据此显示「正在处理哪个文件」；预检解析出确切路径后再更新。
+  state.runRemotePath = spec.remotePath;
+  state.runLocalPath = spec.localPath;
   const probe = await probeRemoteUpload(spec.localPath, spec.remotePath);
   clearStartPhase();
   // 批量中用户在预检期间点了取消：这个文件不再启动，交回队列收尾。
@@ -531,7 +537,7 @@ export function handleProgressUpdate(
           ? t("校验通过 · 逐块校验 + SHA-256 一致")
           : t("校验通过 · SHA-256 一致")),
     );
-    forgetCheckpointForForm(!uploading);
+    forgetCheckpointForRun(!uploading);
     updateTransferStatePanel();
     // 队列中的单个文件完成：交回调度器继续下一个，不展示单文件结果页。
     if (state.resolveQueueStep) {

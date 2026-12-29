@@ -103,7 +103,7 @@ function batch({ files, relDirs = {}, startOne, confirm = true, targetsExist = f
     './ipcErrors': { commandFailureOf: () => null }, '../i18n': { t },
     '@tauri-apps/api/core': { invoke: async (command, args) => { log.invoked.push([command, args]); return command.endsWith('_paths_exist') ? args.request.paths.map(() => targetsExist) : null; } },
     './backendText': { clarifyTransferError: (message) => message },
-    './command': loose(), './constants': loose(), './nav': loose(), './paths': loose(), './dock': loose(),
+    './command': loose(), './constants': loose(), './nav': loose(), './paths': loose(), './dock': loose(), './probe': loose(),
     './history': loose({ loadHistory: async () => {}, refreshCheckpointFromDisk: async () => {} }),
     './progress': loose(), './servers': loose({ currentProfile: () => ({ id: 'p1' }) }),
     './connection': loose({ prepareConnection: async () => {}, connectionPayload: () => ({ host: 'h', port: 22, username: 'u' }) }),
@@ -129,7 +129,7 @@ function batch({ files, relDirs = {}, startOne, confirm = true, targetsExist = f
 const completed = { status: 'completed', stats: { elapsedMs: 1, movedBytes: 1, retries: 0 } };
 
 test('each file of a batch is started with its own paths; one failure does not stop the rest', async () => {
-  const { module, real, log } = batch({
+  const { module, real, dom, log } = batch({
     files: ['/site/index.html', '/site/js/app.js', '/site/js/vendor.js'],
     relDirs: { '/site/index.html': 'site', '/site/js/app.js': 'site/js', '/site/js/vendor.js': 'site/js' },
     startOne: ({ index, step }) => {
@@ -146,6 +146,9 @@ test('each file of a batch is started with its own paths; one failure does not s
     ['/site/js/vendor.js', '/srv/www/site/js/'],
   ]);
   assert.deepEqual(log.saved.at(-1), ['done', 'failed', 'done']);
+  // 表单全程保持用户填的目标目录：队列里的文件各用各的路径，不借输入框传话。
+  assert.equal(dom.remotePathInput.value, '/srv/www/');
+  assert.equal(dom.localPathInput.value, '/site/index.html');
   assert.equal(real.state.activeQueue, null);
   assert.equal(real.isBusy(), false);
 });

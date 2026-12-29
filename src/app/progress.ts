@@ -3,7 +3,7 @@ import { t } from "../i18n";
 import { type BlockMapPhase } from "../ui/blockMap";
 import { icons } from "../ui/icons";
 import { SPEED_REFRESH_MS, SPEED_SAMPLE_WINDOW_MS, SPEED_STALE_MS, UI_STALL_WARN_MS } from "./constants";
-import { blockMap, hostInput, legendDoneLabel, legendResumed, legendRetry, localPathInput, mapCaption, mapLegend, miniTransfer, miniTransferFill, miniTransferLabel, miniTransferPct, miniTransferSpeed, navTransferLive, progressBadge, progressDetail, progressPercent, progressSpeed, progressWrap, queueChip, remotePathInput, runSummary, statusText, verifySummary } from "./dom";
+import { blockMap, hostInput, legendDoneLabel, legendResumed, legendRetry, mapCaption, mapLegend, miniTransfer, miniTransferFill, miniTransferLabel, miniTransferPct, miniTransferSpeed, navTransferLive, progressBadge, progressDetail, progressPercent, progressSpeed, progressWrap, queueChip, runSummary, statusText, verifySummary } from "./dom";
 import { fileNameOf, floorPercent, formatBytes, formatEtaSeconds, formatProgressPercent } from "./format";
 import { renderQueueResultFiles } from "./queue";
 import { updateDockProgress } from "./dock";
@@ -40,8 +40,9 @@ export function beginRunVisuals() {
   progressPercent.textContent = "0%";
 
   const download = state.runDirection === "download";
-  const local = localPathInput.value.trim();
-  const remote = remotePathInput.value.trim();
+  // 标题写的是本次运行的文件，不是表单：批量里表单上一直是目标目录。
+  const local = state.runLocalPath;
+  const remote = state.runRemotePath;
   const host = hostInput.value.trim();
   const name = document.createElement("strong");
   name.textContent = download ? fileNameOf(remote) : fileNameOf(local);

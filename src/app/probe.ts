@@ -212,7 +212,7 @@ export function updateTransferStatePanel() {
  * 一次预检的目标：方向 + 服务器 + 两端路径。用于判断「这个问题是否已经问过 / 正在问」，
  * 不含密码等凭据——凭据不影响预检结论，失败的预检也不会被记住。
  */
-function currentProbeKey(): string {
+function probeKey(localPath: string, remotePath: string): string {
   const { host, port, username } = connectionPayload();
   return JSON.stringify([
     state.transferDirection,
@@ -220,16 +220,23 @@ function currentProbeKey(): string {
     port,
     username,
     jumpProfileSelect.value,
-    localPathInput.value.trim(),
-    remotePathInput.value.trim(),
+    localPath,
+    remotePath,
   ]);
+}
+
+
+/** 表单当前内容对应的预检目标（后台预检、判断「表单没变就不必重新预检」用）。 */
+function currentProbeKey(): string {
+  return probeKey(localPathInput.value.trim(), remotePathInput.value.trim());
 }
 
 
 /** 调用时表单必须仍是发起预检时的内容（开始流程中表单已锁定；后台预检由代次保证），这样记下的目标才与结果对应。 */
 export function setLastProbe(probe: RemoteUploadProbe | RemoteDownloadProbe | null) {
   state.lastProbe = probe;
-  state.lastProbeKey = probe ? currentProbeKey() : null;
+  // 批量里预检的是队列中的文件，与表单内容无关：不记目标，免得之后被当成「表单这个目标已经查过」。
+  state.lastProbeKey = probe && !state.activeQueue ? currentProbeKey() : null;
   updateTransferStatePanel();
 }
 
@@ -341,7 +348,8 @@ function sharedProbe<T extends RemoteUploadProbe | RemoteDownloadProbe>(
   localPath: string,
   remotePath: string,
 ): Promise<T> {
-  const key = currentProbeKey();
+  // 按这次请求实际要查的路径判断，而不是表单内容：批量里每个文件的路径并不在表单上。
+  const key = probeKey(localPath, remotePath);
   if (state.inflightProbe?.key === key) return state.inflightProbe.promise as Promise<T>;
 
   const promise = invoke<T>(command, {

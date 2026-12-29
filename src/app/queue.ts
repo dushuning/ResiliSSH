@@ -13,6 +13,7 @@ import { showPage } from "./nav";
 import { setSelectedDownloads, setSelectedUploads, updateResolvedPathHint } from "./paths";
 import { clearDockProgress } from "./dock";
 import { loadHistory, refreshCheckpointFromDisk } from "./history";
+import { clearLastProbe } from "./probe";
 import { beginRunVisuals, hideProgressSpeed, hideVerifySummary, setBadge, setStatus, showProgressSpeed, updateQueueChip } from "./progress";
 import { LoadedBatch, SavedFileStatus, clearSavedBatch, loadSavedBatch, saveBatch, saveBatchStatuses, showBatchRecoveryStatus } from "./savedBatch";
 import { applyProfile, currentProfile, profileById } from "./servers";
@@ -83,6 +84,10 @@ export async function startQueueFlow() {
   };
   // 设置后，逐个文件的预检不再弹确认框（见 confirmUploadAction / confirmDownloadAction）。
   occupy({ type: "batchStart", queue });
+  // 表单全程保持用户填的目标目录不动；进行中画面的标题先指向第一个文件。
+  const first = queue.items[0];
+  state.runLocalPath = download ? first.target : first.source;
+  state.runRemotePath = download ? first.source : first.target;
   // 整个批量期间表单保持锁定并停在进行中视图：否则每个文件之间表单会被放开，
   // 而「全部已是最新」的批量根本不会进入传输态，用户既看不到进度也无法取消。
   syncBusyLock();
@@ -119,10 +124,6 @@ export async function startQueueFlow() {
       const spec = download
         ? { ...baseSpec, remotePath: item.source, localPath: item.target }
         : { ...baseSpec, localPath: item.source, remotePath: item.target };
-      // 输入框跟着换成当前文件只是给进行中画面看的（标题、断点面板按表单内容显示）；
-      // 预检和启动用的是上面的 spec，不从输入框读回。
-      localPathInput.value = spec.localPath;
-      remotePathInput.value = spec.remotePath;
       item.status = "running";
       const step = new Promise<RunStepResult>((resolve) => {
         state.resolveQueueStep = resolve;
@@ -172,6 +173,8 @@ export async function startQueueFlow() {
   } finally {
     state.resolveQueueStep = null;
     occupy({ type: "batchEnd" });
+    // 最后一个文件若是「已相同、跳过」，它的预检结果还留着；那是队列里某个文件的结论，不属于表单。
+    clearLastProbe();
     // 最后一个文件的结果，以及取消时「哪些还没传」，都要在这里补记。
     await persistProgress();
     // 文件间隙里点的取消不经过 setTransferring，按钮的「取消中…」要在这里复位。
@@ -180,7 +183,6 @@ export async function startQueueFlow() {
     hideProgressSpeed();
     clearDockProgress();
     queueChip.classList.add("hidden");
-    baseInput.value = baseDir;
   }
   await finishQueue(queue.items, template, queueStartedAt, direction, { relDirs, sizes, roots, excluded, baseDir });
 }

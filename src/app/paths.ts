@@ -283,14 +283,18 @@ export function updateDropZoneState() {
  * 服务器（主机、端口、用户名）相同，且两端路径对得上。状态面板和路径预览都以此为准，
  * 避免界面说「将从断点继续」而后端实际从头传。
  */
-export function checkpointMatchesForm(cp: UploadCheckpoint | DownloadCheckpoint, download: boolean): boolean {
+export function checkpointMatchesForm(
+  cp: UploadCheckpoint | DownloadCheckpoint,
+  download: boolean,
+  // 默认取表单上的路径；运行中的文件传入它自己的路径（批量里的文件不在表单上）。
+  local = localPathInput.value.trim(),
+  remote = remotePathInput.value.trim(),
+): boolean {
   const sameServer =
     cp.host === hostInput.value.trim() &&
     cp.port === (Number(portInput.value) || DEFAULT_SSH_PORT) &&
     cp.username === usernameInput.value.trim();
   if (!sameServer) return false;
-  const local = localPathInput.value.trim();
-  const remote = remotePathInput.value.trim();
   // 上传的本地文件必须是同一个；下载的本地一侧可以只填目录。
   const localMatches = download ? pathCompatible(cp.local_path, local) : cp.local_path === local;
   return localMatches && pathCompatible(cp.remote_path, remote);
@@ -304,10 +308,12 @@ export function checkpointForForm(download: boolean): UploadCheckpoint | Downloa
 }
 
 
-/** 当前表单对应的任务已经完成：它的断点后端已删除，这里同步去掉，不必为此再读一次磁盘。 */
-export function forgetCheckpointForForm(download: boolean) {
-  if (download) state.pendingDownloads = state.pendingDownloads.filter((cp) => !checkpointMatchesForm(cp, true));
-  else state.pendingUploads = state.pendingUploads.filter((cp) => !checkpointMatchesForm(cp, false));
+/** 刚传完的这个文件的断点后端已删除，这里同步去掉，不必为此再读一次磁盘。按本次运行的路径找，不看表单。 */
+export function forgetCheckpointForRun(download: boolean) {
+  const finished = (cp: UploadCheckpoint | DownloadCheckpoint) =>
+    checkpointMatchesForm(cp, download, state.runLocalPath, state.runRemotePath);
+  if (download) state.pendingDownloads = state.pendingDownloads.filter((cp) => !finished(cp));
+  else state.pendingUploads = state.pendingUploads.filter((cp) => !finished(cp));
 }
 
 
